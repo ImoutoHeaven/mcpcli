@@ -22,6 +22,42 @@ use super::types::{
 };
 
 pub const RESOURCE_READ_MAX_FRAME_BYTES: usize = 32 << 20;
+pub const MAX_CURSOR_BYTES: usize = 64 * 1024;
+// Normal JSON-RPC envelopes hold 2-6 containers and are already covered by wire_len.
+const BASELINE_CONTAINER_BYTES: usize = 4096;
+const BTREE_NODE_OVERHEAD: usize = 512;
+const BTREE_ENTRY_BYTES: usize = std::mem::size_of::<String>() + std::mem::size_of::<Value>();
+
+fn value_container_bytes(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => items.iter().fold(
+            items
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Value>()),
+            |acc, item| acc.saturating_add(value_container_bytes(item)),
+        ),
+        Value::Object(map) if !map.is_empty() => map.values().fold(
+            BTREE_NODE_OVERHEAD.saturating_add(map.len().saturating_mul(BTREE_ENTRY_BYTES)),
+            |acc, item| acc.saturating_add(value_container_bytes(item)),
+        ),
+        _ => 0,
+    }
+}
+
+fn value_container_overhead(value: &Value) -> usize {
+    value_container_bytes(value).saturating_sub(BASELINE_CONTAINER_BYTES)
+}
+
+fn cursor_limit_error(method: &str, id: &RequestId) -> ServerJsonRpcMessage {
+    ServerJsonRpcMessage::error(
+        ErrorData::new(
+            ErrorCode::INVALID_REQUEST,
+            format!("{method} nextCursor exceeds the {MAX_CURSOR_BYTES} byte limit"),
+            None,
+        ),
+        Some(id.clone()),
+    )
+}
 
 pub(super) enum ObserveOutcome {
     NotMatched,
@@ -154,16 +190,21 @@ impl Ingress {
 
     pub(super) fn active_response_limit(&self, default_limit: usize) -> usize {
         let state = self.0.lock().expect("response observation mutex");
-        let reading_resource = state.entries.values().any(|entry| {
+        let capped = state.entries.values().any(|entry| {
             matches!(
                 entry,
                 Entry::Capture {
-                    method: "resources/read",
+                    method: "resources/read"
+                        | "resources/list"
+                        | "resources/templates/list"
+                        | "resources/directory/read"
+                        | "skills/list"
+                        | "tools/list",
                     response: None,
                 }
             )
         });
-        if reading_resource {
+        if capped {
             default_limit.min(RESOURCE_READ_MAX_FRAME_BYTES)
         } else {
             default_limit
@@ -203,7 +244,7 @@ impl Ingress {
                 limit: effective_limit,
             });
         }
-        let value_lease = budget
+        let mut value_lease = budget
             .try_acquire(wire_len)
             .ok_or(IngressError::MemoryExhausted)?;
         let scratch = budget
@@ -259,6 +300,10 @@ impl Ingress {
         };
         drop(scratch);
         drop(raw);
+        if !value_lease.try_grow(value_container_overhead(&response)) {
+            return Err(IngressError::MemoryExhausted);
+        }
+        let wire_was_response = response.get("error").is_none();
         let response = Leased::new(response, value_lease);
         // &Value yields borrowed strings to Serde's untagged/flatten buffers.
         // The official SDK may create temporary owned strings while converting
@@ -381,7 +426,7 @@ impl Ingress {
                         }
                     }
                     ("resources/read", ServerResult::ReadResourceResult(res)) => {
-                        res.contents.clear();
+                        res.contents = Vec::new();
                         res.meta = None;
                     }
                     ("resources/read", ServerResult::InputRequiredResult(_)) => {
@@ -395,7 +440,13 @@ impl Ingress {
                         );
                     }
                     ("skills/list", ServerResult::ListSkillsResult(res)) => {
-                        if let Err(err) = rmcp::model::validate_skills(&res.skills) {
+                        if res
+                            .next_cursor
+                            .as_deref()
+                            .is_some_and(|c| c.len() > MAX_CURSOR_BYTES)
+                        {
+                            message = cursor_limit_error(pending_method, &response.id);
+                        } else if let Err(err) = rmcp::model::validate_skills(&res.skills) {
                             message = ServerJsonRpcMessage::error(
                                 ErrorData::new(
                                     ErrorCode::INVALID_REQUEST,
@@ -405,7 +456,10 @@ impl Ingress {
                                 Some(response.id.clone()),
                             );
                         } else {
-                            res.skills.clear();
+                            if let Some(c) = &mut res.next_cursor {
+                                c.shrink_to_fit();
+                            }
+                            res.skills = Vec::new();
                             res.meta = None;
                         }
                     }
@@ -427,19 +481,54 @@ impl Ingress {
                         "resources/directory/read" | "resources/list",
                         ServerResult::ListResourcesResult(res),
                     ) => {
-                        res.resources.clear();
-                        res.meta = None;
+                        if res
+                            .next_cursor
+                            .as_deref()
+                            .is_some_and(|c| c.len() > MAX_CURSOR_BYTES)
+                        {
+                            message = cursor_limit_error(pending_method, &response.id);
+                        } else {
+                            if let Some(c) = &mut res.next_cursor {
+                                c.shrink_to_fit();
+                            }
+                            res.resources = Vec::new();
+                            res.meta = None;
+                        }
                     }
                     (
                         "resources/templates/list",
                         ServerResult::ListResourceTemplatesResult(res),
                     ) => {
-                        res.resource_templates.clear();
-                        res.meta = None;
+                        if res
+                            .next_cursor
+                            .as_deref()
+                            .is_some_and(|c| c.len() > MAX_CURSOR_BYTES)
+                        {
+                            message = cursor_limit_error(pending_method, &response.id);
+                        } else {
+                            if let Some(c) = &mut res.next_cursor {
+                                c.shrink_to_fit();
+                            }
+                            res.resource_templates = Vec::new();
+                            res.meta = None;
+                        }
+                    }
+                    ("tools/list", ServerResult::ListToolsResult(res)) => {
+                        if res
+                            .next_cursor
+                            .as_deref()
+                            .is_some_and(|c| c.len() > MAX_CURSOR_BYTES)
+                        {
+                            message = cursor_limit_error(pending_method, &response.id);
+                        } else {
+                            if let Some(c) = &mut res.next_cursor {
+                                c.shrink_to_fit();
+                            }
+                            res.meta = None;
+                        }
                     }
                     ("initialize", ServerResult::InitializeResult(_))
-                    | ("server/discover", ServerResult::DiscoverResult(_))
-                    | ("tools/list", ServerResult::ListToolsResult(_)) => {}
+                    | ("server/discover", ServerResult::DiscoverResult(_)) => {}
                     _ => response.result = ServerResult::empty(()),
                 }
             }
@@ -467,9 +556,15 @@ impl Ingress {
             && *method == pending_method
             && slot.is_none()
         {
-            let (response, value_lease) = response.into_parts();
-            *slot = Some((Ok(response), value_lease));
-            state.completed_captures.push_back(request_id);
+            if wire_was_response && matches!(message, ServerJsonRpcMessage::Error(_)) {
+                state.entries.remove(&request_id);
+                drop(state);
+                drop(response);
+            } else {
+                let (response, value_lease) = response.into_parts();
+                *slot = Some((Ok(response), value_lease));
+                state.completed_captures.push_back(request_id);
+            }
             return Ok(ObserveOutcome::Captured(Leased::new(
                 Box::new(message),
                 sdk_lease,
@@ -533,9 +628,9 @@ impl Ingress {
 
 fn clear_task_payload(payload: &mut TaskPayload) {
     match payload {
-        TaskPayload::Completed { result } => result.clear(),
-        TaskPayload::Failed { error } => error.clear(),
-        TaskPayload::InputRequired { input_requests } => input_requests.clear(),
+        TaskPayload::Completed { result } => *result = Default::default(),
+        TaskPayload::Failed { error } => *error = Default::default(),
+        TaskPayload::InputRequired { input_requests } => *input_requests = Default::default(),
         TaskPayload::Working | TaskPayload::Cancelled => {}
         _ => {}
     }
@@ -1593,5 +1688,248 @@ mod tests {
         drop(lease);
         drop(msg);
         assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn list_methods_enforce_32mib_frame_cap_zero_sdk_vec_capacity_and_cursor_limit() {
+        let over = vec![b' '; RESOURCE_READ_MAX_FRAME_BYTES + 1];
+        for (id, method, params) in [
+            (31, "resources/list", serde_json::json!({})),
+            (32, "resources/templates/list", serde_json::json!({})),
+            (
+                33,
+                "resources/directory/read",
+                serde_json::json!({"uri": "skill://demo"}),
+            ),
+            (34, "skills/list", serde_json::json!({})),
+            (35, "tools/list", serde_json::json!({})),
+        ] {
+            let ingress = Ingress::default();
+            let _capture = ingress.capture().unwrap();
+            let req: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params
+            }))
+            .unwrap();
+            ingress.track(&req);
+            assert_eq!(
+                ingress.active_response_limit(512 << 20),
+                RESOURCE_READ_MAX_FRAME_BYTES,
+                "{method}"
+            );
+            let frame_budget = ByteBudget::new(over.len());
+            let over_lease = frame_budget.try_acquire(over.len()).unwrap();
+            let err = ingress
+                .observe_owned(
+                    Leased::new(over.clone(), over_lease),
+                    512 << 20,
+                    &frame_budget,
+                    false,
+                )
+                .err()
+                .unwrap();
+            assert!(
+                matches!(
+                    err,
+                    IngressError::FrameTooLarge {
+                        limit: RESOURCE_READ_MAX_FRAME_BYTES
+                    }
+                ),
+                "{method}: {err:?}"
+            );
+            assert_eq!(frame_budget.used(), 0);
+        }
+
+        // Verify SDK Vec backing capacity is dropped to 0 (not retained via .clear())
+        // and nextCursor is bounded by MAX_CURSOR_BYTES.
+        let budget = ByteBudget::new(4 << 20);
+        let ingress = Ingress::default();
+        let _capture = ingress.capture().unwrap();
+
+        let ok_cursor = "c".repeat(MAX_CURSOR_BYTES);
+        let bad_cursor = "c".repeat(MAX_CURSOR_BYTES + 1);
+
+        for (id, method, params, ok_result, bad_result) in [
+            (
+                41,
+                "resources/read",
+                serde_json::json!({"uri": "file:///a.txt"}),
+                serde_json::json!({"contents": [{"uri": "file:///a.txt", "text": "hi"}]}),
+                None,
+            ),
+            (
+                42,
+                "resources/list",
+                serde_json::json!({}),
+                serde_json::json!({
+                    "resources": [{"uri": "file:///a.txt", "name": "a"}],
+                    "nextCursor": ok_cursor
+                }),
+                Some(serde_json::json!({
+                    "resources": [{"uri": "file:///a.txt", "name": "a"}],
+                    "nextCursor": bad_cursor
+                })),
+            ),
+            (
+                43,
+                "resources/directory/read",
+                serde_json::json!({"uri": "skill://demo"}),
+                serde_json::json!({
+                    "resources": [{"uri": "skill://demo/a.md", "name": "a"}],
+                    "nextCursor": ok_cursor
+                }),
+                Some(serde_json::json!({
+                    "resources": [],
+                    "nextCursor": bad_cursor
+                })),
+            ),
+            (
+                44,
+                "resources/templates/list",
+                serde_json::json!({}),
+                serde_json::json!({
+                    "resourceTemplates": [{"uriTemplate": "file:///{p}", "name": "p"}],
+                    "nextCursor": ok_cursor
+                }),
+                Some(serde_json::json!({
+                    "resourceTemplates": [],
+                    "nextCursor": bad_cursor
+                })),
+            ),
+            (
+                45,
+                "skills/list",
+                serde_json::json!({}),
+                serde_json::json!({
+                    "skills": [{
+                        "uri": "skill://demo/SKILL.md",
+                        "frontmatter": {"name": "demo", "description": "d"},
+                        "resources": "dynamic"
+                    }],
+                    "nextCursor": ok_cursor
+                }),
+                Some(serde_json::json!({
+                    "skills": [],
+                    "nextCursor": bad_cursor
+                })),
+            ),
+            (
+                46,
+                "tools/list",
+                serde_json::json!({}),
+                serde_json::json!({
+                    "tools": [{"name": "echo", "inputSchema": {"type": "object"}}],
+                    "nextCursor": ok_cursor
+                }),
+                Some(serde_json::json!({
+                    "tools": [],
+                    "nextCursor": bad_cursor
+                })),
+            ),
+        ] {
+            let req: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "method": method, "params": params
+            }))
+            .unwrap();
+            ingress.track(&req);
+            let raw = serde_json::to_vec(&serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "result": ok_result
+            }))
+            .unwrap();
+            let ObserveOutcome::Captured(msg) = ingress
+                .observe_bytes(&raw, 4 << 20, &budget, false)
+                .unwrap()
+            else {
+                panic!("expected captured {method}");
+            };
+            let ServerJsonRpcMessage::Response(resp) = &**msg else {
+                panic!("expected Response for {method}");
+            };
+            match &resp.result {
+                ServerResult::ReadResourceResult(r) => assert_eq!(r.contents.capacity(), 0),
+                ServerResult::ListResourcesResult(r) => assert_eq!(r.resources.capacity(), 0),
+                ServerResult::ListResourceTemplatesResult(r) => {
+                    assert_eq!(r.resource_templates.capacity(), 0);
+                }
+                ServerResult::ListSkillsResult(r) => assert_eq!(r.skills.capacity(), 0),
+                ServerResult::ListToolsResult(r) => assert_eq!(r.tools.len(), 1),
+                other => panic!("unexpected result for {method}: {other:?}"),
+            }
+            drop(msg);
+            let (_, val, lease) = ingress.take().unwrap();
+            drop(val);
+            drop(lease);
+            assert_eq!(budget.used(), 0);
+
+            if let Some(bad) = bad_result {
+                let req_bad: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!({
+                    "jsonrpc": "2.0", "id": id + 100, "method": method, "params": params
+                }))
+                .unwrap();
+                ingress.track(&req_bad);
+                let bad_raw = serde_json::to_vec(&serde_json::json!({
+                    "jsonrpc": "2.0", "id": id + 100, "result": bad
+                }))
+                .unwrap();
+                let ObserveOutcome::Captured(err_msg) = ingress
+                    .observe_bytes(&bad_raw, 4 << 20, &budget, false)
+                    .unwrap()
+                else {
+                    panic!("expected error rewrite for oversized cursor on {method}");
+                };
+                let ServerJsonRpcMessage::Error(rpc_err) = &**err_msg else {
+                    panic!("expected Error for oversized cursor on {method}");
+                };
+                assert_eq!(rpc_err.error.code, ErrorCode::INVALID_REQUEST);
+                assert!(rpc_err.error.message.contains("nextCursor"));
+                assert!(ingress.take().is_none());
+                drop(err_msg);
+                assert_eq!(budget.used(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn dense_json_containers_charge_structural_heap_and_reject_budget_amplification() {
+        let items: Vec<Value> = (0..512)
+            .map(|_| serde_json::json!({"uri": "a", "text": ""}))
+            .collect();
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "result": {"contents": items}
+        }))
+        .unwrap();
+        // Wire bytes are ~10.8 KiB (4x wire ~43 KiB), while 512 BTreeMap objects + Vec<Value>
+        // occupy >300 KiB on the heap; a 128 KiB budget must reject with MemoryExhausted.
+        assert!(4 * raw.len() < 64 * 1024);
+        let tight = ByteBudget::new(128 * 1024);
+        let ingress = Ingress::default();
+        let _capture = ingress.capture().unwrap();
+        ingress.track(&request(9, "resources/read"));
+        assert!(matches!(
+            ingress.observe_bytes(&raw, 1 << 20, &tight, false),
+            Err(IngressError::MemoryExhausted)
+        ));
+        assert_eq!(tight.used(), 0);
+
+        // With sufficient budget covering the structural container overhead, capture succeeds
+        // and retains the amplified lease until dropped.
+        let ample = ByteBudget::new(2 << 20);
+        ingress.track(&request(9, "resources/read"));
+        let ObserveOutcome::Captured(msg) =
+            ingress.observe_bytes(&raw, 1 << 20, &ample, false).unwrap()
+        else {
+            panic!("expected captured dense response under ample budget");
+        };
+        drop(msg);
+        let (_, val, lease) = ingress.take().unwrap();
+        assert!(lease.bytes() > 128 * 1024);
+        assert_eq!(ample.used(), lease.bytes());
+        drop(val);
+        drop(lease);
+        assert_eq!(ample.used(), 0);
     }
 }

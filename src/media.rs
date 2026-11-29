@@ -23,6 +23,8 @@ use std::{
 };
 
 pub const MAX_MEDIA_CACHE_BYTES: u64 = 2 << 30;
+pub const MAX_BATCH_MEDIA_FILES: usize = 256;
+pub const MAX_INDEX_FILES: usize = 16_384;
 pub const DEFAULT_PROTECTION_MS: u64 = 60_000;
 pub const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(10);
 const MAX_INDEX_BYTES: usize = 4 << 20;
@@ -313,7 +315,7 @@ fn remove_ignoring_benign(path: &Path) -> bool {
 
 fn load_index(media_dir: &Path) -> Result<MediaIndex> {
     let path = media_dir.join(".index.json");
-    let file = match platform::open_input(&path) {
+    let file = match platform::open_private_file(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(MediaIndex::default()),
         Err(error) => return Err(error).context("cannot open media cache index"),
@@ -335,7 +337,7 @@ fn save_index(media_dir: &Path, index: &MediaIndex) -> Result<()> {
         file.write_all(&encoded)?;
         file.flush()?;
         drop(file);
-        platform::replace_file(&tmp, &media_dir.join(".index.json"))?;
+        platform::replace_file_with_retry(&tmp, &media_dir.join(".index.json"))?;
         Ok(())
     })();
     if outcome.is_err() {
@@ -423,6 +425,7 @@ fn gc_locked(
     }
     let mut used_bytes = 0u64;
     let mut seen_files = HashSet::new();
+    let mut expired = Vec::new();
     for entry in std::fs::read_dir(media_dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -466,18 +469,23 @@ fn gc_locked(
         }
         let len = meta.len();
         let in_flight = active_inflight_files.contains(name_str);
-        let within_window = index
-            .files
-            .get(name_str)
-            .is_some_and(|record| now_ms.saturating_sub(record.published_ms) < protection_ms);
+        let published_ms = index.files.get(name_str).map(|record| record.published_ms);
+        let within_window =
+            published_ms.is_some_and(|ts| now_ms.saturating_sub(ts) < protection_ms);
         if in_flight || within_window {
             used_bytes = used_bytes.saturating_add(len);
             seen_files.insert(name_str.to_owned());
-        } else if remove_ignoring_benign(&path) {
-            index.files.remove(name_str);
+        } else {
+            expired.push((published_ms.unwrap_or(0), name_str.to_owned(), path, len));
+        }
+    }
+    expired.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, name_str, path, len) in expired {
+        if remove_ignoring_benign(&path) {
+            index.files.remove(&name_str);
         } else {
             used_bytes = used_bytes.saturating_add(len);
-            seen_files.insert(name_str.to_owned());
+            seen_files.insert(name_str);
         }
     }
     index.files.retain(|name, _| seen_files.contains(name));
@@ -519,19 +527,21 @@ fn is_media_resource(res: &serde_json::Map<String, Value>) -> bool {
     }
 }
 
+fn is_tool_media_block(block: &Value) -> bool {
+    match block["type"].as_str() {
+        Some("image" | "audio") => block.get("data").is_some(),
+        Some("resource") => block
+            .get("resource")
+            .and_then(Value::as_object)
+            .is_some_and(is_media_resource),
+        _ => false,
+    }
+}
+
 fn content_has_media(root: &serde_json::Map<String, Value>) -> bool {
     root.get("content")
         .and_then(Value::as_array)
-        .is_some_and(|items| {
-            items.iter().any(|block| match block["type"].as_str() {
-                Some("image" | "audio") => block.get("data").is_some(),
-                Some("resource") => block
-                    .get("resource")
-                    .and_then(Value::as_object)
-                    .is_some_and(is_media_resource),
-                _ => false,
-            })
-        })
+        .is_some_and(|items| items.iter().any(is_tool_media_block))
 }
 
 #[derive(Serialize)]
@@ -609,16 +619,42 @@ fn next_resource_content_media(item: &mut Value) -> Option<(&'static str, &str, 
     Some(("resource", mime, raw))
 }
 
+fn is_resource_blob_item(item: &Value) -> bool {
+    item.as_object()
+        .and_then(|obj| obj.get("blob"))
+        .is_some_and(Value::is_string)
+}
+
+#[derive(Clone, Copy)]
+enum MediaSource {
+    Tool { uncertain: bool },
+    ResourceContents,
+}
+
+impl MediaSource {
+    fn uncertain(self) -> bool {
+        matches!(self, Self::Tool { uncertain: true })
+    }
+
+    fn is_media(self, item: &Value) -> bool {
+        match self {
+            Self::Tool { .. } => is_tool_media_block(item),
+            Self::ResourceContents => is_resource_blob_item(item),
+        }
+    }
+
+    fn next_media(self, item: &mut Value) -> Option<(&'static str, &str, Value)> {
+        match self {
+            Self::Tool { .. } => next_tool_media(item),
+            Self::ResourceContents => next_resource_content_media(item),
+        }
+    }
+}
+
 fn resource_contents_has_blob(root: &serde_json::Map<String, Value>) -> bool {
     root.get("contents")
         .and_then(Value::as_array)
-        .is_some_and(|items| {
-            items.iter().any(|item| {
-                item.as_object()
-                    .and_then(|obj| obj.get("blob"))
-                    .is_some_and(Value::is_string)
-            })
-        })
+        .is_some_and(|items| items.iter().any(is_resource_blob_item))
 }
 
 fn wrap_saved_media(result: &mut Value, saved_media: Vec<Value>) {
@@ -694,6 +730,7 @@ impl MediaStore {
 
     async fn prepare_cache_locked(
         &self,
+        next_count: usize,
         uncertain: bool,
     ) -> std::result::Result<(PathBuf, usize, Lock, u64, MediaIndex, u64), Failure> {
         let suffix = if uncertain {
@@ -758,6 +795,14 @@ impl MediaStore {
                 )
                 .uncertain(uncertain)
             })?;
+        if index.files.len().saturating_add(next_count) > MAX_INDEX_FILES {
+            return Err(Failure::new(
+                1,
+                "media_cache_full",
+                format!("local media cache exceeded its {MAX_INDEX_FILES} file limit{suffix}"),
+            )
+            .uncertain(uncertain));
+        }
         Ok((media_dir, path_bytes, dir_lock, now_ms, index, used_bytes))
     }
 
@@ -767,16 +812,27 @@ impl MediaStore {
         result_lease: &mut ByteLease,
         records_lease: &mut ByteLease,
         budget: &Arc<ByteBudget>,
-        uncertain: bool,
-        next_media: fn(&mut Value) -> Option<(&'static str, &str, Value)>,
+        source: MediaSource,
     ) -> std::result::Result<(Vec<Value>, InflightBatch), Failure> {
+        let uncertain = source.uncertain();
         let suffix = if uncertain {
             "; side effects may have occurred, the call was not retried"
         } else {
             ""
         };
+        let media_count = content.iter().filter(|item| source.is_media(item)).count();
+        if media_count > MAX_BATCH_MEDIA_FILES {
+            return Err(Failure::new(
+                4,
+                "mcp_protocol",
+                format!(
+                    "MCP response exceeds the {MAX_BATCH_MEDIA_FILES} media item limit{suffix}"
+                ),
+            )
+            .uncertain(uncertain));
+        }
         let (media_dir, path_bytes, _dir_lock, now_ms, mut index, used_bytes) =
-            self.prepare_cache_locked(uncertain).await?;
+            self.prepare_cache_locked(media_count, uncertain).await?;
 
         let mut created_paths_lease = budget.empty_lease();
         let mut created_paths: Vec<PathBuf> = Vec::new();
@@ -789,7 +845,7 @@ impl MediaStore {
             let mut saved_entries = Vec::new();
 
             for (content_idx, block) in content.iter_mut().enumerate() {
-                let Some((kind, mime_type, raw_value)) = next_media(block) else {
+                let Some((kind, mime_type, raw_value)) = source.next_media(block) else {
                     continue;
                 };
 
@@ -913,7 +969,7 @@ impl MediaStore {
                 if !records_lease.try_grow(record_bytes) {
                     return Err(media_memory_failure(budget, uncertain));
                 }
-                platform::replace_file(&tmp_path, &final_path).map_err(|error| {
+                platform::replace_file_with_retry(&tmp_path, &final_path).map_err(|error| {
                     Failure::new(
                         1,
                         "media_cache",
@@ -1018,8 +1074,7 @@ impl MediaStore {
                 result_lease,
                 &mut records_lease,
                 budget,
-                true,
-                next_tool_media,
+                MediaSource::Tool { uncertain: true },
             )
             .await?;
         wrap_saved_media(result, saved_entries);
@@ -1059,8 +1114,7 @@ impl MediaStore {
                 result_lease,
                 &mut records_lease,
                 budget,
-                false,
-                next_resource_content_media,
+                MediaSource::ResourceContents,
             )
             .await?;
         wrap_saved_media(result, saved_entries);
@@ -1103,8 +1157,7 @@ impl MediaStore {
                 result_lease,
                 &mut records_lease,
                 budget,
-                false,
-                next_tool_media,
+                MediaSource::Tool { uncertain: false },
             )
             .await?;
         root.insert("savedMedia".into(), Value::Array(saved_entries));
@@ -1121,7 +1174,7 @@ impl MediaStore {
         budget: &Arc<ByteBudget>,
     ) -> std::result::Result<(Value, ByteLease, InflightBatch), Failure> {
         let (media_dir, path_bytes, _dir_lock, now_ms, mut index, used_bytes) =
-            self.prepare_cache_locked(false).await?;
+            self.prepare_cache_locked(1, false).await?;
         let decoded_len = decoded.len() as u64;
         if used_bytes.saturating_add(decoded_len) > self.max_bytes {
             return Err(Failure::new(
@@ -1198,7 +1251,7 @@ impl MediaStore {
                 .try_acquire(record_bytes)
                 .ok_or_else(|| media_memory_failure(budget, false))?;
             let record_value = record.into_value();
-            platform::replace_file(&tmp_path, &final_path).map_err(|error| {
+            platform::replace_file_with_retry(&tmp_path, &final_path).map_err(|error| {
                 Failure::new(
                     1,
                     "media_cache",
@@ -1638,7 +1691,11 @@ mod tests {
         std::fs::write(&saved, b"keep").unwrap();
         let index_path = media_dir.join(".index.json");
         for contents in [b"{bad json".to_vec(), vec![b' '; MAX_INDEX_BYTES + 1]] {
-            std::fs::write(&index_path, &contents).unwrap();
+            let _ = std::fs::remove_file(&index_path);
+            platform::new_private_file(&index_path)
+                .unwrap()
+                .write_all(&contents)
+                .unwrap();
             assert!(store.run_gc().await.is_err());
             assert_eq!(std::fs::read(&saved).unwrap(), b"keep");
             assert_eq!(std::fs::read(&index_path).unwrap(), contents);
@@ -2143,5 +2200,151 @@ mod tests {
             .unwrap();
         assert_eq!(err.kind, "mcp_protocol");
         assert!(!err.outcome_unknown);
+    }
+
+    #[tokio::test]
+    async fn batch_cap_and_zero_byte_index_quota_evict_expired_and_reject_protected_overflow() {
+        let (_base, media_dir) = test_media_dir();
+        let now = Arc::new(AtomicU64::new(70_000));
+        let clock_now = now.clone();
+        // Tiny max_bytes (16 B) stays undisturbed while zero-byte blobs test MAX_INDEX_FILES.
+        let store = MediaStore::with_options(
+            media_dir.clone(),
+            16,
+            60_000,
+            Duration::from_secs(2),
+            Arc::new(move || Ok(clock_now.load(Ordering::Acquire))),
+        );
+        let budget = ByteBudget::new(8 << 20);
+
+        // 257 media items in one batch are rejected before creating any staging files.
+        let over_batch: Vec<Value> = (0..=MAX_BATCH_MEDIA_FILES)
+            .map(|_| json!({"type": "image", "mimeType": "image/png", "data": ""}))
+            .collect();
+        let mut over_res = json!({"content": over_batch});
+        let mut lease = budget.empty_lease();
+        let err = store
+            .extract_and_save(&mut over_res, &mut lease, &budget)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.code, 4);
+        assert_eq!(err.kind, "mcp_protocol");
+        assert!(!media_dir.exists());
+
+        // Seed 16,384 zero-byte files: 100 expired (published_ms = 1_000) and 16,284 protected (50_000).
+        store.directory().unwrap();
+        let mut seeded = MediaIndex::default();
+        for i in 0..MAX_INDEX_FILES {
+            let name = format!("{i:032x}.bin");
+            platform::new_private_file(&media_dir.join(&name)).unwrap();
+            let published_ms = if i < 100 { 1_000 } else { 50_000 };
+            seeded.files.insert(name, FileMeta { published_ms });
+        }
+        save_index(&media_dir, &seeded).unwrap();
+
+        // Batch of 100 zero-byte blobs evicts the 100 expired entries and fills to 16,384.
+        let fit_batch: Vec<Value> = (0..100)
+            .map(|i| json!({"uri": format!("file:///{i}"), "mimeType": "image/png", "blob": ""}))
+            .collect();
+        let mut fit_res = json!({"contents": fit_batch});
+        let mut fit_lease = budget.empty_lease();
+        store
+            .extract_resource_contents(&mut fit_res, &mut fit_lease, &budget)
+            .await
+            .unwrap()
+            .unwrap()
+            .complete()
+            .await
+            .unwrap();
+        assert_eq!(load_index(&media_dir).unwrap().files.len(), MAX_INDEX_FILES);
+
+        // One more zero-byte blob while all 16,384 are protected fails before disk write.
+        let mut one_more = json!({"contents": [{"uri": "file:///extra", "blob": ""}]});
+        let mut extra_lease = budget.empty_lease();
+        let full_err = store
+            .extract_resource_contents(&mut one_more, &mut extra_lease, &budget)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(full_err.code, 1);
+        assert_eq!(full_err.kind, "media_cache_full");
+        assert_eq!(load_index(&media_dir).unwrap().files.len(), MAX_INDEX_FILES);
+
+        // Exact 256-item batch succeeds once the protection window expires.
+        now.store(200_000, Ordering::Release);
+        let max_batch: Vec<Value> = (0..MAX_BATCH_MEDIA_FILES)
+            .map(|i| json!({"uri": format!("file:///{i}"), "blob": ""}))
+            .collect();
+        let mut max_res = json!({"contents": max_batch});
+        let mut max_lease = budget.empty_lease();
+        store
+            .extract_resource_contents(&mut max_res, &mut max_lease, &budget)
+            .await
+            .unwrap()
+            .unwrap()
+            .complete()
+            .await
+            .unwrap();
+        assert_eq!(
+            load_index(&media_dir).unwrap().files.len(),
+            MAX_BATCH_MEDIA_FILES
+        );
+        drop(fit_res);
+        drop(fit_lease);
+        drop(max_res);
+        drop(max_lease);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn index_open_private_file_rejects_symlinks_hardlinks_and_weak_permissions() {
+        let (base, media_dir) = test_media_dir();
+        let store = MediaStore::with_options(
+            media_dir.clone(),
+            4096,
+            60_000,
+            Duration::from_secs(1),
+            Arc::new(|| Ok(1_000)),
+        );
+        store.directory().unwrap();
+
+        let index_path = media_dir.join(".index.json");
+        assert_eq!(
+            platform::open_private_file(&index_path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        let outside = base.path().canonicalize().unwrap().join("outside.json");
+        platform::new_private_file(&outside)
+            .unwrap()
+            .write_all(b"{}")
+            .unwrap();
+
+        // Symlink .index.json must be rejected.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &index_path).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&outside, &index_path).unwrap();
+        assert!(platform::open_private_file(&index_path).is_err());
+        assert!(store.run_gc().await.is_err());
+        std::fs::remove_file(&index_path).unwrap();
+
+        // Hardlink .index.json (nlink == 2) must be rejected.
+        std::fs::hard_link(&outside, &index_path).unwrap();
+        assert!(platform::open_private_file(&index_path).is_err());
+        assert!(store.run_gc().await.is_err());
+        std::fs::remove_file(&index_path).unwrap();
+
+        // Weak permissions (0644 on Unix) must be rejected; valid 0600 single-link succeeds.
+        save_index(&media_dir, &MediaIndex::default()).unwrap();
+        assert!(platform::open_private_file(&index_path).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&index_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(platform::open_private_file(&index_path).is_err());
+            assert!(store.run_gc().await.is_err());
+        }
     }
 }

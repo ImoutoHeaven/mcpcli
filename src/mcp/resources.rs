@@ -14,6 +14,7 @@ use super::{
 use crate::budget::{ByteLease, Leased, format_bytes};
 
 pub const MAX_RESOURCE_URI_BYTES: usize = 8 * 1024;
+pub const MAX_RESOURCE_CONTENTS: usize = 256;
 const MAX_RESOURCE_PAGES: usize = 256;
 const MAX_RESOURCES: usize = 10_000;
 
@@ -317,11 +318,21 @@ pub async fn read_resource_raw(
             .into());
         }
         let (_, raw, lease) = observed_result(conn.ingress.take(), Some("resources/read"), false)?;
-        if raw.get("contents").and_then(Value::as_array).is_none() {
+        let Some(contents) = raw.get("contents").and_then(Value::as_array) else {
             return Err(Failure::new(
                 4,
                 "mcp_protocol",
                 "resources/read response is missing 'contents' array",
+            )
+            .into());
+        };
+        if contents.len() > MAX_RESOURCE_CONTENTS {
+            return Err(Failure::new(
+                4,
+                "mcp_protocol",
+                format!(
+                    "resources/read response exceeds the {MAX_RESOURCE_CONTENTS} content item limit"
+                ),
             )
             .into());
         }
@@ -702,6 +713,118 @@ mod tests {
         drop(server);
         conn.close().await.unwrap();
         drop(conn);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn read_resource_raw_enforces_256_item_cap_and_list_rejects_oversized_cursor() {
+        let budget = crate::budget::ByteBudget::new(4 << 20);
+        let (mut conn, mut server) = test_connection(budget.clone(), 1 << 20, true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let exact_items: Vec<Value> = (0..MAX_RESOURCE_CONTENTS)
+            .map(|i| json!({"uri": format!("file:///{i}.txt"), "text": "x"}))
+            .collect();
+        let mut ok_fut = Box::pin(read_resource_raw(&conn, "file:///batch", deadline));
+        let req = tokio::select! {
+            res = &mut ok_fut => panic!("early finish: {res:?}"),
+            req = read_req(&mut server) => req,
+        };
+        write_resp(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": req["id"], "result": {"contents": exact_items}}),
+        )
+        .await;
+        let (raw, lease) = ok_fut.await.unwrap();
+        assert_eq!(
+            raw["contents"].as_array().unwrap().len(),
+            MAX_RESOURCE_CONTENTS
+        );
+        drop(raw);
+        drop(lease);
+
+        let over_items: Vec<Value> = (0..=MAX_RESOURCE_CONTENTS)
+            .map(|i| json!({"uri": format!("file:///{i}.txt"), "text": "x"}))
+            .collect();
+        let mut err_fut = Box::pin(read_resource_raw(&conn, "file:///batch", deadline));
+        let req = tokio::select! {
+            res = &mut err_fut => panic!("early finish: {res:?}"),
+            req = read_req(&mut server) => req,
+        };
+        write_resp(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": req["id"], "result": {"contents": over_items}}),
+        )
+        .await;
+        let err = err_fut.await.unwrap_err();
+        assert_eq!(err.code, 4);
+        assert_eq!(err.kind, "mcp_protocol");
+
+        // Oversized nextCursor (> 64 KiB) in resources/list becomes exit 4 mcp_protocol.
+        let huge_cursor = "x".repeat(super::super::ingress::MAX_CURSOR_BYTES + 1);
+        let mut list_fut = Box::pin(list_resources(&conn, deadline));
+        let req = tokio::select! {
+            res = &mut list_fut => panic!("early finish: {res:?}"),
+            req = read_req(&mut server) => req,
+        };
+        write_resp(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": {"resources": [], "nextCursor": huge_cursor}
+            }),
+        )
+        .await;
+        let err = list_fut.await.unwrap_err();
+        assert_eq!(err.code, 4);
+        assert_eq!(err.kind, "mcp_protocol");
+
+        drop(server);
+        conn.close().await.unwrap();
+        drop(conn);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_connection_without_close_immediately_releases_tool_cache_lease() {
+        let budget = crate::budget::ByteBudget::new(1 << 20);
+        let (conn, mut server) = test_connection(budget.clone(), 64 * 1024, true);
+        // Retain a clone of the shared cache handle (simulating an in-flight service Handler)
+        // to prove McpConnection::drop explicitly clears the cached lease synchronously.
+        let shared_cache = conn.tool_cache.clone();
+
+        let mut list_fut = Box::pin(conn.list_tools(Duration::from_secs(5)));
+        let req = tokio::select! {
+            res = &mut list_fut => panic!("early finish: {res:?}"),
+            req = read_req(&mut server) => req,
+        };
+        assert_eq!(req["method"], "tools/list");
+        write_resp(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": {
+                    "tools": [{
+                        "name": "echo",
+                        "description": "d".repeat(2048),
+                        "inputSchema": {"type": "object"}
+                    }]
+                }
+            }),
+        )
+        .await;
+        let tools = list_fut.await.unwrap();
+        assert_eq!(tools.len(), 1);
+        drop(tools);
+        assert!(shared_cache.get_fresh(Instant::now()).is_some());
+        assert!(budget.used() > 2048);
+
+        drop(conn);
+        assert!(shared_cache.get_fresh(Instant::now()).is_none());
+        drop(server);
+        drop(shared_cache);
         assert_eq!(budget.used(), 0);
     }
 }

@@ -152,6 +152,7 @@ pub struct McpConnection {
 
 impl Drop for McpConnection {
     fn drop(&mut self) {
+        self.tool_cache.clear();
         if let Some(capture) = self.stderr_capture.take() {
             capture.abort();
         }

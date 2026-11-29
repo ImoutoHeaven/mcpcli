@@ -72,6 +72,17 @@ pub fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn validate_private_file(file: &File, path: &Path) -> io::Result<()> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != uid() || meta.nlink() != 1 || meta.mode() & 0o777 != 0o600 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "runtime file must be a single-link regular file owned by this user with mode 0600",
+        ));
+    }
+    check_private_acl(file, path)
+}
+
 pub fn secure_file(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -82,11 +93,27 @@ pub fn secure_file(path: &Path) -> Result<File> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
         .context("cannot open private runtime file")?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.uid() != uid() || meta.nlink() != 1 || meta.mode() & 0o777 != 0o600 {
-        bail!("runtime file must be a single-link regular file owned by this user with mode 0600");
+    validate_private_file(&file, path)?;
+    Ok(file)
+}
+
+pub fn open_nofollow_file(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "input must be a regular file",
+        ));
     }
-    check_private_acl(&file, path)?;
+    Ok(file)
+}
+
+pub fn open_private_file(path: &Path) -> io::Result<File> {
+    let file = open_nofollow_file(path)?;
+    validate_private_file(&file, path)?;
     Ok(file)
 }
 

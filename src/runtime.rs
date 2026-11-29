@@ -235,10 +235,11 @@ impl State {
         }
     }
     pub fn load(paths: &Paths) -> Result<Option<Self>> {
-        if !paths.state_path().try_exists()? {
-            return Ok(None);
-        }
-        let file = secure_file(&paths.state_path())?;
+        let file = match platform::open_private_file(&paths.state_path()) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("cannot open daemon state record"),
+        };
         let bytes = crate::json::read_limited(file, 16 << 10)?;
         Ok(Some(
             serde_json::from_slice(&bytes).context("invalid daemon state record")?,
@@ -256,7 +257,7 @@ impl State {
             file.write_all(&serde_json::to_vec(self)?)?;
             file.sync_all()?;
             drop(file);
-            platform::replace_file(&path, &paths.state_path())?;
+            platform::replace_file_with_retry(&path, &paths.state_path())?;
             platform::sync_directory(&paths.directory)?;
             Ok(())
         })();

@@ -205,6 +205,23 @@ pub(super) fn private_dir_with(
     Ok(())
 }
 
+fn validate_private_file(file: &File) -> io::Result<()> {
+    let meta = file.metadata()?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if !meta.is_file()
+        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || info.nNumberOfLinks != 1
+    {
+        return Err(refuse(
+            "runtime file must be a single-link regular file, not a reparse point",
+        ));
+    }
+    check_security(file, true)
+}
+
 fn create_file(path: &Path, disposition: u32) -> io::Result<File> {
     let attributes = SecurityAttributes::owner_only(false)?;
     let name = wide(path.as_os_str())?;
@@ -225,20 +242,44 @@ fn create_file(path: &Path, disposition: u32) -> io::Result<File> {
         return Err(io::Error::last_os_error());
     }
     let file = unsafe { File::from_raw_handle(handle) };
+    validate_private_file(&file)?;
+    Ok(file)
+}
+
+pub fn open_nofollow_file(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
     let meta = file.metadata()?;
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if !meta.is_file()
-        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || info.nNumberOfLinks != 1
-    {
-        return Err(refuse(
-            "runtime file must be a single-link regular file, not a reparse point",
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "input must be a regular file, not a reparse point",
         ));
     }
-    check_security(&file, true)?;
+    Ok(file)
+}
+
+pub fn open_private_file(path: &Path) -> io::Result<File> {
+    let name = wide(path.as_os_str())?;
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            windows_sys::Win32::Foundation::GENERIC_READ | READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_handle(handle) };
+    validate_private_file(&file)?;
     Ok(file)
 }
 

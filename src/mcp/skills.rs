@@ -13,7 +13,7 @@ use tokio::time::{Instant, timeout};
 use super::{
     connection::McpConnection,
     ingress::{busy_capture, observed_result, service_failure},
-    resources::read_resource_raw,
+    resources::{read_resource_raw, validate_resource_uri},
     types::McpOpError as Failure,
 };
 use crate::{
@@ -471,6 +471,16 @@ async fn read_resource_single(
     uri: &str,
     deadline: Instant,
 ) -> std::result::Result<(Value, ByteLease), Failure> {
+    validate_resource_uri(uri).map_err(|err| {
+        Failure::new(
+            4,
+            "skill_integrity",
+            format!(
+                "Remote skill resource URI failed validation: {}",
+                err.message
+            ),
+        )
+    })?;
     let (mut raw, lease) = read_resource_raw(conn, uri, deadline).await?;
     let Some(contents) = raw.get_mut("contents").and_then(Value::as_array_mut) else {
         return Err(Failure::new(
@@ -706,7 +716,11 @@ pub async fn skills_show(
     let (mut skill, from_list) = resolve_remote_skill(conn, server, selector, deadline).await?;
     let (text, mut lease) = match fetch_and_verify_skill_md(conn, server, &skill, deadline).await {
         Ok(pair) => pair,
-        Err(err) if from_list && err.kind == "skill_integrity" => {
+        Err(err)
+            if from_list
+                && err.kind == "skill_integrity"
+                && validate_resource_uri(&skill.uri).is_ok() =>
+        {
             skill = get_skill_once(conn, server, &skill.uri, deadline).await?;
             fetch_and_verify_skill_md(conn, server, &skill, deadline).await?
         }
@@ -1046,7 +1060,11 @@ pub async fn skills_read(
     let verified = match fetch_and_verify_resource(conn, server, &skill, &file_uri, deadline).await
     {
         Ok(res) => res,
-        Err(err) if from_list && err.kind == "skill_integrity" => {
+        Err(err)
+            if from_list
+                && err.kind == "skill_integrity"
+                && validate_resource_uri(&skill.uri).is_ok() =>
+        {
             skill = get_skill_once(conn, server, &skill.uri, deadline).await?;
             fetch_and_verify_resource(conn, server, &skill, &file_uri, deadline).await?
         }
@@ -1635,6 +1653,108 @@ mod tests {
         .expect("SKILL.md blob must be rejected");
         assert_eq!(err.code, 4);
         assert_eq!(err.kind, "skill_integrity");
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn malformed_remote_skill_uri_maps_to_exit_4_instead_of_arguments() {
+        let budget = crate::budget::ByteBudget::new(1 << 20);
+        let (mut conn, mut server) = test_connection(budget.clone());
+        let media_tmp = tempfile::tempdir().unwrap();
+        let media = MediaStore::with_options(
+            media_tmp.path().join("media"),
+            4096,
+            60_000,
+            Duration::from_secs(1),
+            std::sync::Arc::new(|| Ok(1_000)),
+        );
+
+        let oversized_uri = format!(
+            "skill://host/{}/demo/SKILL.md",
+            "a".repeat(super::super::resources::MAX_RESOURCE_URI_BYTES)
+        );
+        let c1_uri = "skill://host/\u{0085}/demo/SKILL.md".to_owned();
+
+        for bad_uri in [oversized_uri, c1_uri] {
+            let remote_skill = Skill::new(
+                bad_uri,
+                SkillFrontmatter::new("demo", "desc"),
+                SkillResources::Dynamic,
+            );
+            let mut show_fut = Box::pin(skills_show(&conn, "srv", "demo", Duration::from_secs(5)));
+            let get_req = tokio::select! {
+                res = &mut show_fut => panic!("early finish: {res:?}"),
+                req = request(&mut server) => req,
+            };
+            assert_eq!(get_req["method"], "skills/get");
+            reply(
+                &mut server,
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": get_req["id"],
+                    "error": {"code": -32602, "message": "use published URI"}
+                }),
+            )
+            .await;
+            let list_req = tokio::select! {
+                res = &mut show_fut => panic!("early finish: {res:?}"),
+                req = request(&mut server) => req,
+            };
+            assert_eq!(list_req["method"], "skills/list");
+            reply(
+                &mut server,
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": list_req["id"],
+                    "result": {"skills": [remote_skill]}
+                }),
+            )
+            .await;
+            let err = show_fut.await.unwrap_err();
+            assert_eq!(err.code, 4);
+            assert_eq!(err.kind, "skill_integrity");
+        }
+
+        // Near-limit remote skill.uri (< 8 KiB) + valid local rel_path exceeding 8 KiB
+        // after concatenation must also return exit 4, never exit 2 ("arguments").
+        let near_limit_uri = format!(
+            "skill://host/{}/demo/SKILL.md",
+            "b".repeat(super::super::resources::MAX_RESOURCE_URI_BYTES - 32)
+        );
+        assert!(validate_resource_uri(&near_limit_uri).is_ok());
+        let near_skill = Skill::new(
+            near_limit_uri,
+            SkillFrontmatter::new("demo", "desc"),
+            SkillResources::Dynamic,
+        );
+        let mut read_fut = Box::pin(skills_read(
+            &conn,
+            "srv",
+            "demo",
+            "references/extra-long-guide-filename.md",
+            true,
+            &media,
+            Duration::from_secs(5),
+        ));
+        let get_req = tokio::select! {
+            _ = &mut read_fut => panic!("early finish"),
+            req = request(&mut server) => req,
+        };
+        reply(
+            &mut server,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": get_req["id"],
+                "result": {"skill": near_skill}
+            }),
+        )
+        .await;
+        let Err(err) = read_fut.await else {
+            panic!("expected error for oversized skill resource URI");
+        };
+        assert_eq!(err.code, 4);
+        assert_eq!(err.kind, "skill_integrity");
+
+        drop(server);
+        conn.close().await.unwrap();
+        drop(conn);
         assert_eq!(budget.used(), 0);
     }
 }

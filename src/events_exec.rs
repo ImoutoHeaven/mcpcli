@@ -73,17 +73,11 @@ impl CursorStore {
     }
 
     pub fn read(&self) -> io::Result<Option<String>> {
-        let file = match platform::open_input(&self.path) {
+        let file = match platform::open_nofollow_file(&self.path) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err),
         };
-        if !file.metadata()?.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cursor file must be a regular file",
-            ));
-        }
         let mut buf = Vec::new();
         file.take((MAX_CURSOR_BYTES + 1) as u64)
             .read_to_end(&mut buf)?;
@@ -863,8 +857,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("c.cursor");
         std::fs::write(&path, "boot:99\r\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         let store = CursorStore::new(&path);
         assert_eq!(store.read().unwrap().as_deref(), Some("boot:99\r\n"));
+
+        let link_path = dir.path().join("link.cursor");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&path, &link_path).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&path, &link_path).unwrap();
+        assert!(CursorStore::new(&link_path).read().is_err());
+        std::fs::remove_file(&link_path).unwrap();
+
         for cursor in ["", " ", " leading and trailing ", "\nopaque\r\n", "游标 "] {
             store.write(cursor).unwrap();
             assert_eq!(store.read().unwrap().as_deref(), Some(cursor));
