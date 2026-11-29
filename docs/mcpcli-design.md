@@ -1017,9 +1017,9 @@ without a digest use the explicit policy checks.
 Login commits and logout use the same lock, so a completed renewal cannot
 overwrite a later login or restore a logged-out credential. The complete
 renewal exchange, including its response body, has a 15-second deadline. If the
-token endpoint rejects renewal with `invalid_grant`, `invalid_client`, or
-`unauthorized_client`, `mcpcli` clears `refresh_token` on disk and sets
-`entry.expires_at = Some(0)` under the credential lock. It invalidates only the
+token endpoint returns `invalid_client` or `unauthorized_client`, `mcpcli` clears
+`refresh_token` on disk and sets `entry.expires_at = Some(0)` under the credential
+lock. Refresh-token renewal also does this for `invalid_grant`. It invalidates only the
 matching stored credential: M2M renewal matches the previous access token and
 client ID; refresh-token renewal matches the previous refresh token. This
 preserves a concurrent `auth login` and withholds invalidated tokens from
