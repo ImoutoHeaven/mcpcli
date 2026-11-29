@@ -2,7 +2,7 @@
 use super::error::mcp_error_for_server;
 use super::state::{App, ExecuteDeadlines};
 use crate::budget::{ByteBudget, ByteLease};
-use crate::discovery::safe_text;
+use crate::discovery::truncate_single_line;
 use crate::ipc::Failure;
 use crate::mcp::{MAX_CONNECT, McpConnection};
 use crate::media::InflightBatch;
@@ -17,9 +17,54 @@ pub const MAX_GREP_CONCURRENCY: usize = 4;
 pub const MAX_GREP_LIMIT: usize = 1000;
 pub const DEFAULT_GREP_LIMIT: usize = 50;
 pub const MAX_GREP_DESCRIPTION_CHARS: usize = 256;
+pub const MAX_GREP_PATTERN_BYTES: usize = 4096;
+pub const MAX_GREP_SERVER_ARGS: usize = 64;
 
 const GREP_DEADLINE_MARGIN: Duration = Duration::from_millis(250);
 const GREP_SMALL_BUDGET_THRESHOLD: Duration = Duration::from_millis(500);
+
+pub fn validate_grep_inputs(
+    pattern: &str,
+    servers: &[String],
+    limit: usize,
+) -> std::result::Result<(), Failure> {
+    if pattern.is_empty() {
+        return Err(Failure::new(
+            2,
+            "invalid_pattern",
+            "grep pattern must not be empty",
+        ));
+    }
+    if pattern.len() > MAX_GREP_PATTERN_BYTES {
+        return Err(Failure::new(
+            2,
+            "invalid_pattern",
+            format!("grep pattern exceeds the {MAX_GREP_PATTERN_BYTES} byte limit"),
+        ));
+    }
+    if pattern.contains('\0') {
+        return Err(Failure::new(
+            2,
+            "invalid_pattern",
+            "grep pattern must not contain NUL bytes",
+        ));
+    }
+    if !(1..=MAX_GREP_LIMIT).contains(&limit) {
+        return Err(Failure::new(
+            2,
+            "invalid_limit",
+            format!("grep limit must be between 1 and {MAX_GREP_LIMIT}"),
+        ));
+    }
+    if servers.len() > MAX_GREP_SERVER_ARGS {
+        return Err(Failure::new(
+            2,
+            "invalid_arguments",
+            format!("grep accepts at most {MAX_GREP_SERVER_ARGS} servers"),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrepMatch {
@@ -30,19 +75,41 @@ pub struct GrepMatch {
     pub annotations: Value,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct GrepServerOutcome {
     pub server: String,
     pub matches: Vec<GrepMatch>,
+    pub matched_count: usize,
+    pub lease: Option<ByteLease>,
     pub skipped: bool,
     pub error: Option<Failure>,
 }
 
 impl GrepServerOutcome {
+    #[cfg(test)]
     pub fn matched(server: String, matches: Vec<GrepMatch>) -> Self {
+        let matched_count = matches.len();
         Self {
             server,
             matches,
+            matched_count,
+            lease: None,
+            skipped: false,
+            error: None,
+        }
+    }
+
+    pub fn matched_leased(
+        server: String,
+        matches: Vec<GrepMatch>,
+        matched_count: usize,
+        lease: ByteLease,
+    ) -> Self {
+        Self {
+            server,
+            matches,
+            matched_count,
+            lease: Some(lease),
             skipped: false,
             error: None,
         }
@@ -52,6 +119,8 @@ impl GrepServerOutcome {
         Self {
             server,
             matches: Vec::new(),
+            matched_count: 0,
+            lease: None,
             skipped: true,
             error: None,
         }
@@ -61,6 +130,8 @@ impl GrepServerOutcome {
         Self {
             server,
             matches: Vec::new(),
+            matched_count: 0,
+            lease: None,
             skipped: false,
             error: Some(error),
         }
@@ -68,20 +139,19 @@ impl GrepServerOutcome {
 }
 
 fn truncate_description(raw: &str) -> String {
-    safe_text(raw)
-        .chars()
-        .take(MAX_GREP_DESCRIPTION_CHARS)
-        .collect()
+    truncate_single_line(raw, MAX_GREP_DESCRIPTION_CHARS)
 }
 
-pub fn collect_matches_from_pages(
+pub fn collect_matches_bounded(
     server: &str,
     pages: &[Value],
     pattern: &str,
-    case_sensitive: bool,
-) -> Vec<GrepMatch> {
-    let needle = (!case_sensitive).then(|| pattern.to_lowercase());
-    let mut matches = Vec::new();
+    lowered_needle: Option<&str>,
+    limit: usize,
+    budget: &Arc<ByteBudget>,
+) -> std::result::Result<(Vec<GrepMatch>, usize, ByteLease), Failure> {
+    let mut candidates: Vec<(&str, &str, bool, &Value)> = Vec::new();
+    let mut candidates_lease = budget.empty_lease();
     for page in pages {
         let Some(tools) = page.get("tools").and_then(Value::as_array) else {
             continue;
@@ -94,32 +164,114 @@ pub fn collect_matches_from_pages(
                 .get("description")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let (name_matched, desc_matched) = if let Some(needle) = &needle {
-                (
-                    name.to_lowercase().contains(needle),
-                    raw_desc.to_lowercase().contains(needle),
-                )
+            let matched = if let Some(needle) = lowered_needle {
+                let _name_scratch = budget
+                    .try_acquire(name.len().saturating_mul(4))
+                    .ok_or_else(|| {
+                        Failure::new(
+                            1,
+                            "memory_limit_exceeded",
+                            "grep tool matching exceeds the active memory limit",
+                        )
+                    })?;
+                let name_matched = name.to_lowercase().contains(needle);
+                drop(_name_scratch);
+                if name_matched {
+                    Some(true)
+                } else {
+                    let _desc_scratch = budget
+                        .try_acquire(raw_desc.len().saturating_mul(4))
+                        .ok_or_else(|| {
+                            Failure::new(
+                                1,
+                                "memory_limit_exceeded",
+                                "grep tool matching exceeds the active memory limit",
+                            )
+                        })?;
+                    let desc_matched = raw_desc.to_lowercase().contains(needle);
+                    drop(_desc_scratch);
+                    desc_matched.then_some(false)
+                }
+            } else if name.contains(pattern) {
+                Some(true)
+            } else if raw_desc.contains(pattern) {
+                Some(false)
             } else {
-                (name.contains(pattern), raw_desc.contains(pattern))
+                None
             };
-            if !name_matched && !desc_matched {
+            let Some(name_matched) = matched else {
                 continue;
+            };
+            if !candidates_lease.try_grow(std::mem::size_of::<(&str, &str, bool, &Value)>()) {
+                return Err(Failure::new(
+                    1,
+                    "memory_limit_exceeded",
+                    "grep candidate list exceeds the active memory limit",
+                ));
             }
-            let annotations = tool
-                .get("annotations")
-                .filter(|v| !v.is_null())
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            matches.push(GrepMatch {
-                server: server.to_owned(),
-                name: name.to_owned(),
-                name_matched,
-                description: truncate_description(raw_desc),
-                annotations,
-            });
+            candidates.push((name, raw_desc, name_matched, tool));
         }
     }
-    matches
+
+    let matched_count = candidates.len();
+    candidates.sort_by(|a, b| (!a.2).cmp(&(!b.2)).then_with(|| a.0.cmp(b.0)));
+    candidates.truncate(limit);
+
+    let mut matches_lease = budget.empty_lease();
+    let mut matches = Vec::with_capacity(candidates.len());
+    for (name, raw_desc, name_matched, tool) in candidates {
+        let description = truncate_description(raw_desc);
+        let raw_annotations = tool.get("annotations").filter(|v| !v.is_null());
+        let ann_bytes = match raw_annotations {
+            Some(v) => crate::json::serialized_len(v).map_err(|e| {
+                Failure::new(1, "internal", format!("cannot size tool annotations: {e}"))
+            })?,
+            None => 2,
+        };
+        let entry_bytes = server
+            .len()
+            .saturating_add(name.len())
+            .saturating_add(description.capacity())
+            .saturating_add(ann_bytes)
+            .saturating_add(std::mem::size_of::<GrepMatch>());
+        if !matches_lease.try_grow(entry_bytes) {
+            return Err(Failure::new(
+                1,
+                "memory_limit_exceeded",
+                "grep matches exceed the active memory limit",
+            ));
+        }
+        let annotations = raw_annotations.cloned().unwrap_or_else(|| json!({}));
+        matches.push(GrepMatch {
+            server: server.to_owned(),
+            name: name.to_owned(),
+            name_matched,
+            description,
+            annotations,
+        });
+    }
+    drop(candidates_lease);
+    Ok((matches, matched_count, matches_lease))
+}
+
+#[cfg(test)]
+pub fn collect_matches_from_pages(
+    server: &str,
+    pages: &[Value],
+    pattern: &str,
+    case_sensitive: bool,
+) -> Vec<GrepMatch> {
+    let needle = (!case_sensitive).then(|| pattern.to_lowercase());
+    collect_matches_bounded(
+        server,
+        pages,
+        pattern,
+        needle.as_deref(),
+        usize::MAX,
+        ByteBudget::global(),
+    )
+    .map(|(matches, _, _)| matches)
+    .unwrap_or_default()
 }
 
 pub fn build_grep_response(
@@ -131,17 +283,25 @@ pub fn build_grep_response(
     outcomes.sort_by(|a, b| a.server.cmp(&b.server));
 
     let mut all_matches = Vec::new();
+    let mut total_matches = 0usize;
+    let mut held_lease = budget.empty_lease();
     let mut searched_servers = Vec::new();
     let mut skipped_servers = Vec::new();
     let mut errors = Vec::new();
 
     for outcome in outcomes {
+        if let Some(lease) = outcome.lease {
+            held_lease.merge(lease);
+        }
         if outcome.skipped {
             skipped_servers.push(outcome.server);
             continue;
         }
         searched_servers.push(outcome.server.clone());
         if let Some(err) = outcome.error {
+            if err.kind == "memory_limit_exceeded" {
+                return Err(err);
+            }
             errors.push(json!({
                 "server": outcome.server,
                 "error": {
@@ -151,6 +311,7 @@ pub fn build_grep_response(
                 }
             }));
         } else {
+            total_matches = total_matches.saturating_add(outcome.matched_count);
             all_matches.extend(outcome.matches);
         }
     }
@@ -162,7 +323,6 @@ pub fn build_grep_response(
             .then_with(|| a.name.cmp(&b.name))
     });
 
-    let total_matches = all_matches.len();
     let truncated = total_matches > limit;
     all_matches.truncate(limit);
 
@@ -190,14 +350,18 @@ pub fn build_grep_response(
 
     let bytes = crate::json::serialized_len(&value)
         .map_err(|e| Failure::new(1, "internal", format!("cannot size grep response: {e}")))?;
-    let lease = budget.try_acquire(bytes).ok_or_else(|| {
-        Failure::new(
-            1,
-            "memory_limit_exceeded",
-            "grep response exceeds the active memory limit",
-        )
-    })?;
-    Ok((value, lease))
+    if bytes > held_lease.bytes() {
+        if !held_lease.try_grow(bytes - held_lease.bytes()) {
+            return Err(Failure::new(
+                1,
+                "memory_limit_exceeded",
+                "grep response exceeds the active memory limit",
+            ));
+        }
+    } else {
+        held_lease.shrink_to(bytes);
+    }
+    Ok((value, held_lease))
 }
 
 /// Exit code priority per spec §3.4.3: `0` if at least one server succeeded (or all were skipped
@@ -225,7 +389,7 @@ pub fn grep_exit_code(value: &Value) -> i32 {
     if all_timeouts { 5 } else { 4 }
 }
 
-pub(super) fn grep_subtask_deadline(pre_dispatch: Instant) -> Instant {
+pub fn grep_subtask_deadline(pre_dispatch: Instant) -> Instant {
     let now = Instant::now();
     let remaining = pre_dispatch.saturating_duration_since(now);
     let margin = if remaining <= GREP_SMALL_BUDGET_THRESHOLD {
@@ -264,12 +428,28 @@ impl App {
             unique.into_iter().collect()
         };
 
+        let mut _needle_lease = self.options.budget.empty_lease();
+        let lowered_needle = if params.case_sensitive {
+            None
+        } else {
+            if !_needle_lease.try_grow(params.pattern.len().saturating_mul(4)) {
+                return Err(Failure::new(
+                    1,
+                    "memory_limit_exceeded",
+                    "grep pattern exceeds the active memory limit",
+                ));
+            }
+            Some(params.pattern.to_lowercase())
+        };
+
         let grep_deadline = grep_subtask_deadline(params.deadlines.pre_dispatch);
+        let needle_ref = lowered_needle.as_deref();
         let outcomes: Vec<GrepServerOutcome> = stream::iter(targets)
-            .map(|server| self.grep_one_server(server, &params, grep_deadline))
+            .map(|server| self.grep_one_server(server, &params, needle_ref, grep_deadline))
             .buffer_unordered(MAX_GREP_CONCURRENCY)
             .collect()
             .await;
+        drop(_needle_lease);
 
         let (value, lease) =
             build_grep_response(params.pattern, params.limit, outcomes, &self.options.budget)?;
@@ -280,28 +460,67 @@ impl App {
         &self,
         server: String,
         params: &ToolsGrepParams<'_>,
+        lowered_needle: Option<&str>,
+        grep_deadline: Instant,
+    ) -> GrepServerOutcome {
+        match timeout_at(
+            grep_deadline,
+            self.grep_one_server_inner(&server, params, lowered_needle, grep_deadline),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => GrepServerOutcome::failed(
+                server,
+                Failure::new(5, "timeout", "grep deadline exceeded"),
+            ),
+        }
+    }
+
+    async fn grep_one_server_inner(
+        &self,
+        server: &str,
+        params: &ToolsGrepParams<'_>,
+        lowered_needle: Option<&str>,
         grep_deadline: Instant,
     ) -> GrepServerOutcome {
         let ToolsGrepParams {
             pattern,
             connected_only,
-            case_sensitive,
+            limit,
             refresh,
             ..
         } = *params;
-        let Some(server_state) = self.servers.get(&server) else {
+        let server_owned = server.to_owned();
+        let Some(server_state) = self.servers.get(server) else {
             return GrepServerOutcome::failed(
-                server.clone(),
+                server_owned,
                 Failure::new(2, "unknown_server", format!("unknown server {server:?}")),
             );
         };
 
+        let finish_pages = |pages: &[Value]| -> GrepServerOutcome {
+            match collect_matches_bounded(
+                server,
+                pages,
+                pattern,
+                lowered_needle,
+                limit,
+                &self.options.budget,
+            ) {
+                Ok((matches, count, lease)) => {
+                    GrepServerOutcome::matched_leased(server.to_owned(), matches, count, lease)
+                }
+                Err(err) => GrepServerOutcome::failed(server.to_owned(), err),
+            }
+        };
+
         if connected_only {
             let Ok(mut state) = server_state.try_lock() else {
-                return GrepServerOutcome::skipped(server);
+                return GrepServerOutcome::skipped(server_owned);
             };
             if state.lost || state.connection.is_none() {
-                return GrepServerOutcome::skipped(server);
+                return GrepServerOutcome::skipped(server_owned);
             }
             if state
                 .connection
@@ -309,43 +528,31 @@ impl App {
                 .is_some_and(McpConnection::is_closed)
             {
                 state.mark_lost();
-                return GrepServerOutcome::skipped(server);
+                return GrepServerOutcome::skipped(server_owned);
             }
             state.evict_expired_tool_cache();
             if !refresh && let Some(conn) = state.connection.as_ref() {
                 if let Some(catalog) = conn.fresh_tool_catalog() {
                     drop(state);
-                    let matches = collect_matches_from_pages(
-                        &server,
-                        catalog.pages(),
-                        pattern,
-                        case_sensitive,
-                    );
-                    return GrepServerOutcome::matched(server, matches);
+                    return finish_pages(catalog.pages());
                 }
                 if conn.is_closed() {
                     state.mark_lost();
-                    return GrepServerOutcome::skipped(server);
+                    return GrepServerOutcome::skipped(server_owned);
                 }
             }
-            let _work = match timeout_at(grep_deadline, self.work.acquire()).await {
-                Ok(Ok(permit)) => permit,
-                Ok(Err(_)) => {
-                    return GrepServerOutcome::failed(
-                        server,
-                        Failure::new(1, "stopping", "daemon is stopping"),
-                    );
-                }
+            let _work = match self.work.acquire().await {
+                Ok(permit) => permit,
                 Err(_) => {
                     return GrepServerOutcome::failed(
-                        server,
-                        Failure::new(5, "timeout", "grep timed out while queued"),
+                        server_owned,
+                        Failure::new(1, "stopping", "daemon is stopping"),
                     );
                 }
             };
             if Instant::now() >= grep_deadline {
                 return GrepServerOutcome::failed(
-                    server,
+                    server_owned,
                     Failure::new(5, "timeout", "grep deadline exceeded"),
                 );
             }
@@ -357,31 +564,15 @@ impl App {
             drop(_work);
             drop(state);
             return match res {
-                Ok(catalog) => {
-                    let matches = collect_matches_from_pages(
-                        &server,
-                        catalog.pages(),
-                        pattern,
-                        case_sensitive,
-                    );
-                    GrepServerOutcome::matched(server, matches)
-                }
+                Ok(catalog) => finish_pages(catalog.pages()),
                 Err(err) => {
-                    let failure = mcp_error_for_server(err, false, Some(&server));
-                    GrepServerOutcome::failed(server, failure)
+                    let failure = mcp_error_for_server(err, false, Some(server));
+                    GrepServerOutcome::failed(server_owned, failure)
                 }
             };
         }
 
-        let mut state = match timeout_at(grep_deadline, server_state.lock()).await {
-            Ok(guard) => guard,
-            Err(_) => {
-                return GrepServerOutcome::failed(
-                    server,
-                    Failure::new(5, "timeout", "grep timed out waiting for server lock"),
-                );
-            }
-        };
+        let mut state = server_state.lock().await;
         state.evict_expired_tool_cache();
         if state.lost
             || state
@@ -389,42 +580,34 @@ impl App {
                 .as_ref()
                 .is_some_and(McpConnection::is_closed)
         {
-            let err = state.session_lost(&server).await;
-            return GrepServerOutcome::failed(server, err);
+            let err = state.session_lost(server).await;
+            return GrepServerOutcome::failed(server_owned, err);
         }
 
         // Cache-hit fast path: borrow Arc<CachedToolCatalog> without taking self.work.
         if !refresh && let Some(conn) = state.connection.as_ref() {
             if let Some(catalog) = conn.fresh_tool_catalog() {
                 drop(state);
-                let matches =
-                    collect_matches_from_pages(&server, catalog.pages(), pattern, case_sensitive);
-                return GrepServerOutcome::matched(server, matches);
+                return finish_pages(catalog.pages());
             }
             if conn.is_closed() {
-                let err = state.session_lost(&server).await;
-                return GrepServerOutcome::failed(server, err);
+                let err = state.session_lost(server).await;
+                return GrepServerOutcome::failed(server_owned, err);
             }
         }
 
-        let _work = match timeout_at(grep_deadline, self.work.acquire()).await {
-            Ok(Ok(permit)) => permit,
-            Ok(Err(_)) => {
-                return GrepServerOutcome::failed(
-                    server,
-                    Failure::new(1, "stopping", "daemon is stopping"),
-                );
-            }
+        let _work = match self.work.acquire().await {
+            Ok(permit) => permit,
             Err(_) => {
                 return GrepServerOutcome::failed(
-                    server,
-                    Failure::new(5, "timeout", "grep timed out while queued"),
+                    server_owned,
+                    Failure::new(1, "stopping", "daemon is stopping"),
                 );
             }
         };
         if Instant::now() >= grep_deadline {
             return GrepServerOutcome::failed(
-                server,
+                server_owned,
                 Failure::new(5, "timeout", "grep deadline exceeded"),
             );
         }
@@ -434,11 +617,11 @@ impl App {
                 .min(MAX_CONNECT);
             if connect_budget.is_zero() {
                 return GrepServerOutcome::failed(
-                    server,
+                    server_owned,
                     Failure::new(5, "timeout", "grep deadline exceeded before connecting"),
                 );
             }
-            let config = &self.config.config.servers[&server];
+            let config = &self.config.config.servers[server];
             match McpConnection::connect_with_limits(
                 config,
                 connect_budget,
@@ -451,8 +634,8 @@ impl App {
                     state.conn_id = state.conn_id.wrapping_add(1);
                 }
                 Err(err) => {
-                    let failure = mcp_error_for_server(err, false, Some(&server));
-                    return GrepServerOutcome::failed(server, failure);
+                    let failure = mcp_error_for_server(err, false, Some(server));
+                    return GrepServerOutcome::failed(server_owned, failure);
                 }
             }
         }
@@ -467,15 +650,170 @@ impl App {
         drop(_work);
         drop(state);
         match res {
-            Ok(catalog) => {
-                let matches =
-                    collect_matches_from_pages(&server, catalog.pages(), pattern, case_sensitive);
-                GrepServerOutcome::matched(server, matches)
-            }
+            Ok(catalog) => finish_pages(catalog.pages()),
             Err(err) => {
-                let failure = mcp_error_for_server(err, false, Some(&server));
-                GrepServerOutcome::failed(server, failure)
+                let failure = mcp_error_for_server(err, false, Some(server));
+                GrepServerOutcome::failed(server_owned, failure)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::LoadedConfig;
+    use crate::daemon::state::{CallCancelSlot, DaemonOptions, ServerState};
+    use crate::mcp::McpLimits;
+    use crate::runtime::{Paths, State};
+    use std::collections::BTreeMap;
+    use tokio::sync::{Mutex, Semaphore};
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn collect_matches_bounded_skips_unselected_annotations_and_enforces_budget() {
+        let huge_ann = json!({"blob": "z".repeat(32 * 1024)});
+        let mut tools = vec![json!({
+            "name": "alpha_read",
+            "description": "top match\r\nsecond line",
+            "annotations": {"readOnlyHint": true}
+        })];
+        for idx in 0..19 {
+            tools.push(json!({
+                "name": format!("zeta_{idx:02}"),
+                "description": "can read data",
+                "annotations": huge_ann
+            }));
+        }
+        let pages = vec![json!({"tools": tools})];
+
+        // 20 tools match, 19 carry 32 KiB annotations (608 KiB total), limit=1 keeps only alpha_read.
+        let budget = ByteBudget::new(16 * 1024);
+        let (matches, count, lease) =
+            collect_matches_bounded("srv", &pages, "read", Some("read"), 1, &budget).unwrap();
+        assert_eq!(count, 20);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].name, "alpha_read");
+        assert_eq!(matches[0].description, "top match second line");
+
+        let (resp, resp_lease) = build_grep_response(
+            "read",
+            1,
+            vec![GrepServerOutcome::matched_leased(
+                "srv".into(),
+                matches,
+                count,
+                lease,
+            )],
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(resp["totalMatches"], 20);
+        assert_eq!(resp["truncated"], true);
+        assert_eq!(resp["matches"].as_array().unwrap().len(), 1);
+        drop(resp);
+        drop(resp_lease);
+        assert_eq!(budget.used(), 0);
+
+        // Retaining one 32 KiB annotation with limit=2 exceeds the 16 KiB budget.
+        let err =
+            collect_matches_bounded("srv", &pages, "read", Some("read"), 2, &budget).unwrap_err();
+        assert_eq!(err.code, 1);
+        assert_eq!(err.kind, "memory_limit_exceeded");
+        assert_eq!(budget.used(), 0);
+
+        // Case-insensitive scratch reservation rejects oversized description under tight budget.
+        let big_desc_pages = vec![json!({
+            "tools": [{"name": "other", "description": "x".repeat(8 * 1024)}]
+        })];
+        let tiny = ByteBudget::new(16 * 1024);
+        let err = collect_matches_bounded("srv", &big_desc_pages, "read", Some("read"), 10, &tiny)
+            .unwrap_err();
+        assert_eq!(err.code, 1);
+        assert_eq!(err.kind, "memory_limit_exceeded");
+        assert_eq!(tiny.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn grep_one_server_hard_deadline_caps_failing_stdio_stderr_wait() {
+        let python = std::env::var("MCPCLI_TEST_PYTHON")
+            .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
+        #[cfg(unix)]
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(windows)]
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("slow_fail.py");
+        std::fs::write(
+            &script,
+            "import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.5)'])\nsys.stderr.write('booting\\n')\nsys.stderr.flush()\ntime.sleep(0.25)\nsys.exit(1)\n",
+        )
+        .unwrap();
+
+        let cfg_path = temp.path().join("mcpcli.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_vec(&json!({
+                "servers": {
+                    "slow_fail": {
+                        "transport": "stdio",
+                        "command": python,
+                        "args": [script.display().to_string()]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let config = LoadedConfig::load(&cfg_path).unwrap();
+        let paths =
+            Paths::with_root(config.path.clone(), "grep-hard", &temp.path().join("run")).unwrap();
+        let budget = ByteBudget::new(2 * 1024 * 1024);
+        let app = App {
+            paths,
+            config,
+            state: State::fresh(),
+            options: DaemonOptions {
+                budget: budget.clone(),
+                mcp_limits: McpLimits {
+                    budget: budget.clone(),
+                    ..McpLimits::default()
+                },
+                ..DaemonOptions::default()
+            },
+            servers: BTreeMap::from([(
+                "slow_fail".to_owned(),
+                Arc::new(Mutex::new(ServerState::default())),
+            )]),
+            call_cancels: BTreeMap::from([("slow_fail".to_owned(), CallCancelSlot::default())]),
+            work: Semaphore::new(4),
+            event_streams: Semaphore::new(4),
+            task_waiters: Arc::new(Semaphore::new(4)),
+            shutdown: CancellationToken::new(),
+        };
+
+        let outer = Instant::now() + Duration::from_millis(550);
+        let (val, lease, _) = app
+            .execute_tools_grep(ToolsGrepParams {
+                pattern: "read",
+                servers: &["slow_fail".to_owned()],
+                connected_only: false,
+                case_sensitive: false,
+                limit: 10,
+                refresh: false,
+                deadlines: ExecuteDeadlines {
+                    pre_dispatch: outer,
+                    call_idle: Duration::from_millis(550),
+                    call_hard: None,
+                },
+            })
+            .await
+            .unwrap();
+        assert!(
+            Instant::now() < outer,
+            "hard subtask deadline must finish before outer pre_dispatch deadline"
+        );
+        assert_eq!(val["errors"][0]["error"]["code"], 5);
+        drop(val);
+        drop(lease);
     }
 }

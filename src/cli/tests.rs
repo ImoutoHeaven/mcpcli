@@ -1243,7 +1243,7 @@ fn resources_and_grep_text_formatting() {
     .unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
-        "file:///a.txt\talpha [text/plain]\nfile:///b.bin\tbeta\nfile:///c\\u{1b}.txt\tgamma\nline [text/markdown]\n"
+        "file:///a.txt\talpha [text/plain]\nfile:///b.bin\tbeta\nfile:///c\\u{1b}.txt\tgamma line [text/markdown]\n"
     );
 
     let mut out = Vec::new();

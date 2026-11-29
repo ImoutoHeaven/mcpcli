@@ -1,6 +1,6 @@
 //! Daemon RPC validation and operation dispatch handlers.
 use super::error::{mcp_error_for_server, mcp_op_error};
-use super::grep::{MAX_GREP_LIMIT, ToolsGrepParams};
+use super::grep::{ToolsGrepParams, validate_grep_inputs};
 use super::state::{App, CallCancelRegistration, ExecuteDeadlines, ForceResetCancellation};
 use crate::budget::ByteLease;
 use crate::ipc::{self, Failure, Operation, Request};
@@ -120,20 +120,7 @@ impl App {
             ..
         } = &request.operation
         {
-            if pattern.is_empty() {
-                return Err(Failure::new(
-                    2,
-                    "invalid_pattern",
-                    "grep pattern must not be empty",
-                ));
-            }
-            if !(1..=MAX_GREP_LIMIT).contains(limit) {
-                return Err(Failure::new(
-                    2,
-                    "invalid_limit",
-                    format!("grep limit must be between 1 and {MAX_GREP_LIMIT}"),
-                ));
-            }
+            validate_grep_inputs(pattern, servers, *limit)?;
             for server in servers {
                 let Some(cfg) = self.config.config.servers.get(server) else {
                     return Err(Failure::new(
@@ -173,54 +160,104 @@ impl App {
                     "arguments exceed the 1 MiB limit",
                 ));
             }
-            if let Some(schema) = expected_schema
-                && (!crate::schema::schema_depth_ok(
+            if let Some(schema) = expected_schema {
+                if !matches!(schema.input_schema, Value::Object(_) | Value::Bool(_)) {
+                    return Err(Failure::new(
+                        2,
+                        "schema",
+                        "expected schema input_schema must be a JSON object or boolean",
+                    ));
+                }
+                if schema
+                    .output_schema
+                    .as_ref()
+                    .is_some_and(|s| !matches!(s, Value::Object(_) | Value::Bool(_)))
+                {
+                    return Err(Failure::new(
+                        2,
+                        "schema",
+                        "expected schema output_schema must be a JSON object or boolean",
+                    ));
+                }
+                if !crate::schema::schema_depth_ok(
                     &schema.input_schema,
                     crate::schema::MAX_SCHEMA_DEPTH,
                 ) || schema.output_schema.as_ref().is_some_and(|s| {
                     !crate::schema::schema_depth_ok(s, crate::schema::MAX_SCHEMA_DEPTH)
-                }))
-            {
-                return Err(Failure::new(
-                    2,
-                    "schema",
-                    format!(
-                        "expected schema exceeds maximum nesting depth of {}",
-                        crate::schema::MAX_SCHEMA_DEPTH
-                    ),
-                ));
+                }) {
+                    return Err(Failure::new(
+                        2,
+                        "schema",
+                        format!(
+                            "expected schema exceeds maximum nesting depth of {}",
+                            crate::schema::MAX_SCHEMA_DEPTH
+                        ),
+                    ));
+                }
+                let schema_size = crate::json::serialized_len(schema)
+                    .map_err(|_| Failure::new(2, "schema", "cannot encode expected schema"))?;
+                if schema_size > ipc::ARGUMENT_LIMIT {
+                    return Err(Failure::new(
+                        2,
+                        "schema",
+                        "expected schema exceeds the 1 MiB limit",
+                    ));
+                }
             }
         }
-        if let Operation::SkillsGet { selector, .. }
-        | Operation::SkillsFiles { selector, .. }
-        | Operation::SkillsRead { selector, .. } = &request.operation
-            && (selector.is_empty()
-                || selector.len() > 2048
-                || selector.bytes().any(|b| b < 0x20 || b == 0x7f))
-        {
-            return Err(Failure::new(
-                2,
-                "invalid_skill_uri",
-                "invalid remote skill selector",
-            ));
+        if let Operation::SkillsGet {
+            server, selector, ..
         }
-        if let Operation::SkillsFiles { dir: Some(dir), .. } = &request.operation
-            && (dir.len() > 2048 || dir.bytes().any(|b| b < 0x20 || b == 0x7f))
-        {
-            return Err(Failure::new(
-                2,
-                "invalid_skill_path",
-                "invalid remote skill directory",
-            ));
+        | Operation::SkillsFiles {
+            server, selector, ..
         }
-        if let Operation::SkillsRead { path, .. } = &request.operation
-            && (path.is_empty() || path.len() > 2048 || path.bytes().any(|b| b < 0x20 || b == 0x7f))
+        | Operation::SkillsRead {
+            server, selector, ..
+        } = &request.operation
         {
-            return Err(Failure::new(
-                2,
-                "invalid_skill_path",
-                "invalid remote skill path",
-            ));
+            crate::mcp::skills::validate_selector(selector)
+                .map_err(|e| mcp_op_error(e, Some(server)))?;
+        }
+        if let Operation::SkillsFiles { dir: Some(dir), .. } = &request.operation {
+            if dir.len() > 2048 {
+                return Err(Failure::new(
+                    2,
+                    "invalid_skill_path",
+                    "invalid remote skill directory",
+                ));
+            }
+            if !dir.is_empty() && dir != "." {
+                crate::skills::validate_clean_skill_rel_path(dir).map_err(|err| {
+                    Failure::new(
+                        2,
+                        "invalid_skill_path",
+                        format!("Invalid remote skill directory {dir:?}: {err}"),
+                    )
+                })?;
+            }
+        }
+        if let Operation::SkillsRead { path, .. } = &request.operation {
+            if path.len() > 2048 {
+                return Err(Failure::new(
+                    2,
+                    "invalid_skill_path",
+                    "invalid remote skill path",
+                ));
+            }
+            if path.contains('\\') {
+                return Err(Failure::new(
+                    2,
+                    "invalid_skill_path",
+                    "remote skill path must use '/' separators",
+                ));
+            }
+            crate::skills::validate_clean_skill_rel_path(path).map_err(|err| {
+                Failure::new(
+                    2,
+                    "invalid_skill_path",
+                    format!("Invalid remote skill path {path:?}: {err}"),
+                )
+            })?;
         }
         if let Operation::TasksGet { task_id, .. }
         | Operation::TasksUpdate { task_id, .. }
@@ -1244,5 +1281,168 @@ for line in sys.stdin:
         drop(guard);
         drop(app);
         assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn validate_rejects_grep_bounds_invalid_expected_schema_and_skills_traversal() {
+        #[cfg(unix)]
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(windows)]
+        let temp = tempfile::tempdir().unwrap();
+        let cfg_path = temp.path().join("mcpcli.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_vec(&json!({
+                "servers": {
+                    "srv": {"transport": "http", "url": "https://example.invalid/mcp"}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let config = LoadedConfig::load(&cfg_path).unwrap();
+        let paths =
+            Paths::with_root(config.path.clone(), "val-test", &temp.path().join("run")).unwrap();
+        let app = App {
+            paths,
+            config,
+            state: State::fresh(),
+            options: DaemonOptions::default(),
+            servers: BTreeMap::from([("srv".into(), Arc::new(Mutex::new(ServerState::default())))]),
+            call_cancels: BTreeMap::from([("srv".into(), Default::default())]),
+            work: Semaphore::new(4),
+            event_streams: Semaphore::new(4),
+            task_waiters: Arc::new(Semaphore::new(4)),
+            shutdown: CancellationToken::new(),
+        };
+        let req = |operation: Operation| Request {
+            protocol: ipc::PROTOCOL,
+            namespace: app.paths.namespace.clone(),
+            build: app.paths.build.clone(),
+            digest: app.config.digest.clone(),
+            timeout_ms: 5_000,
+            max_timeout_ms: None,
+            deadline_ms: 10_000,
+            explicit_deadline_ms: None,
+            operation,
+        };
+
+        // ToolsGrep pattern > 4096B, NUL byte, and servers > 64.
+        for bad_pattern in ["x".repeat(4097), "ab\0cd".to_owned()] {
+            let err = app
+                .validate(&req(Operation::ToolsGrep {
+                    pattern: bad_pattern,
+                    servers: vec![],
+                    connected_only: false,
+                    case_sensitive: false,
+                    limit: 10,
+                    refresh: false,
+                }))
+                .unwrap_err();
+            assert_eq!(err.code, 2);
+            assert_eq!(err.kind, "invalid_pattern");
+        }
+        let err = app
+            .validate(&req(Operation::ToolsGrep {
+                pattern: "ok".into(),
+                servers: vec!["srv".into(); 65],
+                connected_only: false,
+                case_sensitive: false,
+                limit: 10,
+                refresh: false,
+            }))
+            .unwrap_err();
+        assert_eq!(err.code, 2);
+        assert_eq!(err.kind, "invalid_arguments");
+
+        // ExpectedSchema: null/non-object input_schema, invalid output_schema, and > 1 MiB size.
+        for bad_schema in [
+            crate::schema::ExpectedSchema {
+                input_schema: Value::Null,
+                output_schema: None,
+                has_tool_envelope: false,
+                mode: crate::schema::SchemaMode::Exact,
+            },
+            crate::schema::ExpectedSchema {
+                input_schema: json!(["not", "an", "object"]),
+                output_schema: None,
+                has_tool_envelope: false,
+                mode: crate::schema::SchemaMode::Compatible,
+            },
+            crate::schema::ExpectedSchema {
+                input_schema: json!({"type": "object"}),
+                output_schema: Some(Value::Null),
+                has_tool_envelope: true,
+                mode: crate::schema::SchemaMode::Exact,
+            },
+            crate::schema::ExpectedSchema {
+                input_schema: json!({"type": "object", "description": "x".repeat(ipc::ARGUMENT_LIMIT)}),
+                output_schema: None,
+                has_tool_envelope: false,
+                mode: crate::schema::SchemaMode::Compatible,
+            },
+        ] {
+            let err = app
+                .validate(&req(Operation::Call {
+                    server: "srv".into(),
+                    tool: "echo".into(),
+                    arguments: serde_json::Map::new(),
+                    inline_media: false,
+                    detach: false,
+                    expected_schema: Some(bad_schema),
+                    refresh: false,
+                }))
+                .unwrap_err();
+            assert_eq!(err.code, 2);
+            assert_eq!(err.kind, "schema");
+        }
+
+        // Skills* selector and relative path traversal checks match CLI error kinds.
+        for bad_selector in ["../escape", "a//b", "a\\b", "skill://bad/OTHER.md"] {
+            let err = app
+                .validate(&req(Operation::SkillsGet {
+                    server: "srv".into(),
+                    selector: bad_selector.into(),
+                }))
+                .unwrap_err();
+            assert_eq!(err.code, 2);
+            assert_eq!(err.kind, "invalid_skill_uri");
+        }
+        for bad_dir in ["../escape", "sub/../escape", "sub\\dir", "sub%2fdir"] {
+            let err = app
+                .validate(&req(Operation::SkillsFiles {
+                    server: "srv".into(),
+                    selector: "demo".into(),
+                    dir: Some(bad_dir.into()),
+                }))
+                .unwrap_err();
+            assert_eq!(err.code, 2);
+            assert_eq!(err.kind, "invalid_skill_path");
+        }
+        assert!(
+            app.validate(&req(Operation::SkillsFiles {
+                server: "srv".into(),
+                selector: "demo".into(),
+                dir: Some(".".into()),
+            }))
+            .is_ok()
+        );
+        for bad_path in [
+            "../SKILL.md",
+            "./SKILL.md",
+            "refs\\a.md",
+            "refs/%2e%2e/a.md",
+        ] {
+            let err = app
+                .validate(&req(Operation::SkillsRead {
+                    server: "srv".into(),
+                    selector: "demo".into(),
+                    path: bad_path.into(),
+                    inline_media: false,
+                }))
+                .unwrap_err();
+            assert_eq!(err.code, 2);
+            assert_eq!(err.kind, "invalid_skill_path");
+        }
     }
 }

@@ -35,6 +35,7 @@ pub enum SchemaMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExpectedSchema {
     pub input_schema: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -841,5 +842,14 @@ mod tests {
             mode: SchemaMode::Exact,
         };
         assert!(verify_tool_schema(&expected, &deep, None).is_err());
+    }
+
+    #[test]
+    fn expected_schema_denies_unknown_fields() {
+        let err = serde_json::from_value::<ExpectedSchema>(json!({
+            "input_schema": {"type": "object"},
+            "unexpected": 1
+        }));
+        assert!(err.is_err());
     }
 }

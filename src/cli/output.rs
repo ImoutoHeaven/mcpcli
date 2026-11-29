@@ -2,7 +2,7 @@ use super::args::usage;
 use anyhow::{Context, Result};
 use mcpcli::{
     budget::{ByteBudget, Leased},
-    discovery::{self, write_safe_text, write_text_json},
+    discovery::{self, write_safe_text, write_saved_media, write_single_line, write_text_json},
     ipc::Failure,
     mcp::McpConnection,
     media::InflightBatch,
@@ -398,10 +398,10 @@ pub(crate) fn write_tool_text(
                     stdout.write_all(b"Resource ")?;
                     if let Some(mime) = mime {
                         stdout.write_all(b"[")?;
-                        write_safe_text(stdout, mime)?;
+                        write_single_line(stdout, mime)?;
                         stdout.write_all(b"] ")?;
                     }
-                    write_safe_text(stdout, uri)?;
+                    write_single_line(stdout, uri)?;
                     if !text.is_empty() {
                         stdout.write_all(b":\n")?;
                         text
@@ -416,15 +416,16 @@ pub(crate) fn write_tool_text(
                 stdout.write_all(b"Resource link")?;
                 if let Some(mime) = mime {
                     stdout.write_all(b" [")?;
-                    write_safe_text(stdout, mime)?;
+                    write_single_line(stdout, mime)?;
                     stdout.write_all(b"]")?;
                 }
                 if let Some(name) = name {
                     stdout.write_all(b" ")?;
-                    write_safe_text(stdout, name)?;
+                    write_single_line(stdout, name)?;
                 }
                 stdout.write_all(b": ")?;
-                uri
+                write_single_line(stdout, uri)?;
+                ""
             }
             Part::Saved(saved) => {
                 let kind = saved["kind"].as_str().unwrap_or("media");
@@ -432,12 +433,9 @@ pub(crate) fn write_tool_text(
                     .as_str()
                     .unwrap_or("application/octet-stream");
                 let bytes = saved["bytes"].as_u64().unwrap_or(0);
-                stdout.write_all(b"Saved ")?;
-                write_safe_text(stdout, kind)?;
-                stdout.write_all(b" [")?;
-                write_safe_text(stdout, mime)?;
-                write!(stdout, "] ({bytes} B): ")?;
-                saved["savedPath"].as_str().unwrap_or("")
+                let path = saved["savedPath"].as_str().unwrap_or("");
+                write_saved_media(stdout, kind, mime, bytes, path)?;
+                ""
             }
         };
         // Joining text blocks inserts LF. Preserve CRLF normalization even when
@@ -501,12 +499,12 @@ fn write_resource_entries_text(
                 .get("mimeType")
                 .and_then(Value::as_str)
                 .filter(|m| !m.is_empty());
-            write_safe_text(stdout, uri)?;
+            write_single_line(stdout, uri)?;
             stdout.write_all(b"\t")?;
-            write_safe_text(stdout, name)?;
+            write_single_line(stdout, name)?;
             if let Some(mime) = mime {
                 stdout.write_all(b" [")?;
-                write_safe_text(stdout, mime)?;
+                write_single_line(stdout, mime)?;
                 stdout.write_all(b"]")?;
             }
             stdout.write_all(b"\n")?;
@@ -565,7 +563,7 @@ pub(crate) fn write_resource_read_text(
             if let Some(saved) = saved_by_index.get(&index) {
                 Some(Part::Saved(saved))
             } else if let Some(text) = item.get("text").and_then(Value::as_str) {
-                Some(Part::Text(text))
+                (!text.is_empty()).then_some(Part::Text(text))
             } else if item.get("blob").and_then(Value::as_str).is_some() {
                 omitted += 1;
                 None
@@ -587,10 +585,9 @@ pub(crate) fn write_resource_read_text(
                     .as_str()
                     .unwrap_or("application/octet-stream");
                 let bytes = saved["bytes"].as_u64().unwrap_or(0);
-                stdout.write_all(b"Saved resource [")?;
-                write_safe_text(stdout, mime)?;
-                write!(stdout, "] ({bytes} B): ")?;
-                saved["savedPath"].as_str().unwrap_or("")
+                let path = saved["savedPath"].as_str().unwrap_or("");
+                write_saved_media(stdout, "resource", mime, bytes, path)?;
+                ""
             }
         };
         let tail = if followed_by_lf {
@@ -623,11 +620,11 @@ pub(crate) fn write_grep_text(
                 .get("description")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            write_safe_text(stdout, server)?;
+            write_single_line(stdout, server)?;
             stdout.write_all(b" / ")?;
-            write_safe_text(stdout, name)?;
+            write_single_line(stdout, name)?;
             stdout.write_all(b"\t")?;
-            write_safe_text(stdout, desc)?;
+            write_single_line(stdout, desc)?;
             stdout.write_all(b"\n")?;
         }
     }
@@ -645,15 +642,102 @@ pub(crate) fn write_grep_text(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             stderr.write_all(b"mcpcli: grep ")?;
-            write_safe_text(stderr, server)?;
+            write_single_line(stderr, server)?;
             stderr.write_all(b" [")?;
-            write_safe_text(stderr, kind)?;
+            write_single_line(stderr, kind)?;
             stderr.write_all(b"]: ")?;
-            write_safe_text(stderr, message)?;
+            write_single_line(stderr, message)?;
             stderr.write_all(b"\n")?;
         }
     }
     Ok(())
+}
+
+struct JsonTerminalSafeWriter<'a, W: Write> {
+    inner: &'a mut W,
+    pending: [u8; 4],
+    pending_len: usize,
+}
+
+impl<'a, W: Write> JsonTerminalSafeWriter<'a, W> {
+    fn new(inner: &'a mut W) -> Self {
+        Self {
+            inner,
+            pending: [0; 4],
+            pending_len: 0,
+        }
+    }
+
+    fn write_utf8_chunk(&mut self, text: &str) -> std::io::Result<()> {
+        let mut start = 0usize;
+        for (idx, ch) in text.char_indices() {
+            if discovery::is_terminal_hazard(ch) {
+                self.inner.write_all(&text.as_bytes()[start..idx])?;
+                write!(self.inner, "\\u{:04x}", ch as u32)?;
+                start = idx + ch.len_utf8();
+            }
+        }
+        self.inner.write_all(&text.as_bytes()[start..])
+    }
+
+    fn finish(self) -> std::io::Result<()> {
+        if self.pending_len > 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "incomplete UTF-8 sequence in JSON diagnostic",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for JsonTerminalSafeWriter<'_, W> {
+    fn write(&mut self, mut bytes: &[u8]) -> std::io::Result<usize> {
+        let total = bytes.len();
+        if self.pending_len > 0 {
+            while self.pending_len < 4 && !bytes.is_empty() {
+                self.pending[self.pending_len] = bytes[0];
+                self.pending_len += 1;
+                bytes = &bytes[1..];
+                match std::str::from_utf8(&self.pending[..self.pending_len]) {
+                    Ok(valid) => {
+                        let s = valid;
+                        let mut copy = [0u8; 4];
+                        let len = s.len();
+                        copy[..len].copy_from_slice(s.as_bytes());
+                        self.pending_len = 0;
+                        let text = std::str::from_utf8(&copy[..len]).expect("checked UTF-8");
+                        self.write_utf8_chunk(text)?;
+                        break;
+                    }
+                    Err(e) if e.error_len().is_none() => {}
+                    Err(e) => return Err(std::io::Error::other(e)),
+                }
+            }
+            if self.pending_len > 0 {
+                return Ok(total);
+            }
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(valid) => self.write_utf8_chunk(valid)?,
+            Err(e) if e.error_len().is_none() => {
+                let valid_len = e.valid_up_to();
+                if valid_len > 0 {
+                    let valid = std::str::from_utf8(&bytes[..valid_len]).expect("valid prefix");
+                    self.write_utf8_chunk(valid)?;
+                }
+                let tail = &bytes[valid_len..];
+                self.pending[..tail.len()].copy_from_slice(tail);
+                self.pending_len = tail.len();
+            }
+            Err(e) => return Err(std::io::Error::other(e)),
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 pub(crate) fn write_diagnostic(stderr: &mut impl Write, error: &Failure) -> std::io::Result<()> {
@@ -661,6 +745,156 @@ pub(crate) fn write_diagnostic(stderr: &mut impl Write, error: &Failure) -> std:
     struct Diagnostic<'a> {
         error: &'a Failure,
     }
-    serde_json::to_writer(&mut *stderr, &Diagnostic { error }).map_err(std::io::Error::other)?;
+    let mut safe = JsonTerminalSafeWriter::new(stderr);
+    serde_json::to_writer(&mut safe, &Diagnostic { error }).map_err(std::io::Error::other)?;
+    safe.finish()?;
     writeln!(stderr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    struct ByteByByteWriter(Vec<u8>);
+    impl Write for ByteByByteWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            self.0.push(buf[0]);
+            Ok(1)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_diagnostic_escapes_c1_osc52_del_and_bidi_into_valid_json() {
+        let mut fail = Failure::new(
+            4,
+            "mcp_protocol",
+            "osc52:\u{009d}52;c;c2VjcmV0\u{009c} csi:\u{009b}31m del:\u{007f} bidi:\u{202e}\u{2066}",
+        );
+        fail.rpc_error = Some(Arc::new(json!({
+            "code": -32000,
+            "message": "nested \u{009d}52;c;YWJj\u{0007} \u{061c}"
+        })));
+
+        let mut direct = Vec::new();
+        write_diagnostic(&mut direct, &fail).unwrap();
+        let mut chunked = ByteByByteWriter(Vec::new());
+        write_diagnostic(&mut chunked, &fail).unwrap();
+        assert_eq!(direct, chunked.0);
+
+        let raw = String::from_utf8(direct).unwrap();
+        assert!(raw.ends_with('\n'));
+        assert!(raw.contains("\\u009d52;c;c2VjcmV0\\u009c"));
+        assert!(raw.contains("\\u009b31m"));
+        assert!(raw.contains("\\u007f"));
+        assert!(raw.contains("\\u202e\\u2066"));
+        assert!(raw.contains("\\u061c"));
+        for forbidden in [
+            '\u{007f}', '\u{009b}', '\u{009c}', '\u{009d}', '\u{061c}', '\u{202e}', '\u{2066}',
+        ] {
+            assert!(!raw.contains(forbidden), "raw stderr leaked {forbidden:?}");
+        }
+
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["error"]["message"], fail.message);
+        assert_eq!(
+            parsed["error"]["rpc_error"]["message"],
+            "nested \u{009d}52;c;YWJj\u{0007} \u{061c}"
+        );
+    }
+
+    #[test]
+    fn resource_grep_and_saved_text_fold_multiline_slots_and_skip_empty_resource_text() {
+        let mut res_out = Vec::new();
+        write_resources_list_text(
+            &mut res_out,
+            &json!({
+                "pages": [{
+                    "resources": [{
+                        "uri": "file:///a\tb\nc",
+                        "name": "title\r\nforged\tcol",
+                        "mimeType": "text/plain]\nforged_row\tbad [x/y\u{202e}"
+                    }]
+                }]
+            }),
+        )
+        .unwrap();
+        let res_str = String::from_utf8(res_out).unwrap();
+        assert_eq!(res_str.lines().count(), 1);
+        assert_eq!(
+            res_str,
+            "file:///a b c\ttitle forged col [text/plain] forged_row bad [x/y\\u{202e}]\n"
+        );
+
+        let mut grep_out = Vec::new();
+        let mut grep_err = Vec::new();
+        write_grep_text(
+            &mut grep_out,
+            &mut grep_err,
+            &json!({
+                "matches": [{
+                    "server": "srv\na",
+                    "name": "tool\tb",
+                    "description": "line1\r\nline2\tcol\u{202e}"
+                }],
+                "errors": [{
+                    "server": "bad\nsrv",
+                    "error": {"code": 4, "kind": "mcp\terr", "message": "boom\r\nspoof\u{009d}"}
+                }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(grep_out).unwrap(),
+            "srv a / tool b\tline1 line2 col\\u{202e}\n"
+        );
+        assert_eq!(
+            String::from_utf8(grep_err).unwrap(),
+            "mcpcli: grep bad srv [mcp err]: boom spoof\\u{9d}\n"
+        );
+
+        // Empty text resource emits zero bytes on stdout.
+        let mut empty_read = Vec::new();
+        write_resource_read_text(
+            &mut empty_read,
+            &json!({
+                "result": {"contents": [{"uri": "file:///empty.txt", "text": ""}]},
+                "savedMedia": []
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(empty_read.is_empty());
+
+        let mut saved_read = Vec::new();
+        write_resource_read_text(
+            &mut saved_read,
+            &json!({
+                "result": {"contents": [
+                    {"uri": "file:///empty.txt", "text": ""},
+                    {"uri": "file:///img.png", "mimeType": "image/png"}
+                ]},
+                "savedMedia": [{
+                    "contentIndex": 1,
+                    "kind": "resource",
+                    "mimeType": "image/png]\nSaved fake [text/plain",
+                    "bytes": 12,
+                    "savedPath": "/tmp/m\n1.png"
+                }]
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(saved_read).unwrap(),
+            "Saved resource [image/png] Saved fake [text/plain] (12 B): /tmp/m 1.png\n"
+        );
+    }
 }

@@ -1371,3 +1371,178 @@ for line in sys.stdin:
     );
     let _ = conn_read.close().await;
 }
+
+#[tokio::test]
+async fn direct_daemon_ipc_rejects_bad_json_null_schema_and_skills_traversal_without_spawning() {
+    use mcpcli::{
+        config::LoadedConfig,
+        daemon::{DaemonOptions, run_with_options},
+        ipc::Operation,
+        platform::local,
+        runtime::{self, Paths, State},
+        schema::{ExpectedSchema, SchemaMode},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[cfg(unix)]
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(windows)]
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("spawned.marker");
+    let script = temp.path().join("sentinel_server.py");
+    std::fs::write(
+        &script,
+        format!(
+            "import pathlib, sys\npathlib.Path(r'{}').write_text('spawned')\nsys.exit(1)\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+
+    let cfg_path = temp.path().join("mcpcli.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_vec(&json!({
+            "servers": {
+                "sentinel": {
+                    "transport": "stdio",
+                    "command": python(),
+                    "args": [script.display().to_string()]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let loaded = LoadedConfig::load(&cfg_path).unwrap();
+    let paths = Paths::with_root(loaded.path.clone(), "ipc-sec", &temp.path().join("run")).unwrap();
+    let daemon_paths = paths.clone();
+    let daemon_cfg = loaded.clone();
+    let daemon_task = tokio::spawn(async move {
+        run_with_options(daemon_paths, daemon_cfg, DaemonOptions::default()).await
+    });
+
+    wait_until(|| State::load(&paths).ok().flatten().is_some() && paths.socket.exists()).await;
+
+    // 1. Direct raw IPC frames: duplicate keys, lossy float, >64 nesting, and unknown schema field.
+    let deep = format!("{}0{}", "[".repeat(65), "]".repeat(65));
+    let raw_frames = [
+        format!(
+            r#"{{"protocol":7,"protocol":7,"namespace":{:?},"build":{:?},"digest":{:?},"timeout_ms":2000,"deadline_ms":999999999999,"operation":{{"op":"status"}}}}"#,
+            paths.namespace, paths.build, loaded.digest
+        ),
+        format!(
+            r#"{{"protocol":7,"namespace":{:?},"build":{:?},"digest":{:?},"timeout_ms":2000,"deadline_ms":999999999999,"operation":{{"op":"call","server":"sentinel","tool":"t","arguments":{{"x":0.1234567890123456789012345}},"inline_media":false}}}}"#,
+            paths.namespace, paths.build, loaded.digest
+        ),
+        format!(
+            r#"{{"protocol":7,"namespace":{:?},"build":{:?},"digest":{:?},"timeout_ms":2000,"deadline_ms":999999999999,"operation":{{"op":"call","server":"sentinel","tool":"t","arguments":{{"x":{deep}}},"inline_media":false}}}}"#,
+            paths.namespace, paths.build, loaded.digest
+        ),
+        format!(
+            r#"{{"protocol":7,"namespace":{:?},"build":{:?},"digest":{:?},"timeout_ms":2000,"deadline_ms":999999999999,"operation":{{"op":"call","server":"sentinel","tool":"t","arguments":{{}},"inline_media":false,"expected_schema":{{"input_schema":{{"type":"object"}},"extra":1}}}}"#,
+            paths.namespace, paths.build, loaded.digest
+        ),
+    ];
+    for raw in &raw_frames {
+        let mut conn = local::connect(paths.socket.as_os_str()).await.unwrap();
+        conn.write_all(&(raw.len() as u32).to_le_bytes())
+            .await
+            .unwrap();
+        conn.write_all(raw.as_bytes()).await.unwrap();
+        conn.flush().await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = conn.read(&mut buf).await.unwrap_or(0);
+        assert_eq!(n, 0, "daemon must drop invalid raw request frame cleanly");
+    }
+
+    // 2. Direct IPC operations rejected by App::validate before spawning the stdio server.
+    let bad_ops = [
+        (
+            Operation::Call {
+                server: "sentinel".into(),
+                tool: "echo".into(),
+                arguments: Map::new(),
+                inline_media: false,
+                detach: false,
+                expected_schema: Some(ExpectedSchema {
+                    input_schema: serde_json::Value::Null,
+                    output_schema: None,
+                    has_tool_envelope: false,
+                    mode: SchemaMode::Exact,
+                }),
+                refresh: false,
+            },
+            "schema",
+        ),
+        (
+            Operation::SkillsGet {
+                server: "sentinel".into(),
+                selector: "../escape".into(),
+            },
+            "invalid_skill_uri",
+        ),
+        (
+            Operation::SkillsFiles {
+                server: "sentinel".into(),
+                selector: "demo".into(),
+                dir: Some("../escape".into()),
+            },
+            "invalid_skill_path",
+        ),
+        (
+            Operation::SkillsRead {
+                server: "sentinel".into(),
+                selector: "demo".into(),
+                path: "../secret.md".into(),
+                inline_media: false,
+            },
+            "invalid_skill_path",
+        ),
+        (
+            Operation::SkillsRead {
+                server: "sentinel".into(),
+                selector: "demo".into(),
+                path: "refs\\secret.md".into(),
+                inline_media: false,
+            },
+            "invalid_skill_path",
+        ),
+        (
+            Operation::ToolsGrep {
+                pattern: "a\0b".into(),
+                servers: vec!["sentinel".into()],
+                connected_only: false,
+                case_sensitive: false,
+                limit: 10,
+                refresh: false,
+            },
+            "invalid_pattern",
+        ),
+    ];
+
+    for (op, expected_kind) in bad_ops {
+        let req = paths
+            .request(&loaded.digest, op, Duration::from_secs(3))
+            .unwrap();
+        let err = runtime::exchange(&paths, &req)
+            .await
+            .unwrap_err()
+            .downcast::<mcpcli::ipc::Failure>()
+            .unwrap();
+        assert_eq!(err.code, 2);
+        assert_eq!(err.kind, expected_kind);
+    }
+
+    assert!(
+        !marker.exists(),
+        "rejected IPC requests must never cold-start the configured stdio server"
+    );
+
+    let stop_req = paths
+        .request("", Operation::Stop, Duration::from_secs(3))
+        .unwrap();
+    let (stop_resp, _lease) = runtime::exchange(&paths, &stop_req).await.unwrap();
+    assert_eq!(stop_resp.result.unwrap()["stopping"], true);
+    daemon_task.await.unwrap().unwrap();
+}

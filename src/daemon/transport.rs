@@ -385,11 +385,7 @@ pub(super) async fn handle(
     }
     let request = match timeout(
         app.options.frame_wait,
-        ipc::read_frame_with_budget::<_, Request>(
-            &mut stream,
-            ipc::REQUEST_LIMIT,
-            &app.options.budget,
-        ),
+        ipc::read_request_frame_with_budget(&mut stream, ipc::REQUEST_LIMIT, &app.options.budget),
     )
     .await
     {

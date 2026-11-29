@@ -140,6 +140,20 @@ pub fn write_tool(stdout: &mut impl Write, tool: &Value) -> io::Result<()> {
     Ok(())
 }
 
+/// Match ASCII/C1 control codes and Unicode bidirectional overrides/isolates.
+#[inline]
+pub fn is_terminal_hazard(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
 /// Write borrowed text spans, escaping controls without a second full string.
 pub fn write_safe_text(stdout: &mut impl Write, text: &str) -> io::Result<()> {
     let mut start = 0;
@@ -147,13 +161,103 @@ pub fn write_safe_text(stdout: &mut impl Write, text: &str) -> io::Result<()> {
         if character == '\r' && text.as_bytes().get(index + 1) == Some(&b'\n') {
             stdout.write_all(&text.as_bytes()[start..index])?;
             start = index + 1;
-        } else if character.is_control() && !matches!(character, '\n' | '\t') {
+        } else if is_terminal_hazard(character) && !matches!(character, '\n' | '\t') {
             stdout.write_all(&text.as_bytes()[start..index])?;
             write!(stdout, "{}", character.escape_default())?;
             start = index + character.len_utf8();
         }
     }
     stdout.write_all(&text.as_bytes()[start..])
+}
+
+/// Write a single-line metadata slot by folding `\r`/`\n`/`\t` runs to `' '` and escaping hazards.
+pub fn write_single_line(stdout: &mut impl Write, text: &str) -> io::Result<()> {
+    let mut pending_fold = false;
+    let mut emitted_any = false;
+    let mut prev_space = false;
+    for character in text.chars() {
+        if matches!(character, '\r' | '\n' | '\t') {
+            pending_fold = emitted_any;
+            continue;
+        }
+        if pending_fold && character == ' ' {
+            continue;
+        }
+        if pending_fold {
+            if !prev_space {
+                stdout.write_all(b" ")?;
+            }
+            pending_fold = false;
+        }
+        if is_terminal_hazard(character) {
+            write!(stdout, "{}", character.escape_default())?;
+            prev_space = false;
+        } else {
+            let mut buf = [0u8; 4];
+            stdout.write_all(character.encode_utf8(&mut buf).as_bytes())?;
+            prev_space = character == ' ';
+        }
+        emitted_any = true;
+    }
+    Ok(())
+}
+
+/// Normalize a description into a single line of at most `max_chars` escaped scalar values.
+pub fn truncate_single_line(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(text.len().min(max_chars));
+    let mut count = 0usize;
+    let mut space = false;
+    let mut push = |c: char| {
+        if c.is_whitespace() {
+            space = count > 0;
+            return true;
+        }
+        if space {
+            if count >= max_chars {
+                return false;
+            }
+            out.push(' ');
+            count += 1;
+            space = false;
+        }
+        if count >= max_chars {
+            return false;
+        }
+        out.push(c);
+        count += 1;
+        true
+    };
+    for character in text.chars() {
+        let keep = if matches!(character, '\r' | '\n' | '\t') {
+            push(' ')
+        } else if is_terminal_hazard(character) {
+            character.escape_default().all(&mut push)
+        } else {
+            push(character)
+        };
+        if !keep {
+            break;
+        }
+    }
+    out
+}
+
+pub fn write_saved_media(
+    stdout: &mut impl Write,
+    kind: &str,
+    mime: &str,
+    bytes: u64,
+    path: &str,
+) -> io::Result<()> {
+    stdout.write_all(b"Saved ")?;
+    write_single_line(stdout, kind)?;
+    stdout.write_all(b" [")?;
+    write_single_line(stdout, mime)?;
+    write!(stdout, "] ({bytes} B): ")?;
+    write_single_line(stdout, path)
 }
 
 /// Preserve CRLF normalization when adjacent borrowed spans meet at a newline.
@@ -203,7 +307,7 @@ pub fn safe_text(text: &str) -> String {
         if character == '\r' && characters.peek() == Some(&'\n') {
             continue;
         }
-        if character.is_control() && !matches!(character, '\n' | '\t') {
+        if is_terminal_hazard(character) && !matches!(character, '\n' | '\t') {
             result.extend(character.escape_default());
         } else {
             result.push(character);
@@ -237,7 +341,7 @@ pub fn summary_description(text: &str) -> Option<String> {
             count <= 256 || character.is_whitespace()
         };
         for character in line.chars() {
-            let keep = if character.is_control() && character != '\t' {
+            let keep = if is_terminal_hazard(character) && character != '\t' {
                 character.escape_default().all(&mut push)
             } else {
                 push(character)
@@ -431,12 +535,7 @@ pub fn write_task_get(stdout: &mut impl Write, value: &Value) -> io::Result<()> 
                         .unwrap_or("application/octet-stream");
                     let bytes = saved.get("bytes").and_then(Value::as_u64).unwrap_or(0);
                     let path = saved.get("savedPath").and_then(Value::as_str).unwrap_or("");
-                    stdout.write_all(b"Saved ")?;
-                    write_safe_text(stdout, kind)?;
-                    stdout.write_all(b" [")?;
-                    write_safe_text(stdout, mime)?;
-                    write!(stdout, "] ({bytes} B): ")?;
-                    write_safe_text(stdout, path)?;
+                    write_saved_media(stdout, kind, mime, bytes, path)?;
                     stdout.write_all(b"\n")?;
                 }
             }
@@ -501,7 +600,7 @@ fn single_line(text: &str, limit: usize) -> String {
         if character == '\r' && characters.peek() == Some(&'\n') {
             continue;
         }
-        let complete = if character.is_control() && !matches!(character, '\n' | '\t') {
+        let complete = if is_terminal_hazard(character) && !matches!(character, '\n' | '\t') {
             character.escape_default().all(&mut push)
         } else {
             push(character)
@@ -794,5 +893,61 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "task t-mix [completed]\n\nDone\nSaved resource [video/mp4] (1234 B): /tmp/media/abc.mp4\n"
         );
+    }
+
+    #[test]
+    fn bidi_and_c1_hazards_are_escaped_and_single_line_helpers_fold_breaks() {
+        let bidi_chars = [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ];
+        for ch in bidi_chars {
+            assert!(is_terminal_hazard(ch), "expected Bidi hazard for {ch:?}");
+            let input = format!("pre{ch}post");
+            let escaped = safe_text(&input);
+            assert!(!escaped.contains(ch));
+            assert!(escaped.contains(&ch.escape_default().to_string()));
+
+            let mut buf = Vec::new();
+            write_safe_text(&mut buf, &input).unwrap();
+            assert_eq!(String::from_utf8(buf).unwrap(), escaped);
+
+            let summary = summary_description(&input).unwrap();
+            assert!(!summary.contains(ch));
+            assert_eq!(single_line(&input, 64), escaped);
+
+            let mut json_buf = Vec::new();
+            write_text_json(&mut json_buf, &json!({"k": input})).unwrap();
+            let rendered_json = String::from_utf8(json_buf).unwrap();
+            assert!(!rendered_json.contains(ch));
+        }
+
+        let mut line = Vec::new();
+        write_single_line(&mut line, "\r\nalpha\n  beta\tgamma\r\u{202e}end\n").unwrap();
+        assert_eq!(
+            String::from_utf8(line).unwrap(),
+            "alpha beta gamma \\u{202e}end"
+        );
+
+        let mut saved = Vec::new();
+        write_saved_media(
+            &mut saved,
+            "image\nspoof",
+            "image/png]\nSaved fake [text/plain",
+            42,
+            "/tmp/dir\r\nfile\u{202e}.png",
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(saved).unwrap(),
+            "Saved image spoof [image/png] Saved fake [text/plain] (42 B): /tmp/dir file\\u{202e}.png"
+        );
+
+        let huge = format!("head\r\n\t{}\u{202e}", "x".repeat(16 << 20));
+        let truncated = truncate_single_line(&huge, 256);
+        assert_eq!(truncated.chars().count(), 256);
+        assert!(truncated.starts_with("head x"));
+        assert!(!truncated.contains(['\r', '\n', '\t', '\u{202e}']));
+        assert!(truncated.capacity() <= 1024);
     }
 }

@@ -369,6 +369,50 @@ pub async fn read_frame_body_idle<R: AsyncRead + Unpin, T: DeserializeOwned>(
     parse_frame_body(crate::budget::Leased::new(body, _lease), budget)
 }
 
+pub async fn read_request_frame_with_budget<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+    budget: &Arc<ByteBudget>,
+) -> io::Result<Option<(Request, ByteLease)>> {
+    let Some(len) = read_frame_header(reader, max).await? else {
+        return Ok(None);
+    };
+    let lease = budget.try_acquire(len).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "IPC frame exceeded active memory limit",
+        )
+    })?;
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body).await?;
+    parse_request_frame_body(crate::budget::Leased::new(body, lease), budget).map(Some)
+}
+
+fn parse_request_frame_body(
+    body: crate::budget::Leased<Vec<u8>>,
+    budget: &Arc<ByteBudget>,
+) -> io::Result<(Request, ByteLease)> {
+    let len = body.len();
+    let exhausted = || {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "IPC decoded value exceeded active memory limit",
+        )
+    };
+    let value_lease = budget.try_acquire(len).ok_or_else(exhausted)?;
+    let scratch = budget
+        .try_acquire(crate::json::scratch_bytes(&body))
+        .ok_or_else(exhausted)?;
+    let value = crate::json::parse(&body).map_err(|err| io::Error::other(format!("{err:#}")))?;
+    drop(scratch);
+    drop(body);
+    let (value, value_lease) = crate::budget::Leased::new(value, value_lease).into_parts();
+    let typed_lease = budget.try_acquire(len).ok_or_else(exhausted)?;
+    let typed = serde_json::from_value::<Request>(value).map_err(io::Error::other)?;
+    drop(value_lease);
+    Ok((typed, typed_lease))
+}
+
 pub async fn read_frame_with_budget<R: AsyncRead + Unpin, T: DeserializeOwned>(
     reader: &mut R,
     max: usize,
@@ -861,5 +905,86 @@ mod tests {
             operation: tasks_wait,
         };
         assert_eq!(req_wait.admission_deadline_ms(), 7_000);
+    }
+
+    #[tokio::test]
+    async fn read_request_frame_enforces_strict_json_while_response_allows_64_deep_payload() {
+        fn frame_bytes(raw: &[u8]) -> Vec<u8> {
+            let mut out = (raw.len() as u32).to_le_bytes().to_vec();
+            out.extend_from_slice(raw);
+            out
+        }
+
+        let budget = ByteBudget::new(1 << 20);
+        let deep_arrays = format!("{}0{}", "[".repeat(65), "]".repeat(65));
+        let invalid_payloads = [
+            // Duplicate top-level key
+            br#"{"protocol":7,"protocol":7,"namespace":"ns","build":"b","digest":"d","timeout_ms":1000,"deadline_ms":1000,"operation":{"op":"status"}}"#.to_vec(),
+            // Duplicate nested argument key
+            br#"{"protocol":7,"namespace":"ns","build":"b","digest":"d","timeout_ms":1000,"deadline_ms":1000,"operation":{"op":"call","server":"s","tool":"t","arguments":{"k":1,"k":2},"inline_media":false}}"#.to_vec(),
+            // Lossy float in arguments
+            br#"{"protocol":7,"namespace":"ns","build":"b","digest":"d","timeout_ms":1000,"deadline_ms":1000,"operation":{"op":"call","server":"s","tool":"t","arguments":{"k":0.1234567890123456789012345},"inline_media":false}}"#.to_vec(),
+            // Integer overflow outside u64
+            br#"{"protocol":7,"namespace":"ns","build":"b","digest":"d","timeout_ms":18446744073709551616,"deadline_ms":1000,"operation":{"op":"status"}}"#.to_vec(),
+            // Container depth > 64
+            format!(
+                r#"{{"protocol":7,"namespace":"ns","build":"b","digest":"d","timeout_ms":1000,"deadline_ms":1000,"operation":{{"op":"call","server":"s","tool":"t","arguments":{{"k":{deep_arrays}}},"inline_media":false}}}}"#
+            )
+            .into_bytes(),
+            // Unknown field in ExpectedSchema
+            br#"{"protocol":7,"namespace":"ns","build":"b","digest":"d","timeout_ms":1000,"deadline_ms":1000,"operation":{"op":"call","server":"s","tool":"t","arguments":{},"inline_media":false,"expected_schema":{"input_schema":{"type":"object"},"unknown_field":true}}}"#.to_vec(),
+        ];
+
+        for payload in &invalid_payloads {
+            let framed = frame_bytes(payload);
+            let res =
+                read_request_frame_with_budget(&mut framed.as_slice(), REQUEST_LIMIT, &budget)
+                    .await;
+            assert!(
+                res.is_err(),
+                "expected rejection for {}",
+                String::from_utf8_lossy(payload)
+            );
+            assert_eq!(budget.used(), 0);
+        }
+
+        // Valid Request decodes cleanly through read_request_frame_with_budget.
+        let valid_req = br#"{"protocol":7,"namespace":"ns","build":"b","digest":"d","timeout_ms":1000,"deadline_ms":1000,"operation":{"op":"status"}}"#;
+        let framed_req = frame_bytes(valid_req);
+        let (decoded_req, req_lease) =
+            read_request_frame_with_budget(&mut framed_req.as_slice(), REQUEST_LIMIT, &budget)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(matches!(decoded_req.operation, Operation::Status));
+        drop(decoded_req);
+        drop(req_lease);
+        assert_eq!(budget.used(), 0);
+
+        // Response carrying a 64-container-deep tool output (65 including Response envelope) still decodes.
+        let mut nested = Value::Number(1.into());
+        for _ in 0..64 {
+            nested = Value::Array(vec![nested]);
+        }
+        let resp = Response {
+            protocol: PROTOCOL,
+            namespace: "ns".into(),
+            build: "b".into(),
+            epoch: "e".into(),
+            result: Some(nested.clone()),
+            error: None,
+        };
+        let (framed_resp, enc_lease) = encode_frame_leased(&resp, RESPONSE_LIMIT, &budget).unwrap();
+        let (decoded_resp, dec_lease): (Response, ByteLease) =
+            read_frame_with_budget(&mut framed_resp.as_slice(), RESPONSE_LIMIT, &budget)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(decoded_resp.result.as_ref(), Some(&nested));
+        drop(decoded_resp);
+        drop(dec_lease);
+        drop(framed_resp);
+        drop(enc_lease);
+        assert_eq!(budget.used(), 0);
     }
 }

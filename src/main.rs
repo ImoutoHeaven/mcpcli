@@ -17,7 +17,7 @@ use mcpcli::{
     agents,
     budget::ByteBudget,
     config::LoadedConfig,
-    discovery::{self, safe_text, write_safe_text, write_text_json},
+    discovery::{self, safe_text, write_saved_media, write_text_json},
     ipc::Failure,
 };
 use serde_json::Value;
@@ -292,21 +292,14 @@ async fn entry(cli: Cli) -> i32 {
                             .and_then(Value::as_array)
                             .and_then(|arr| arr.first())
                         {
-                            (|| -> std::io::Result<()> {
-                                let kind = saved["kind"].as_str().unwrap_or("media");
-                                let mime = saved["mimeType"]
-                                    .as_str()
-                                    .unwrap_or("application/octet-stream");
-                                let bytes = saved["bytes"].as_u64().unwrap_or(0);
-                                let path = saved["savedPath"].as_str().unwrap_or("");
-                                stdout.write_all(b"Saved ")?;
-                                write_safe_text(&mut stdout, kind)?;
-                                stdout.write_all(b" [")?;
-                                write_safe_text(&mut stdout, mime)?;
-                                write!(stdout, "] ({bytes} B): ")?;
-                                write_safe_text(&mut stdout, path)?;
-                                stdout.write_all(b"\n")
-                            })()
+                            let kind = saved["kind"].as_str().unwrap_or("media");
+                            let mime = saved["mimeType"]
+                                .as_str()
+                                .unwrap_or("application/octet-stream");
+                            let bytes = saved["bytes"].as_u64().unwrap_or(0);
+                            let path = saved["savedPath"].as_str().unwrap_or("");
+                            write_saved_media(&mut stdout, kind, mime, bytes, path)
+                                .and_then(|()| stdout.write_all(b"\n"))
                         } else {
                             write_text_json(&mut stdout, &value).and_then(|_| writeln!(stdout))
                         }

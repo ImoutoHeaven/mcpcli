@@ -164,30 +164,27 @@ with its `Handler`, guarded by a short synchronous
 `names: Leased<HashSet<String>>`, and a monotonic `fetched_at: Instant` with a
 fixed `DEFAULT_TOOL_CACHE_TTL` of 60 seconds.
 
-- **Zero-copy borrowing and `ByteBudget` accounting**: `call_inner` and
-  `ToolsGrep` borrow `&CachedToolCatalog` via `Arc::clone` for existence
-  checks, `--schema` validation, `x-mcp-header` routing bounds, and substring
-  matching with zero deep copies and zero extra `ByteLease`. Callers that need
-  owned pages (`list_tool_pages` / `list_tools`) reserve a fresh `ByteLease`
-  for the clone from `ByteBudget` and fail with `memory_limit_exceeded` if the
-  budget is exhausted.
-- **Anti-race refresh order and pressure guardrail**: On a cache miss or when
-  `--refresh` is passed (`tools`, `inspect`, `call`, or `grep`), the connection
-  clears `tool_cache` first so a failed refresh leaves no stale snapshot,
-  resets `tools_changed.swap(false, Ordering::AcqRel)`, awaits `walk_tools`
-  (which also refreshes `2026-07-28` HTTP `x-mcp-header` routing metadata in
-  `rmcp`), and stores the new `Arc<CachedToolCatalog>` only if
-  `!tools_changed.load(Ordering::Acquire)` and
+- `call_inner` and `ToolsGrep` borrow `&CachedToolCatalog` via `Arc::clone` for
+  existence checks, `--schema` validation, `x-mcp-header` routing bounds, and
+  substring matching without deep copies or extra `ByteLease` reservations.
+  Callers that need owned pages (`list_tool_pages` and `list_tools`) reserve a
+  fresh `ByteLease` for the clone from `ByteBudget` and fail with
+  `memory_limit_exceeded` if the budget is exhausted.
+- On a cache miss or when `--refresh` is passed (`tools`, `inspect`, `call`, or
+  `grep`), the connection clears `tool_cache` first so a failed refresh leaves
+  no stale snapshot, resets `tools_changed.swap(false, Ordering::AcqRel)`,
+  awaits `walk_tools` (which also refreshes `2026-07-28` HTTP `x-mcp-header`
+  routing metadata in `rmcp`), and stores the new `Arc<CachedToolCatalog>` only
+  if `!tools_changed.load(Ordering::Acquire)` and
   `budget.used() <= budget.limit() / 2`. That dynamic 50% guardrail keeps
   headroom available for large `tools/call` ingress parsing.
-- **Lifecycle cleanup**: Receiving `ServerNotification::ToolListChangedNotification`
-  sets `tools_changed` and calls `tool_cache.clear()` immediately.
+- Receiving `ServerNotification::ToolListChangedNotification` sets
+  `tools_changed` and calls `tool_cache.clear()` immediately.
   `ServerState::mark_lost()`, `McpConnection::close()`, and `reset` also call
   `clear_tool_cache()`, and `Status`, `ToolsGrep`, and `ServerState` access
   evict expired entries opportunistically so idle connections do not pin up to
   16 MiB of `ByteLease`.
-- **Pre-dispatch self-healing and MCP `2026-07-28` stateless HTTP trade-off**:
-  Inside `call_inner`'s `pre_dispatch_deadline`, a cache hit that misses the
+- Inside `call_inner`'s `pre_dispatch_deadline`, a cache hit that misses the
   requested tool name or fails `--schema` validation triggers at most one
   forced `walk_tools` refresh before returning an error (`outcome_unknown: false`).
   Dispatched `tools/call` requests are never retried; if a dispatched call fails
@@ -205,8 +202,9 @@ fixed `DEFAULT_TOOL_CACHE_TTL` of 60 seconds.
 `mcpcli grep <PATTERN> [--server <SERVER>]... [--connected-only] [--case-sensitive] [--limit <N>] [--refresh]`
 searches live tool names and descriptions across enabled servers (`src/daemon/grep.rs`
 and `src/cli/resources.rs`), keeping `mcpcli search` strictly offline.
-`<PATTERN>` must be non-empty, `--limit` ranges from `1` to `1000` (default
-`50`), unknown or disabled `--server` targets fail locally with exit `2`, and
+`<PATTERN>` must be 1 to 4,096 UTF-8 bytes without NUL, at most 64 `--server`
+values are accepted, `--limit` ranges from `1` to `1000` (default `50`),
+unknown or disabled `--server` targets fail locally with exit `2`, and
 `--connected-only` is mutually exclusive with `--oneshot` (exit `2`). When
 `--timeout` is omitted, `grep` uses a 60-second total budget independent of
 individual server `timeout` settings.
