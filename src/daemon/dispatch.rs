@@ -1,5 +1,6 @@
 //! Daemon RPC validation and operation dispatch handlers.
 use super::error::{mcp_error_for_server, mcp_op_error};
+use super::grep::{MAX_GREP_LIMIT, ToolsGrepParams};
 use super::state::{App, CallCancelRegistration, ExecuteDeadlines, ForceResetCancellation};
 use crate::budget::ByteLease;
 use crate::ipc::{self, Failure, Operation, Request};
@@ -80,9 +81,12 @@ impl App {
             }
         }
         if let Operation::Server { server }
-        | Operation::Tools { server }
+        | Operation::Tools { server, .. }
         | Operation::Call { server, .. }
         | Operation::Reset { server, .. }
+        | Operation::ResourcesList { server }
+        | Operation::ResourcesTemplates { server }
+        | Operation::ResourcesRead { server, .. }
         | Operation::EventsList { server }
         | Operation::EventsPoll { server, .. }
         | Operation::EventsStream { server, .. }
@@ -108,6 +112,47 @@ impl App {
                     format!("server {server:?} is disabled"),
                 ));
             }
+        }
+        if let Operation::ToolsGrep {
+            pattern,
+            servers,
+            limit,
+            ..
+        } = &request.operation
+        {
+            if pattern.is_empty() {
+                return Err(Failure::new(
+                    2,
+                    "invalid_pattern",
+                    "grep pattern must not be empty",
+                ));
+            }
+            if !(1..=MAX_GREP_LIMIT).contains(limit) {
+                return Err(Failure::new(
+                    2,
+                    "invalid_limit",
+                    format!("grep limit must be between 1 and {MAX_GREP_LIMIT}"),
+                ));
+            }
+            for server in servers {
+                let Some(cfg) = self.config.config.servers.get(server) else {
+                    return Err(Failure::new(
+                        2,
+                        "unknown_server",
+                        format!("unknown server {server:?}"),
+                    ));
+                };
+                if !cfg.enabled() {
+                    return Err(Failure::new(
+                        2,
+                        "server_disabled",
+                        format!("server {server:?} is disabled"),
+                    ));
+                }
+            }
+        }
+        if let Operation::ResourcesRead { uri, .. } = &request.operation {
+            crate::mcp::resources::validate_resource_uri(uri).map_err(|e| mcp_op_error(e, None))?;
         }
         if let Operation::Call {
             tool,
@@ -416,6 +461,26 @@ impl App {
         match operation {
             Operation::Status => return Ok((self.status(), empty(), None)),
             Operation::Stop => return Ok((json!({"stopping":true}), empty(), None)),
+            Operation::ToolsGrep {
+                pattern,
+                servers,
+                connected_only,
+                case_sensitive,
+                limit,
+                refresh,
+            } => {
+                return self
+                    .execute_tools_grep(ToolsGrepParams {
+                        pattern,
+                        servers,
+                        connected_only: *connected_only,
+                        case_sensitive: *case_sensitive,
+                        limit: *limit,
+                        refresh: *refresh,
+                        deadlines,
+                    })
+                    .await;
+            }
             Operation::EventsList { server } => {
                 let (client, _) = self.ensure_events_client(server, deadline).await?;
                 let work = self
@@ -485,9 +550,12 @@ impl App {
         }
         let server = match operation {
             Operation::Server { server }
-            | Operation::Tools { server }
+            | Operation::Tools { server, .. }
             | Operation::Call { server, .. }
             | Operation::Reset { server, .. }
+            | Operation::ResourcesList { server }
+            | Operation::ResourcesTemplates { server }
+            | Operation::ResourcesRead { server, .. }
             | Operation::SkillsList { server }
             | Operation::SkillsGet { server, .. }
             | Operation::SkillsFiles { server, .. }
@@ -698,13 +766,16 @@ impl App {
                     })
                     .map_err(|e| mcp_error_for_server(e, false, Some(server)))
             }
-            Operation::Tools { .. } => {
-                let result = connection.list_tool_pages(budget).await.map(|pages| {
-                    let (pages, lease) = pages.into_parts();
-                    let mut value = serde_json::Map::new();
-                    value.insert("pages".into(), Value::Array(pages));
-                    (Value::Object(value), lease)
-                });
+            Operation::Tools { refresh, .. } => {
+                let result = connection
+                    .list_tool_pages_with_refresh(*refresh, deadline)
+                    .await
+                    .map(|pages| {
+                        let (pages, lease) = pages.into_parts();
+                        let mut value = serde_json::Map::new();
+                        value.insert("pages".into(), Value::Array(pages));
+                        (Value::Object(value), lease)
+                    });
                 let closed = connection.is_closed();
                 if closed {
                     state.mark_lost();
@@ -713,12 +784,73 @@ impl App {
                     .map(|(value, lease)| (value, lease, None))
                     .map_err(|e| mcp_error_for_server(e, false, Some(server)))
             }
+            Operation::ResourcesList { .. } => {
+                connection
+                    .check_resources_support()
+                    .map_err(|e| mcp_op_error(e, Some(server)))?;
+                let result = connection.list_resources(deadline).await.map(|pages| {
+                    let (pages, lease) = pages.into_parts();
+                    let mut value = serde_json::Map::new();
+                    value.insert("pages".into(), Value::Array(pages));
+                    (Value::Object(value), lease)
+                });
+                if connection.is_closed() {
+                    state.mark_lost();
+                }
+                result
+                    .map(|(value, lease)| (value, lease, None))
+                    .map_err(|e| mcp_op_error(e, Some(server)))
+            }
+            Operation::ResourcesTemplates { .. } => {
+                connection
+                    .check_resources_support()
+                    .map_err(|e| mcp_op_error(e, Some(server)))?;
+                let result = connection
+                    .list_resource_templates(deadline)
+                    .await
+                    .map(|pages| {
+                        let (pages, lease) = pages.into_parts();
+                        let mut value = serde_json::Map::new();
+                        value.insert("pages".into(), Value::Array(pages));
+                        (Value::Object(value), lease)
+                    });
+                if connection.is_closed() {
+                    state.mark_lost();
+                }
+                result
+                    .map(|(value, lease)| (value, lease, None))
+                    .map_err(|e| mcp_op_error(e, Some(server)))
+            }
+            Operation::ResourcesRead {
+                uri, inline_media, ..
+            } => {
+                crate::mcp::resources::validate_resource_uri(uri)
+                    .map_err(|e| mcp_op_error(e, Some(server)))?;
+                connection
+                    .check_resources_support()
+                    .map_err(|e| mcp_op_error(e, Some(server)))?;
+                let result = connection.read_resource_raw(uri, deadline).await;
+                if connection.is_closed() {
+                    state.mark_lost();
+                }
+                let (mut value, mut lease) = result.map_err(|e| mcp_op_error(e, Some(server)))?;
+                let inflight = if *inline_media {
+                    None
+                } else {
+                    self.options
+                        .media
+                        .extract_resource_contents(&mut value, &mut lease, &self.options.budget)
+                        .await?
+                };
+                Ok((value, lease, inflight))
+            }
             Operation::Call {
                 tool,
                 arguments,
                 inline_media,
                 detach,
                 expected_schema,
+                refresh,
                 ..
             } => {
                 if *detach {
@@ -748,7 +880,7 @@ impl App {
                         arguments,
                         CallOptions {
                             expected_schema: expected_schema.as_ref(),
-                            ..Default::default()
+                            refresh: *refresh,
                         },
                         budgets,
                         dispatched,

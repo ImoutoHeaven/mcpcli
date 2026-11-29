@@ -479,6 +479,183 @@ pub(crate) fn write_text(stdout: &mut impl Write, text: &str) -> std::io::Result
     Ok(())
 }
 
+fn write_resource_entries_text(
+    stdout: &mut impl Write,
+    value: &Value,
+    items_key: &str,
+    uri_key: &str,
+) -> std::io::Result<()> {
+    let pages = value
+        .get("pages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| std::io::Error::other("invalid resource list pages"))?;
+    for page in pages {
+        let items = page
+            .get(items_key)
+            .and_then(Value::as_array)
+            .ok_or_else(|| std::io::Error::other("invalid resource list page"))?;
+        for item in items {
+            let uri = item.get(uri_key).and_then(Value::as_str).unwrap_or("");
+            let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+            let mime = item
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .filter(|m| !m.is_empty());
+            write_safe_text(stdout, uri)?;
+            stdout.write_all(b"\t")?;
+            write_safe_text(stdout, name)?;
+            if let Some(mime) = mime {
+                stdout.write_all(b" [")?;
+                write_safe_text(stdout, mime)?;
+                stdout.write_all(b"]")?;
+            }
+            stdout.write_all(b"\n")?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn write_resources_list_text(
+    stdout: &mut impl Write,
+    value: &Value,
+) -> std::io::Result<()> {
+    write_resource_entries_text(stdout, value, "resources", "uri")
+}
+
+pub(crate) fn write_resource_templates_text(
+    stdout: &mut impl Write,
+    value: &Value,
+) -> std::io::Result<()> {
+    write_resource_entries_text(stdout, value, "resourceTemplates", "uriTemplate")
+}
+
+pub(crate) fn write_resource_read_text(
+    stdout: &mut impl Write,
+    result: &Value,
+    inline_media: bool,
+) -> std::io::Result<()> {
+    let mut saved_by_index = BTreeMap::new();
+    if !inline_media && let Some(entries) = result.get("savedMedia").and_then(Value::as_array) {
+        for entry in entries {
+            if let Some(index) = entry.get("contentIndex").and_then(Value::as_u64) {
+                saved_by_index.insert(index as usize, entry);
+            }
+        }
+    }
+    let remote = if inline_media {
+        result
+    } else {
+        &result["result"]
+    };
+    let contents = remote
+        .get("contents")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    enum Part<'a> {
+        Text(&'a str),
+        Saved(&'a Value),
+    }
+    let mut omitted = 0usize;
+    let mut emitted = false;
+    let mut ends_with_lf = false;
+    let mut parts = contents
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            if let Some(saved) = saved_by_index.get(&index) {
+                Some(Part::Saved(saved))
+            } else if let Some(text) = item.get("text").and_then(Value::as_str) {
+                Some(Part::Text(text))
+            } else if item.get("blob").and_then(Value::as_str).is_some() {
+                omitted += 1;
+                None
+            } else {
+                None
+            }
+        })
+        .peekable();
+    while let Some(part) = parts.next() {
+        if emitted {
+            stdout.write_all(b"\n")?;
+        }
+        emitted = true;
+        let followed_by_lf = parts.peek().is_some();
+        let tail = match part {
+            Part::Text(text) => text,
+            Part::Saved(saved) => {
+                let mime = saved["mimeType"]
+                    .as_str()
+                    .unwrap_or("application/octet-stream");
+                let bytes = saved["bytes"].as_u64().unwrap_or(0);
+                stdout.write_all(b"Saved resource [")?;
+                write_safe_text(stdout, mime)?;
+                write!(stdout, "] ({bytes} B): ")?;
+                saved["savedPath"].as_str().unwrap_or("")
+            }
+        };
+        let tail = if followed_by_lf {
+            tail.strip_suffix('\r').unwrap_or(tail)
+        } else {
+            tail
+        };
+        write_safe_text(stdout, tail)?;
+        ends_with_lf = tail.ends_with('\n');
+    }
+    if omitted > 0 {
+        eprintln!("mcpcli: {omitted} binary resource item(s) are available in default JSON output");
+    }
+    if emitted && !ends_with_lf {
+        stdout.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_grep_text(
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    value: &Value,
+) -> std::io::Result<()> {
+    if let Some(matches) = value.get("matches").and_then(Value::as_array) {
+        for item in matches {
+            let server = item.get("server").and_then(Value::as_str).unwrap_or("");
+            let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+            let desc = item
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            write_safe_text(stdout, server)?;
+            stdout.write_all(b" / ")?;
+            write_safe_text(stdout, name)?;
+            stdout.write_all(b"\t")?;
+            write_safe_text(stdout, desc)?;
+            stdout.write_all(b"\n")?;
+        }
+    }
+    if let Some(errors) = value.get("errors").and_then(Value::as_array) {
+        for entry in errors {
+            let server = entry.get("server").and_then(Value::as_str).unwrap_or("");
+            let kind = entry
+                .get("error")
+                .and_then(|e| e.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("error");
+            let message = entry
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            stderr.write_all(b"mcpcli: grep ")?;
+            write_safe_text(stderr, server)?;
+            stderr.write_all(b" [")?;
+            write_safe_text(stderr, kind)?;
+            stderr.write_all(b"]: ")?;
+            write_safe_text(stderr, message)?;
+            stderr.write_all(b"\n")?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn write_diagnostic(stderr: &mut impl Write, error: &Failure) -> std::io::Result<()> {
     #[derive(serde::Serialize)]
     struct Diagnostic<'a> {

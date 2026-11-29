@@ -4,6 +4,7 @@ pub(crate) mod input;
 mod offline;
 pub(crate) mod output;
 mod remote;
+pub(crate) mod resources;
 #[cfg(test)]
 mod tests;
 
@@ -36,6 +37,36 @@ pub(crate) async fn run(
         Command::Config {
             command: ConfigCommand::Validate,
         } => offline::run_config_validate(&loaded),
+        Command::Grep {
+            pattern,
+            servers,
+            connected_only,
+            case_sensitive,
+            limit,
+            refresh,
+        } => {
+            Box::pin(resources::run_grep(
+                cli,
+                &loaded,
+                resources::GrepArgs {
+                    pattern,
+                    servers,
+                    connected_only: *connected_only,
+                    case_sensitive: *case_sensitive,
+                    limit: *limit,
+                    refresh: *refresh,
+                },
+                uncertain,
+                interrupt,
+            ))
+            .await
+        }
+        Command::Resources { command } => {
+            Box::pin(resources::run_resources(
+                cli, &loaded, command, uncertain, interrupt,
+            ))
+            .await
+        }
         Command::Events { command } => {
             Box::pin(events::run_events(
                 cli, &loaded, command, uncertain, interrupt,

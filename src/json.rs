@@ -584,6 +584,7 @@ mod tests {
                 inline_media: false,
                 detach: false,
                 expected_schema: None,
+                refresh: false,
             },
         };
         let wire = serde_json::to_vec(&request).unwrap();
@@ -631,6 +632,7 @@ mod tests {
                     inline_media: false,
                     detach: false,
                     expected_schema: None,
+                    refresh: false,
                 },
             };
             let received: crate::ipc::Request =

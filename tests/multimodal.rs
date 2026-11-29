@@ -1144,6 +1144,7 @@ async fn ipc_error_retains_value_lease_until_the_last_failure_owner() {
                 inline_media: false,
                 detach: false,
                 expected_schema: None,
+                refresh: false,
             },
             Duration::from_secs(2),
         )
@@ -1219,6 +1220,7 @@ async fn ipc_two_stage_clocks_and_protocol_v3_rejection() {
                 inline_media: false,
                 detach: false,
                 expected_schema: None,
+                refresh: false,
             },
             Duration::from_secs(2),
         )
@@ -1269,6 +1271,7 @@ async fn ipc_two_stage_clocks_and_protocol_v3_rejection() {
                 inline_media: false,
                 detach: false,
                 expected_schema: None,
+                refresh: false,
             },
             Duration::from_millis(350),
             false,
@@ -1323,6 +1326,7 @@ async fn ipc_two_stage_clocks_and_protocol_v3_rejection() {
                 inline_media: false,
                 detach: false,
                 expected_schema: None,
+                refresh: false,
             },
             Duration::from_secs(2),
             false,
@@ -1383,6 +1387,7 @@ async fn ipc_two_stage_clocks_and_protocol_v3_rejection() {
                 inline_media: false,
                 detach: false,
                 expected_schema: None,
+                refresh: false,
             },
             Duration::from_millis(260),
             true,
@@ -1820,6 +1825,7 @@ async fn media_cache_cross_process_inflight_protection_crash_recovery_and_conten
                 &loaded.digest,
                 Operation::Tools {
                     server: "srv".into(),
+                    refresh: false,
                 },
                 Duration::from_secs(3),
             )
@@ -1838,6 +1844,7 @@ async fn media_cache_cross_process_inflight_protection_crash_recovery_and_conten
                 inline_media: false,
                 detach: false,
                 expected_schema: None,
+                refresh: false,
             },
             Duration::from_secs(5),
         )
@@ -2030,6 +2037,7 @@ async fn daemon_send_idle_timeout_completes_writeback_and_aborts_stalled_infligh
                 inline_media: false,
                 detach: false,
                 expected_schema: None,
+                refresh: false,
             },
             Duration::from_secs(30),
         )
@@ -2089,6 +2097,7 @@ async fn daemon_send_idle_timeout_completes_writeback_and_aborts_stalled_infligh
                 inline_media: false,
                 detach: false,
                 expected_schema: None,
+                refresh: false,
             },
             Duration::from_secs(30),
         )

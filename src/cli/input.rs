@@ -123,6 +123,56 @@ pub(super) async fn arguments_cancellable(
 }
 
 const MAX_SCHEMA_FILE_BYTES: usize = 1 << 20;
+pub(super) const MAX_CLIENT_SECRET_BYTES: usize = 16 * 1024;
+
+pub(super) async fn read_client_secret_line(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+) -> Result<String> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let count = reader.read(&mut byte).await.map_err(|error| {
+            usage(
+                "arguments",
+                format!("cannot read client secret from stdin: {error}"),
+            )
+        })?;
+        if count == 0 || byte[0] == b'\n' {
+            break;
+        }
+        if buf.len() > MAX_CLIENT_SECRET_BYTES {
+            return Err(usage(
+                "arguments",
+                "client secret from stdin exceeds the 16 KiB limit",
+            ));
+        }
+        buf.push(byte[0]);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    if buf.len() > MAX_CLIENT_SECRET_BYTES {
+        return Err(usage(
+            "arguments",
+            "client secret from stdin exceeds the 16 KiB limit",
+        ));
+    }
+    if buf.contains(&0) {
+        return Err(usage(
+            "arguments",
+            "client secret from stdin must not contain NUL bytes",
+        ));
+    }
+    let secret = String::from_utf8(buf)
+        .map_err(|_| usage("arguments", "client secret from stdin must be valid UTF-8"))?;
+    if secret.trim().is_empty() {
+        return Err(usage(
+            "arguments",
+            "client secret from stdin must not be empty",
+        ));
+    }
+    Ok(secret)
+}
 
 pub(super) fn validate_task_id(task_id: &str) -> Result<()> {
     if task_id.is_empty() || task_id.len() > 512 || task_id.bytes().any(|b| b < 0x20 || b == 0x7f) {

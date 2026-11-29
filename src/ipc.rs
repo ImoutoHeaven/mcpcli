@@ -14,7 +14,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 
-pub const PROTOCOL: u32 = 6;
+pub const PROTOCOL: u32 = 7;
 pub const REQUEST_LIMIT: usize = 4 << 20;
 pub const RESPONSE_LIMIT: usize = 512 << 20;
 pub const ARGUMENT_LIMIT: usize = 1 << 20;
@@ -60,6 +60,8 @@ pub enum Operation {
     },
     Tools {
         server: String,
+        #[serde(default)]
+        refresh: bool,
     },
     Call {
         server: String,
@@ -70,6 +72,32 @@ pub enum Operation {
         detach: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_schema: Option<crate::schema::ExpectedSchema>,
+        #[serde(default)]
+        refresh: bool,
+    },
+    ToolsGrep {
+        pattern: String,
+        #[serde(default)]
+        servers: Vec<String>,
+        #[serde(default)]
+        connected_only: bool,
+        #[serde(default)]
+        case_sensitive: bool,
+        limit: usize,
+        #[serde(default)]
+        refresh: bool,
+    },
+    ResourcesList {
+        server: String,
+    },
+    ResourcesTemplates {
+        server: String,
+    },
+    ResourcesRead {
+        server: String,
+        uri: String,
+        #[serde(default)]
+        inline_media: bool,
     },
     Reset {
         server: String,
@@ -608,8 +636,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ipc_v6_stream_frames_round_trip_and_operation_classification() {
-        assert_eq!(PROTOCOL, 6);
+    async fn ipc_v7_stream_frames_round_trip_and_operation_classification() {
+        assert_eq!(PROTOCOL, 7);
         assert!(
             Operation::EventsStream {
                 server: "s".into(),
@@ -689,7 +717,7 @@ mod tests {
     }
 
     #[test]
-    fn ipc_v6_operations_round_trip_and_dual_clock_rules() {
+    fn ipc_v7_operations_round_trip_and_dual_clock_rules() {
         let call_wait = Operation::Call {
             server: "srv".into(),
             tool: "run".into(),
@@ -702,6 +730,7 @@ mod tests {
                 has_tool_envelope: false,
                 mode: crate::schema::SchemaMode::Compatible,
             }),
+            refresh: false,
         };
         let call_detach = Operation::Call {
             server: "srv".into(),
@@ -710,6 +739,7 @@ mod tests {
             inline_media: false,
             detach: true,
             expected_schema: None,
+            refresh: true,
         };
         let tasks_wait = Operation::TasksGet {
             server: "srv".into(),
@@ -757,8 +787,31 @@ mod tests {
         );
 
         let ops = [
+            Operation::Tools {
+                server: "srv".into(),
+                refresh: true,
+            },
             call_wait,
             call_detach,
+            Operation::ToolsGrep {
+                pattern: "read".into(),
+                servers: vec!["srv".into()],
+                connected_only: false,
+                case_sensitive: true,
+                limit: 25,
+                refresh: true,
+            },
+            Operation::ResourcesList {
+                server: "srv".into(),
+            },
+            Operation::ResourcesTemplates {
+                server: "srv".into(),
+            },
+            Operation::ResourcesRead {
+                server: "srv".into(),
+                uri: "file:///doc.txt".into(),
+                inline_media: true,
+            },
             Operation::SkillsList {
                 server: "srv".into(),
             },

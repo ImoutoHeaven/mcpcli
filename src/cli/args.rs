@@ -1,7 +1,8 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use mcpcli::{
-    config::{LoadedConfig, ServerConfig},
+    config::{LoadedConfig, OAuthGrantType, ServerConfig},
+    daemon::grep::DEFAULT_GREP_LIMIT,
     events_exec::ExecMode,
     events_stream::StreamMode,
     ipc::Failure,
@@ -87,6 +88,21 @@ impl Cli {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
+pub(crate) enum CliOAuthGrantType {
+    AuthorizationCode,
+    ClientCredentials,
+}
+
+impl From<CliOAuthGrantType> for OAuthGrantType {
+    fn from(grant: CliOAuthGrantType) -> Self {
+        match grant {
+            CliOAuthGrantType::AuthorizationCode => Self::AuthorizationCode,
+            CliOAuthGrantType::ClientCredentials => Self::ClientCredentials,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
 pub(crate) enum CliSchemaMode {
     Compatible,
     Exact,
@@ -153,6 +169,34 @@ pub(crate) enum Command {
     Agents,
     /// Search global AGENTS.md and configured server and skill metadata, offline.
     Search { query: String },
+    /// Search live tool names and descriptions across configured MCP servers.
+    Grep {
+        pattern: String,
+        #[arg(
+            long = "server",
+            value_name = "SERVER",
+            help = "Restrict search to one or more named servers (repeatable)"
+        )]
+        servers: Vec<String>,
+        #[arg(
+            long,
+            help = "Search only already-connected idle servers without starting new connections"
+        )]
+        connected_only: bool,
+        #[arg(long, help = "Use case-sensitive substring matching")]
+        case_sensitive: bool,
+        #[arg(
+            long,
+            default_value_t = DEFAULT_GREP_LIMIT,
+            help = "Maximum number of matching tools to return (1-1000)"
+        )]
+        limit: usize,
+        #[arg(
+            long,
+            help = "Bypass the in-memory tool catalog cache and fetch fresh definitions"
+        )]
+        refresh: bool,
+    },
     /// Read live server information, capabilities, and instructions.
     Server { server: String },
     /// List current tool definitions for a server.
@@ -168,6 +212,11 @@ pub(crate) enum Command {
             help = "Return compact tool summaries (name, first-line description, annotations)"
         )]
         summary: bool,
+        #[arg(
+            long,
+            help = "Bypass the in-memory tool catalog cache and fetch fresh definitions"
+        )]
+        refresh: bool,
     },
     /// Read complete tool metadata and JSON schemas.
     Inspect {
@@ -187,6 +236,11 @@ pub(crate) enum Command {
             help = "Schema verification mode (compatible or exact)"
         )]
         schema_mode: CliSchemaMode,
+        #[arg(
+            long,
+            help = "Bypass the in-memory tool catalog cache and fetch fresh definitions"
+        )]
+        refresh: bool,
     },
     /// Invoke one tool. Arguments must be a JSON object or KEY:=VALUE pairs.
     Call {
@@ -228,11 +282,19 @@ pub(crate) enum Command {
             help = "Optional hard wall-clock limit in seconds (1-86400; default unbounded while progress continues)"
         )]
         max_timeout: Option<u64>,
+        #[arg(long, help = "Bypass the in-memory tool catalog cache before invoking")]
+        refresh: bool,
         #[arg(
             value_name = "KEY:=VALUE",
             conflicts_with_all = ["args", "args_file", "stdin"]
         )]
         kv_args: Vec<String>,
+    },
+    /// List and read MCP resources and resource templates from a server.
+    #[command(alias = "resource")]
+    Resources {
+        #[command(subcommand)]
+        command: ResourcesCommand,
     },
     /// Inspect, update, or cancel asynchronous MCP tasks.
     #[command(visible_alias = "task")]
@@ -439,19 +501,48 @@ pub(crate) enum SkillCommand {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum ResourcesCommand {
+    /// List resources advertised by a server.
+    List { server: String },
+    /// List resource URI templates advertised by a server.
+    Templates { server: String },
+    /// Read a resource by URI from a server.
+    Read {
+        server: String,
+        uri: String,
+        #[arg(
+            long,
+            help = "Keep base64 binary blobs inline instead of saving to the local media cache"
+        )]
+        inline_media: bool,
+    },
+}
+
+#[derive(Subcommand)]
 pub(crate) enum AuthCommand {
-    /// Authenticate with an HTTP MCP server via OAuth 2.1 PKCE.
+    /// Authenticate with an HTTP MCP server via OAuth 2.1 (PKCE or client credentials).
     Login {
         server: String,
+        #[arg(long, value_enum, help = "OAuth grant type")]
+        grant: Option<CliOAuthGrantType>,
         #[arg(long = "scope")]
         scopes: Vec<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["client_metadata_url", "client_name"])]
         client_id: Option<String>,
+        #[arg(long, conflicts_with_all = ["client_id", "client_name"])]
+        client_metadata_url: Option<String>,
+        #[arg(long, help = "Read OAuth client secret as a single line from stdin")]
+        client_secret_stdin: bool,
+        #[arg(
+            long,
+            help = "Direct OAuth token endpoint URL for client_credentials grant"
+        )]
+        token_endpoint: Option<String>,
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..=65535))]
         callback_port: Option<u16>,
         #[arg(long)]
         callback_path: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["client_id", "client_metadata_url"])]
         client_name: Option<String>,
         #[arg(long)]
         no_browser: bool,

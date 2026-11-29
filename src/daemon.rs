@@ -1,6 +1,7 @@
 //! Local MCP daemon managing persistent server connections and bounded IPC dispatch.
 mod dispatch;
 mod error;
+pub mod grep;
 mod state;
 mod transport;
 

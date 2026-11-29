@@ -470,6 +470,16 @@ impl McpConnection {
             .await
     }
 
+    pub fn fresh_tool_catalog(&self) -> Option<Arc<CachedToolCatalog>> {
+        if self.termination.is_terminated()
+            || self.is_closed()
+            || self.tools_changed.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        self.tool_cache.get_fresh(Instant::now())
+    }
+
     pub async fn cached_tool_catalog(
         &self,
         refresh: bool,

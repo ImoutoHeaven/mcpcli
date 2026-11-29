@@ -4,7 +4,7 @@ use super::args::{
 };
 use super::input::{
     arguments, arguments_cancellable, load_expected_schema, parse_kv_cli_arguments,
-    validate_task_id,
+    read_client_secret_line, validate_task_id,
 };
 use super::offline;
 use super::output::{
@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use mcpcli::{
     auth,
     budget::{ByteBudget, Leased},
-    config::{self, LoadedConfig, ServerConfig},
+    config::{self, LoadedConfig, OAuthGrantType, ServerConfig},
     daemon,
     discovery::safe_text,
     ipc::{Failure, Operation},
@@ -71,7 +71,7 @@ async fn remote_inner(
 ) -> Result<RemoteOutput> {
     let server = match &*operation {
         Operation::Server { server }
-        | Operation::Tools { server }
+        | Operation::Tools { server, .. }
         | Operation::Call { server, .. }
         | Operation::Reset { server, .. }
         | Operation::EventsList { server }
@@ -145,8 +145,8 @@ async fn remote_inner(
                             (v, l, None)
                         })
                         .map_err(|e| daemon::mcp_error_for_server(e, false, Some(server)).into()),
-                    Operation::Tools { .. } => connection
-                        .list_tool_pages(remaining)
+                    Operation::Tools { refresh, .. } => connection
+                        .list_tool_pages_with_refresh(*refresh, started + budget)
                         .await
                         .map(|pages| {
                             let (pages, lease) = pages.into_parts();
@@ -161,6 +161,7 @@ async fn remote_inner(
                         inline_media,
                         detach,
                         expected_schema,
+                        refresh,
                         ..
                     } => {
                         if *detach {
@@ -188,7 +189,7 @@ async fn remote_inner(
                                 arguments,
                                 CallOptions {
                                     expected_schema: expected_schema.as_ref(),
-                                    ..Default::default()
+                                    refresh: *refresh,
                                 },
                                 budgets,
                                 uncertain,
@@ -698,6 +699,7 @@ pub(super) async fn run_online(
             server,
             filter,
             summary,
+            refresh,
         } => {
             if let Some(substr) = filter
                 && substr.is_empty()
@@ -706,6 +708,7 @@ pub(super) async fn run_online(
             }
             let op = empty_leased(Operation::Tools {
                 server: server.clone(),
+                refresh: *refresh,
             });
             let remote = remote(cli, loaded, op, None, uncertain, interrupt).await?;
             Ok(remote.into_output(|value| {
@@ -727,6 +730,7 @@ pub(super) async fn run_online(
             tool,
             schema,
             schema_mode,
+            refresh,
         } => {
             let expected = if let Some(path) = schema {
                 Some(load_expected_schema(path, (*schema_mode).into(), ByteBudget::global()).await?)
@@ -735,6 +739,7 @@ pub(super) async fn run_online(
             };
             let op = empty_leased(Operation::Tools {
                 server: server.clone(),
+                refresh: *refresh,
             });
             let remote = remote(cli, loaded, op, None, uncertain, interrupt).await?;
             Ok(remote.into_output(|mut value| {
@@ -767,6 +772,7 @@ pub(super) async fn run_online(
             schema_mode,
             inline_media,
             max_timeout,
+            refresh,
             kv_args,
         } => {
             if *detach && max_timeout.is_some() {
@@ -817,6 +823,7 @@ pub(super) async fn run_online(
                         inline_media: *inline_media,
                         detach: *detach,
                         expected_schema,
+                        refresh: *refresh,
                     },
                     input_lease,
                 ),
@@ -1034,8 +1041,12 @@ pub(super) async fn run_online(
             }
             AuthCommand::Login {
                 server,
+                grant,
                 scopes,
                 client_id,
+                client_metadata_url,
+                client_secret_stdin,
+                token_endpoint,
                 callback_port,
                 callback_path,
                 client_name,
@@ -1053,15 +1064,65 @@ pub(super) async fn run_online(
                 };
                 let budget = Duration::from_secs(cli.timeout_secs_for(cfg));
                 let deadline = Instant::now() + budget;
+                let grant_type = grant.map(OAuthGrantType::from);
+                let configured_grant_type = oauth.as_ref().and_then(|o| o.grant_type);
+                let effective_grant = grant_type.or(configured_grant_type).unwrap_or_default();
+                let cli_client_secret = if *client_secret_stdin {
+                    if effective_grant != OAuthGrantType::ClientCredentials {
+                        return Err(usage(
+                            "arguments",
+                            "--client-secret-stdin is only supported for client_credentials grant",
+                        ));
+                    }
+                    let read_fut = timeout(budget, read_client_secret_line(tokio::io::stdin()));
+                    let secret = if let Some(token) = interrupt {
+                        tokio::select! {
+                            biased;
+                            () = token.cancelled() => {
+                                return Err(Failure::new(
+                                    130,
+                                    "cancelled",
+                                    "interrupted while reading client secret from stdin",
+                                )
+                                .into());
+                            }
+                            res = read_fut => res.map_err(|_| {
+                                Failure::new(
+                                    5,
+                                    "timeout",
+                                    "timed out reading client secret from stdin",
+                                )
+                            })??,
+                        }
+                    } else {
+                        read_fut.await.map_err(|_| {
+                            Failure::new(5, "timeout", "timed out reading client secret from stdin")
+                        })??
+                    };
+                    Some(secret)
+                } else {
+                    None
+                };
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(Failure::new(5, "timeout", "OAuth login timed out").into());
+                }
                 let configured_scopes = oauth.as_ref().map_or(&[][..], |o| o.scopes.as_slice());
                 let (value, text) = auth::login(auth::LoginOptions {
                     server_name: server,
                     server_url: url,
                     scopes,
                     configured_scopes,
+                    grant_type,
+                    configured_grant_type,
                     client_id: client_id.as_deref(),
                     configured_client_id: oauth.as_ref().and_then(|o| o.client_id.as_deref()),
                     client_secret: oauth.as_ref().and_then(|o| o.client_secret.as_deref()),
+                    cli_client_secret: cli_client_secret.as_deref(),
+                    client_metadata_url: client_metadata_url.as_deref(),
+                    configured_client_metadata_url: oauth
+                        .as_ref()
+                        .and_then(|o| o.client_metadata_url.as_deref()),
                     client_name: client_name.as_deref(),
                     configured_client_name: oauth.as_ref().and_then(|o| o.client_name.as_deref()),
                     callback_port: (*callback_port)
@@ -1072,10 +1133,13 @@ pub(super) async fn run_online(
                     auth_server_metadata_url: oauth
                         .as_ref()
                         .and_then(|o| o.auth_server_metadata_url.as_deref()),
+                    token_endpoint: token_endpoint.as_deref(),
+                    configured_token_endpoint: oauth
+                        .as_ref()
+                        .and_then(|o| o.token_endpoint.as_deref()),
                     account: oauth.as_ref().and_then(|o| o.account.as_deref()),
                     no_browser: *no_browser,
-                    budget,
-                    ..Default::default()
+                    budget: remaining,
                 })
                 .await?;
                 notify_daemon_reset(cli, loaded, server, deadline).await;

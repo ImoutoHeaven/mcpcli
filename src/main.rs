@@ -1,12 +1,15 @@
 mod cli;
 
 use crate::cli::args::{
-    Cli, Command, DaemonCommand, EventsCommand, SkillCommand, TasksCommand, TopLevelHelpProbe,
+    Cli, Command, DaemonCommand, EventsCommand, ResourcesCommand, SkillCommand, TasksCommand,
+    TopLevelHelpProbe,
 };
 use crate::cli::events::run_events_stream;
 use crate::cli::input::retain_cli_input;
 use crate::cli::output::{
-    Output, write_diagnostic, write_server_text, write_text, write_tool_text, write_tools_text,
+    Output, write_diagnostic, write_grep_text, write_resource_read_text,
+    write_resource_templates_text, write_resources_list_text, write_server_text, write_text,
+    write_tool_text, write_tools_text,
 };
 use crate::cli::run;
 use clap::Parser;
@@ -322,6 +325,18 @@ async fn entry(cli: Cli) -> i32 {
                 Command::Server { .. } => write_server_text(&mut stdout, &value),
                 Command::Tools { .. } => write_tools_text(&mut stdout, &value),
                 Command::Inspect { .. } => discovery::write_tool(&mut stdout, &value),
+                Command::Grep { .. } => {
+                    write_grep_text(&mut stdout, &mut std::io::stderr().lock(), &value)
+                }
+                Command::Resources { command } => match command {
+                    ResourcesCommand::List { .. } => write_resources_list_text(&mut stdout, &value),
+                    ResourcesCommand::Templates { .. } => {
+                        write_resource_templates_text(&mut stdout, &value)
+                    }
+                    ResourcesCommand::Read { inline_media, .. } => {
+                        write_resource_read_text(&mut stdout, &value, *inline_media)
+                    }
+                },
                 _ => {
                     if let Some(text) = output.text {
                         write_text(&mut stdout, &text)

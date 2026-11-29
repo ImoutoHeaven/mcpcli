@@ -1,14 +1,19 @@
 use super::args::{
-    AuthCommand, Cli, CliExecMode, CliStreamMode, Command, EventsCommand, TopLevelHelpProbe,
-    validate_call_max_timeout,
+    AuthCommand, Cli, CliExecMode, CliOAuthGrantType, CliStreamMode, Command, EventsCommand,
+    ResourcesCommand, TopLevelHelpProbe, validate_call_max_timeout,
 };
-use super::input::{arguments, read_argument_bytes, retain_cli_input};
+use super::input::{
+    MAX_CLIENT_SECRET_BYTES, arguments, read_argument_bytes, read_client_secret_line,
+    retain_cli_input,
+};
 use super::offline::catalog;
 use super::output::{
-    Output, RemoteOutput, project_tools, take_listed_tool, write_diagnostic, write_server_text,
-    write_text, write_tool_text, write_tools_text,
+    Output, RemoteOutput, project_tools, take_listed_tool, write_diagnostic, write_grep_text,
+    write_resource_read_text, write_resource_templates_text, write_resources_list_text,
+    write_server_text, write_text, write_tool_text, write_tools_text,
 };
 use super::remote::check_dispatch_budgets;
+use super::resources::validate_grep_args;
 use super::run;
 use crate::entry;
 use anyhow::Result;
@@ -225,8 +230,6 @@ fn tool_text_renders_inline_text_resources_and_resource_links_without_omitted_wa
         "8765",
         "--callback-path",
         "/oauth/cb",
-        "--client-name",
-        "my-cli",
         "--no-browser",
     ])
     .unwrap();
@@ -239,14 +242,36 @@ fn tool_text_renders_inline_text_resources_and_resource_links_without_omitted_wa
                 ref client_id,
                 callback_port: Some(8765),
                 ref callback_path,
-                ref client_name,
+                client_name: None,
                 no_browser: true,
+                ..
             }
         } if server == "remote"
             && scopes == &["mcp:read", "mcp:write"]
             && client_id.as_deref() == Some("my-client")
             && callback_path.as_deref() == Some("/oauth/cb")
-            && client_name.as_deref() == Some("my-cli")
+    ));
+    let auth_login_name = Cli::try_parse_from([
+        "mcpcli",
+        "auth",
+        "login",
+        "remote",
+        "--client-name",
+        "my-cli",
+        "--no-browser",
+    ])
+    .unwrap();
+    assert!(matches!(
+        auth_login_name.command,
+        Command::Auth {
+            command: AuthCommand::Login {
+                ref server,
+                client_id: None,
+                ref client_name,
+                no_browser: true,
+                ..
+            }
+        } if server == "remote" && client_name.as_deref() == Some("my-cli")
     ));
     assert!(
         Cli::try_parse_from(["mcpcli", "auth", "login", "remote", "--callback-port", "0"]).is_err()
@@ -549,6 +574,7 @@ fn cli_and_help_probe_definitions_are_consistent() {
             ref server,
             ref filter,
             summary: true,
+            refresh: false,
         } if server == "srv" && filter.as_deref() == Some("search")
     ));
 }
@@ -869,5 +895,496 @@ fn top_level_futures_stay_within_windows_stack_budget() {
     assert!(
         run_size < 64 * 1024,
         "run future is {run_size} bytes; keep under 64 KiB for Windows 1 MiB stacks"
+    );
+}
+
+#[test]
+fn grep_cli_parsing_and_validation() {
+    let parsed = Cli::try_parse_from([
+        "mcpcli",
+        "grep",
+        "read",
+        "--server",
+        "alpha",
+        "--server",
+        "beta",
+        "--connected-only",
+        "--case-sensitive",
+        "--limit",
+        "25",
+        "--refresh",
+    ])
+    .unwrap();
+    assert!(matches!(
+        parsed.command,
+        Command::Grep {
+            ref pattern,
+            ref servers,
+            connected_only: true,
+            case_sensitive: true,
+            limit: 25,
+            refresh: true,
+        } if pattern == "read" && servers == &["alpha", "beta"]
+    ));
+
+    let default_grep = Cli::try_parse_from(["mcpcli", "grep", "search"]).unwrap();
+    assert!(matches!(
+        default_grep.command,
+        Command::Grep {
+            limit: 50,
+            connected_only: false,
+            case_sensitive: false,
+            refresh: false,
+            ref servers,
+            ..
+        } if servers.is_empty()
+    ));
+
+    let temp = tempfile::tempdir().unwrap();
+    let cfg_path = temp.path().join("mcpcli.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_vec(&json!({
+            "servers": {
+                "enabled_srv": {"transport": "stdio", "command": "echo"},
+                "disabled_srv": {"transport": "stdio", "command": "echo", "enabled": false}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let loaded = LoadedConfig::load(&cfg_path).unwrap();
+
+    // Empty pattern -> exit 2
+    let err = validate_grep_args(&default_grep, &loaded, "", &[], false, 50)
+        .unwrap_err()
+        .downcast::<Failure>()
+        .unwrap();
+    assert_eq!(err.code, 2);
+    assert_eq!(err.kind, "invalid_pattern");
+
+    // Limit out of range (0 and 1001) -> exit 2
+    for bad_limit in [0usize, 1001] {
+        let err = validate_grep_args(&default_grep, &loaded, "x", &[], false, bad_limit)
+            .unwrap_err()
+            .downcast::<Failure>()
+            .unwrap();
+        assert_eq!(err.code, 2);
+        assert_eq!(err.kind, "invalid_limit");
+    }
+
+    // --connected-only + --oneshot conflict -> exit 2
+    let oneshot_cli =
+        Cli::try_parse_from(["mcpcli", "--oneshot", "grep", "x", "--connected-only"]).unwrap();
+    let err = validate_grep_args(&oneshot_cli, &loaded, "x", &[], true, 50)
+        .unwrap_err()
+        .downcast::<Failure>()
+        .unwrap();
+    assert_eq!(err.code, 2);
+    assert_eq!(err.kind, "mode");
+
+    // Unknown and disabled --server -> exit 2
+    let err = validate_grep_args(&default_grep, &loaded, "x", &["missing".into()], false, 50)
+        .unwrap_err()
+        .downcast::<Failure>()
+        .unwrap();
+    assert_eq!(err.code, 2);
+    assert_eq!(err.kind, "unknown_server");
+
+    let err = validate_grep_args(
+        &default_grep,
+        &loaded,
+        "x",
+        &["disabled_srv".into()],
+        false,
+        50,
+    )
+    .unwrap_err()
+    .downcast::<Failure>()
+    .unwrap();
+    assert_eq!(err.code, 2);
+    assert_eq!(err.kind, "server_disabled");
+
+    // Valid call passes
+    validate_grep_args(
+        &default_grep,
+        &loaded,
+        "x",
+        &["enabled_srv".into()],
+        false,
+        1000,
+    )
+    .unwrap();
+}
+
+#[test]
+fn resources_and_refresh_cli_parsing() {
+    for cmd in ["resources", "resource"] {
+        let list = Cli::try_parse_from(["mcpcli", cmd, "list", "srv"]).unwrap();
+        assert!(matches!(
+            list.command,
+            Command::Resources {
+                command: ResourcesCommand::List { ref server }
+            } if server == "srv"
+        ));
+
+        let templates = Cli::try_parse_from(["mcpcli", cmd, "templates", "srv"]).unwrap();
+        assert!(matches!(
+            templates.command,
+            Command::Resources {
+                command: ResourcesCommand::Templates { ref server }
+            } if server == "srv"
+        ));
+
+        let read = Cli::try_parse_from([
+            "mcpcli",
+            cmd,
+            "read",
+            "srv",
+            "file:///doc.txt",
+            "--inline-media",
+        ])
+        .unwrap();
+        assert!(matches!(
+            read.command,
+            Command::Resources {
+                command: ResourcesCommand::Read {
+                    ref server,
+                    ref uri,
+                    inline_media: true,
+                }
+            } if server == "srv" && uri == "file:///doc.txt"
+        ));
+    }
+
+    let tools = Cli::try_parse_from(["mcpcli", "tools", "srv", "--refresh"]).unwrap();
+    assert!(matches!(
+        tools.command,
+        Command::Tools { refresh: true, .. }
+    ));
+
+    let inspect = Cli::try_parse_from(["mcpcli", "inspect", "srv", "t1", "--refresh"]).unwrap();
+    assert!(matches!(
+        inspect.command,
+        Command::Inspect { refresh: true, .. }
+    ));
+
+    let call = Cli::try_parse_from(["mcpcli", "call", "srv", "t1", "--refresh"]).unwrap();
+    assert!(matches!(call.command, Command::Call { refresh: true, .. }));
+}
+
+#[test]
+fn auth_login_v09_flags_and_mutual_exclusions() {
+    let m2m = Cli::try_parse_from([
+        "mcpcli",
+        "auth",
+        "login",
+        "remote",
+        "--grant",
+        "client-credentials",
+        "--client-id",
+        "cid-1",
+        "--client-secret-stdin",
+        "--token-endpoint",
+        "https://auth.example/token",
+        "--scope",
+        "read",
+    ])
+    .unwrap();
+    assert!(matches!(
+        m2m.command,
+        Command::Auth {
+            command: AuthCommand::Login {
+                ref server,
+                grant: Some(CliOAuthGrantType::ClientCredentials),
+                client_id: Some(ref cid),
+                client_metadata_url: None,
+                client_secret_stdin: true,
+                token_endpoint: Some(ref te),
+                ref scopes,
+                ..
+            }
+        } if server == "remote"
+            && cid == "cid-1"
+            && te == "https://auth.example/token"
+            && scopes == &["read"]
+    ));
+
+    let cimd = Cli::try_parse_from([
+        "mcpcli",
+        "auth",
+        "login",
+        "remote",
+        "--grant",
+        "authorization-code",
+        "--client-metadata-url",
+        "https://client.example/meta.json",
+    ])
+    .unwrap();
+    assert!(matches!(
+        cimd.command,
+        Command::Auth {
+            command: AuthCommand::Login {
+                grant: Some(CliOAuthGrantType::AuthorizationCode),
+                client_metadata_url: Some(ref url),
+                client_id: None,
+                client_name: None,
+                ..
+            }
+        } if url == "https://client.example/meta.json"
+    ));
+
+    // Pairwise mutual exclusion: --client-id, --client-metadata-url, --client-name
+    for conflict_args in [
+        vec![
+            "mcpcli",
+            "auth",
+            "login",
+            "remote",
+            "--client-id",
+            "a",
+            "--client-metadata-url",
+            "https://client.example/meta.json",
+        ],
+        vec![
+            "mcpcli",
+            "auth",
+            "login",
+            "remote",
+            "--client-id",
+            "a",
+            "--client-name",
+            "my-cli",
+        ],
+        vec![
+            "mcpcli",
+            "auth",
+            "login",
+            "remote",
+            "--client-metadata-url",
+            "https://client.example/meta.json",
+            "--client-name",
+            "my-cli",
+        ],
+        // Plaintext --client-secret argv must not exist
+        vec![
+            "mcpcli",
+            "auth",
+            "login",
+            "remote",
+            "--client-secret",
+            "leaky",
+        ],
+    ] {
+        assert!(
+            Cli::try_parse_from(conflict_args.clone()).is_err(),
+            "expected parse error for {conflict_args:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn client_secret_stdin_line_reader_enforces_bounds_and_sanitization() {
+    assert_eq!(
+        read_client_secret_line(&b"my-secret\nignored-second-line\n"[..])
+            .await
+            .unwrap(),
+        "my-secret"
+    );
+    assert_eq!(
+        read_client_secret_line(&b"win-secret\r\n"[..])
+            .await
+            .unwrap(),
+        "win-secret"
+    );
+    let max_ok = format!("{}\r\n", "s".repeat(MAX_CLIENT_SECRET_BYTES));
+    assert_eq!(
+        read_client_secret_line(max_ok.as_bytes())
+            .await
+            .unwrap()
+            .len(),
+        MAX_CLIENT_SECRET_BYTES
+    );
+
+    let too_long = format!("{}\n", "s".repeat(MAX_CLIENT_SECRET_BYTES + 1));
+    for bad in [
+        &b""[..],
+        &b"   \r\n"[..],
+        &b"sec\0ret\n"[..],
+        too_long.as_bytes(),
+    ] {
+        let err = read_client_secret_line(bad)
+            .await
+            .unwrap_err()
+            .downcast::<Failure>()
+            .unwrap();
+        assert_eq!(err.code, 2);
+        assert_eq!(err.kind, "arguments");
+    }
+}
+
+#[test]
+fn resources_and_grep_text_formatting() {
+    let mut out = Vec::new();
+    write_resources_list_text(
+        &mut out,
+        &json!({
+            "pages": [
+                {"resources": [
+                    {"uri": "file:///a.txt", "name": "alpha", "mimeType": "text/plain"},
+                    {"uri": "file:///b.bin", "name": "beta"}
+                ]},
+                {"resources": [
+                    {"uri": "file:///c\x1b.txt", "name": "gamma\nline", "mimeType": "text/markdown"}
+                ]}
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "file:///a.txt\talpha [text/plain]\nfile:///b.bin\tbeta\nfile:///c\\u{1b}.txt\tgamma\nline [text/markdown]\n"
+    );
+
+    let mut out = Vec::new();
+    write_resource_templates_text(
+        &mut out,
+        &json!({
+            "pages": [
+                {"resourceTemplates": [
+                    {"uriTemplate": "file:///{path}", "name": "files", "mimeType": "application/octet-stream"},
+                    {"uriTemplate": "mem:///{id}", "name": "memory"}
+                ]}
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "file:///{path}\tfiles [application/octet-stream]\nmem:///{id}\tmemory\n"
+    );
+
+    let mut out = Vec::new();
+    write_resource_read_text(
+        &mut out,
+        &json!({
+            "result": {
+                "contents": [
+                    {"uri": "file:///a.txt", "text": "hello\r"},
+                    {"uri": "file:///b.png", "mimeType": "image/png"}
+                ]
+            },
+            "savedMedia": [{
+                "contentIndex": 1,
+                "kind": "resource",
+                "mimeType": "image/png",
+                "bytes": 512,
+                "savedPath": "/tmp/media/b.png"
+            }]
+        }),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "hello\nSaved resource [image/png] (512 B): /tmp/media/b.png\n"
+    );
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    write_grep_text(
+        &mut stdout,
+        &mut stderr,
+        &json!({
+            "pattern": "read",
+            "matches": [
+                {"server": "fs", "name": "read_file", "description": "Read a file", "annotations": {}}
+            ],
+            "errors": [
+                {"server": "remote", "error": {"code": 4, "kind": "auth_required", "message": "login needed"}}
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(stdout).unwrap(),
+        "fs / read_file\tRead a file\n"
+    );
+    assert_eq!(
+        String::from_utf8(stderr).unwrap(),
+        "mcpcli: grep remote [auth_required]: login needed\n"
+    );
+
+    // Zero matches -> empty stdout
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    write_grep_text(
+        &mut stdout,
+        &mut stderr,
+        &json!({"pattern": "none", "matches": [], "errors": []}),
+    )
+    .unwrap();
+    assert!(stdout.is_empty());
+    assert!(stderr.is_empty());
+}
+
+#[tokio::test]
+async fn oneshot_grep_and_client_secret_stdin_respect_interrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("mcpcli.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string(&json!({
+            "version": 1,
+            "servers": {
+                "remote": {
+                    "transport": "http",
+                    "url": "https://example.invalid/mcp"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg_str = cfg_path.to_str().unwrap();
+    let uncertain = AtomicBool::new(false);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+
+    let grep_cli =
+        Cli::try_parse_from(["mcpcli", "--config", cfg_str, "--oneshot", "grep", "tool"]).unwrap();
+    let grep_err = run(&grep_cli, &uncertain, Some(&cancel))
+        .await
+        .err()
+        .expect("expected grep cancellation")
+        .downcast::<Failure>()
+        .unwrap();
+    assert_eq!(grep_err.code, 130);
+    assert_eq!(grep_err.kind, "cancelled");
+    assert_eq!(grep_err.message, "interrupted during grep");
+
+    let login_cli = Cli::try_parse_from([
+        "mcpcli",
+        "--config",
+        cfg_str,
+        "auth",
+        "login",
+        "remote",
+        "--grant",
+        "client-credentials",
+        "--client-secret-stdin",
+    ])
+    .unwrap();
+    let login_err = run(&login_cli, &uncertain, Some(&cancel))
+        .await
+        .err()
+        .expect("expected client secret stdin cancellation")
+        .downcast::<Failure>()
+        .unwrap();
+    assert_eq!(login_err.code, 130);
+    assert_eq!(login_err.kind, "cancelled");
+    assert_eq!(
+        login_err.message,
+        "interrupted while reading client secret from stdin"
     );
 }
