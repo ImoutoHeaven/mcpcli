@@ -1,8 +1,8 @@
 # mcpcli
 
-A native CLI for MCP tools, MCP Events, MCP Tasks, OAuth 2.1 HTTP servers, a global `AGENTS.md`
-file, and local or remote [Agent Skills](https://agentskills.io). A local daemon keeps stdio and
-Streamable HTTP connections alive across commands.
+A native CLI for MCP tools, MCP Resources, MCP Events, MCP Tasks, OAuth 2.1 HTTP servers, a global
+`AGENTS.md` file, and local or remote [Agent Skills](https://agentskills.io). A local daemon keeps
+stdio and Streamable HTTP connections alive across commands.
 
 ## Install
 
@@ -55,38 +55,51 @@ Both use the launch environment; `args` pass directly to the OS process API with
 On Windows, use `npx.cmd` for npm launchers. Optional per-server `enabled: false` disables a server
 without requiring its local `cwd`, `HOME`, or `${VAR}` secrets on the current host, and optional
 `timeout` (`1` to `3600` seconds) sets that server's default `--timeout`. HTTP servers also accept
-an optional `oauth` object (`client_id`, `client_secret`, `client_name`, `callback_port`,
-`callback_path`, `scopes`, `auth_server_metadata_url`, `account`). Optional `agents` points to one
+an optional `oauth` object (`grant_type`, `client_id`, `client_secret`, `client_name`,
+`client_metadata_url`, `token_endpoint`, `callback_port`, `callback_path`, `scopes`,
+`auth_server_metadata_url`, `account`). Optional `agents` points to one
 global `AGENTS.md` file, and each `skills` entry mounts a skill directory or a parent directory of
 skills.
 
 ## Authenticate
 
 For OAuth 2.1 Streamable HTTP servers without a static `Authorization` header, sign in with
-PKCE (`S256`):
+Authorization Code + PKCE (`S256`), CIMD, or headless M2M `client_credentials`:
 
 ~~~sh
 mcpcli auth login remote
 mcpcli auth login remote --callback-port 8765 --callback-path /callback --client-name my-cli
 mcpcli auth login remote --scope mcp:tools --scope mcp:events --client-id my-cli --no-browser
+mcpcli auth login remote --client-metadata-url https://app.example/oauth/client.json
+printf '%s\n' "$MCP_CLIENT_SECRET" | mcpcli auth login remote --grant client-credentials --client-id my-bot --client-secret-stdin
+mcpcli auth login remote --grant client-credentials --token-endpoint https://auth.example/oauth/token
 mcpcli auth status
 mcpcli auth status remote
 mcpcli auth logout remote
 ~~~
 
-`auth login` discovers Protected Resource Metadata and Authorization Server Metadata (or fetches
-`oauth.auth_server_metadata_url` directly when configured), binds `127.0.0.1:<port><path>`
-(ephemeral port `0` and `/callback` by default), registers a public client when no `client_id` is
-configured or passed, and completes Authorization Code + PKCE (`S256`) over the loopback callback
-(or reads a pasted redirect URL or authorization code on `stdin` with `--no-browser`). Set
-`oauth.account` to isolate credentials for multiple accounts against the same server URL.
+In authorization-code mode (default), `auth login` discovers Protected Resource Metadata and
+Authorization Server Metadata (or fetches `oauth.auth_server_metadata_url` directly when
+configured), binds `127.0.0.1:<port><path>` (ephemeral port `0` and `/callback` by default), and
+completes PKCE (`S256`) over the loopback callback (or reads a pasted redirect URL or authorization
+code on `stdin` with `--no-browser`). Client identity comes from `--client-id` / `oauth.client_id`,
+a Client ID Metadata Document via `--client-metadata-url` / `oauth.client_metadata_url` (when the
+authorization server advertises CIMD support), or Dynamic Client Registration when neither is set.
+
+For headless M2M workflows, set `oauth.grant_type: "client_credentials"` or pass
+`--grant client-credentials` with `--client-id` (or `oauth.client_id`) and an optional direct
+`--token-endpoint` (or `oauth.token_endpoint`). Client secrets come only from `oauth.client_secret`
+(supporting `${VAR}`) or `--client-secret-stdin` (there is no plaintext `--client-secret` argv
+flag), and `client_secret` is never written to `credentials.json`. Set `oauth.account` to isolate
+credentials for multiple accounts against the same server URL.
 
 Credentials live in a private file (`0600` on Unix, owner-only DACL on Windows) resolved in order:
 `MCPCLI_CREDENTIALS`, `<MCPCLI_RUNTIME_DIR>/credentials.json`, `$XDG_STATE_HOME/mcpcli/credentials.json`
 or `$HOME/.local/state/mcpcli/credentials.json` or `<runtime>/credentials.json` on Unix, and
 `%LOCALAPPDATA%\mcpcli\state\credentials.json` on Windows. Stored tokens stay outside `mcpcli.json`
-and rotate under a per-resource file lock shared by daemon and oneshot processes near expiry or
-upon any `401` response when a `refresh_token` is present, without restarting the daemon.
+and renew under a per-resource file lock shared by daemon and oneshot processes near expiry or upon
+any `401` response without restarting the daemon, using either a stored `refresh_token` or a
+matching `client_credentials` grant when `oauth.client_secret` is configured.
 
 ## Use
 
@@ -95,9 +108,11 @@ mcpcli config validate
 mcpcli catalog
 mcpcli agents
 mcpcli search file
+mcpcli grep read --limit 20
+mcpcli grep read --server filesystem --connected-only
 mcpcli server filesystem
 mcpcli tools filesystem
-mcpcli tools filesystem --filter read --summary
+mcpcli tools filesystem --filter read --summary --refresh
 mcpcli inspect filesystem read_file
 mcpcli inspect filesystem read_file --schema read_file.schema.json --schema-mode compatible
 mcpcli call filesystem read_file --args '{"path":"Cargo.toml"}'
@@ -110,6 +125,10 @@ mcpcli tasks get filesystem task_123 --wait --max-timeout 600
 mcpcli tasks update filesystem task_123 --args '{"confirm":true}'
 mcpcli tasks cancel filesystem task_123
 mcpcli call --inline-media filesystem read_file --args '{"path":"logo.png"}'
+mcpcli resources list filesystem
+mcpcli resources templates filesystem
+mcpcli resources read filesystem file:///README.md
+mcpcli resources read --inline-media filesystem file:///logo.png
 mcpcli skills builtin
 mcpcli skills list
 mcpcli skill show example-skill
@@ -146,6 +165,33 @@ Output is JSON on stdout, or readable text with `--text`. By default, `call` dec
 `image`, `audio`, and blob `resource` blocks into a private local cache and returns
 `{result, savedMedia}` with local paths in `savedMedia`; pass `--inline-media` to keep Base64
 payloads inline.
+
+### Tool search and catalog cache
+
+`mcpcli search <QUERY>` stays strictly offline and matches `AGENTS.md`, configured server
+descriptions, and local skills. To search live tool names and descriptions across enabled servers,
+use `mcpcli grep <PATTERN> [--server <SERVER>]... [--connected-only] [--case-sensitive] [--limit <N>] [--refresh]`.
+`grep` supports `--oneshot` (mutually exclusive with `--connected-only`) and returns exit codes by
+priority: `2` for invalid arguments or unknown/disabled servers, `0` when at least one server
+completes (or all targets are skipped under `--connected-only` with no errors), `5` when zero
+servers succeed and every failure is a timeout, and `4` when zero servers succeed with any
+non-timeout failure.
+
+Each daemon connection caches its tool catalog in memory for 60 seconds and clears the entry on
+`notifications/tools/list_changed`. Before dispatching `tools/call`, a cache hit that misses the
+target tool name or fails `--schema` validation triggers one automatic catalog refresh. Pass
+`--refresh` on `tools`, `inspect`, `call`, or `grep` to bypass the cache explicitly.
+
+### Resources
+
+`resources` (alias `resource`) exposes generic MCP resource discovery and reads in both daemon and
+`--oneshot` modes:
+
+- `resources list <SERVER>` lists paginated server resources (`--text` prints `<uri>\t<name> [mimeType]`).
+- `resources templates <SERVER>` lists paginated URI templates (`--text` prints `<uriTemplate>\t<name> [mimeType]`).
+- `resources read <SERVER> <URI> [--inline-media]` reads one resource. Binary `blob` entries save
+  atomically to the local media cache by default and wrap the response as `{result, savedMedia}`;
+  pass `--inline-media` to keep the raw MCP payload inline.
 
 ### Skills
 
@@ -195,10 +241,10 @@ The daemon starts on demand. `--session NAME` or `MCPCLI_SESSION` isolates clien
 `--oneshot` opens a single-command connection, and `daemon run` runs in the foreground. Use
 `daemon restart` after configuration changes or binary updates that keep the same IPC version.
 
-When upgrading from a previous IPC protocol version (for example, IPC 5 in v0.7 to IPC 6), run
+When upgrading from a previous IPC protocol version (for example, IPC 6 in v0.8 to IPC 7), run
 `mcpcli daemon stop` with the older binary before replacing it, selecting each active
 configuration and session. After installing the new binary, `daemon start` or the next command
-starts a new daemon using IPC version 6. If the binary was already replaced, use a retained or
+starts a new daemon using IPC version 7. If the binary was already replaced, use a retained or
 re-downloaded copy of the previous binary to stop the old daemon.
 
 See [docs/mcpcli-design.md](docs/mcpcli-design.md) for protocol behavior, security boundaries,

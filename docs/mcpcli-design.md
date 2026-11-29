@@ -2,15 +2,17 @@
 
 ## 1. Product contract
 
-`mcpcli` is a native command-line client for configured MCP tools, MCP
-`2026-07-28` Events (`io.modelcontextprotocol/events`, [SEP-3415](https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx)),
+`mcpcli` is a native command-line client for configured MCP tools, generic MCP
+Resources (`resources/*`), MCP `2026-07-28` Events (`io.modelcontextprotocol/events`,
+[SEP-3415](https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx)),
 Skills over MCP (`io.modelcontextprotocol/skills`, SEP-2640), MCP Tasks
 (`io.modelcontextprotocol/tasks`, SEP-2663), OAuth 2.1 HTTP server
-authentication, a global `AGENTS.md` file, and local Agent Skills. Each
-invocation reads global instructions, manages OAuth credentials, lists or
-inspects tools, calls a tool, manages tasks, lists, polls, or streams events,
-or reads local or remote skill resources, while a local daemon keeps
-connections and server state alive across commands.
+authentication (PKCE, CIMD, and M2M `client_credentials`), a global `AGENTS.md`
+file, and local Agent Skills. Each invocation reads global instructions,
+manages OAuth credentials, lists, searches, or inspects tools, calls a tool,
+lists or reads resources, manages tasks, lists, polls, or streams events, or
+reads local or remote skill resources, while a local daemon keeps connections
+and server state alive across commands.
 
 The client speaks `stdio` and single-endpoint Streamable HTTP through
 `rmcp 3.9.0`. It prefers protocol version `2026-07-28`, falls back to
@@ -18,15 +20,17 @@ The client speaks `stdio` and single-endpoint Streamable HTTP through
 (`2025-06-18` and `2025-03-26`) negotiated by the SDK. Over HTTP, `mcpcli`
 supports single-endpoint Streamable HTTP only and does not implement the
 deprecated `2024-11-05` two-endpoint HTTP+SSE (`/sse`) transport. Client
-capabilities advertise `io.modelcontextprotocol/events` and
-`io.modelcontextprotocol/tasks` on `2026-07-28` connections and strip both
-extensions on `<= 2025-11-25` `initialize` requests so legacy servers see the
+capabilities advertise `io.modelcontextprotocol/events`,
+`io.modelcontextprotocol/tasks`, and
+`io.modelcontextprotocol/oauth-client-credentials` on `2026-07-28` connections
+and strip all three extensions on `<= 2025-11-25` `initialize` requests
+(`strip_modern_extensions_for_legacy_initialize`) so legacy servers see the
 same handshake bytes. Remote skills use `skills/*` and `resources/read` /
 `resources/directory/read` when the server advertises
 `io.modelcontextprotocol/skills` and `resources`. General prompts
-(`prompts/*`), sampling, roots, interactive elicitation (MRTR), CIMD, file
-uploads, deprecated `2024-11-05` two-endpoint `/sse`, and outbound MCP server
-hosting are out of scope.
+(`prompts/*`), sampling, roots, interactive elicitation (MRTR), file uploads,
+deprecated `2024-11-05` two-endpoint `/sse`, and outbound MCP server hosting
+are out of scope.
 
 The dependency is the unmodified crates.io `rmcp =3.9.0` package, pinned by
 `Cargo.lock`. The repository has no `rmcp` vendor copy or Cargo patch. Local
@@ -61,10 +65,10 @@ layers `L0` to `L8` (`layer(src) > layer(dst)`), enforced by `tests/dag_gate.rs`
 | `L2` | `config`, `ipc`, `events_exec` | `ipc` depends on `budget`, `json`, `schema` |
 | `L3` | `runtime` | Local IPC client exchange and dual-clock cancellation |
 | `L4` | `media`, `auth` (`src/auth.rs` + `src/auth/{challenge,store,discovery,callback,manager}.rs`) | Private media cache and OAuth 2.1 client |
-| `L5` | `mcp` (`src/mcp.rs` + 10 submodules under `src/mcp/`) | Sole module allowed to reference `rmcp` |
-| `L6` | `daemon` (`src/daemon.rs` + `src/daemon/{error,state,dispatch,transport}.rs`) | Long-lived connection host and IPC server |
+| `L5` | `mcp` (`src/mcp.rs` + 12 submodules under `src/mcp/`) | Sole module allowed to reference `rmcp` |
+| `L6` | `daemon` (`src/daemon.rs` + `src/daemon/{error,state,dispatch,grep,transport}.rs`) | Long-lived connection host, cross-server grep orchestrator, and IPC server |
 | `L7` | `events_stream` | Foreground SEP-3415 event stream runner |
-| `L8` | `main` (`src/main.rs`, `src/cli.rs`, `src/cli/{args,output,input,offline,remote,events}.rs`) | Binary-local CLI parsing, input budgeting, and output rendering (not exported in `src/lib.rs`) |
+| `L8` | `main` (`src/main.rs`, `src/cli.rs`, `src/cli/{args,output,input,offline,remote,resources,events}.rs`) | Binary-local CLI parsing, input budgeting, and output rendering (`resources.rs` and `remote.rs` have zero mutual imports; not exported in `src/lib.rs`) |
 
 `tests/dag_gate.rs` enforces six static gates over non-`#[cfg(test)]` tokens
 (skipping `*/tests.rs` and `tests/`):
@@ -77,13 +81,14 @@ layers `L0` to `L8` (`layer(src) > layer(dst)`), enforced by `tests/dag_gate.rs`
   `ipc`, `daemon`, or `main`.
 - `SERDE_SAPHYR_ALLOWED = &["skills"]` restricts `serde_saphyr` to
   `L1 src/skills.rs`.
-- `MCP_SUBMODULE_DAG` checks lateral edges across all 10 `src/mcp/*.rs`
-  submodules (`types -> ∅`, `ingress -> {types}`, `sse -> {types, ingress}`,
-  `events -> {types, ingress, sse}`, `stdio -> {types, ingress}`,
-  `http -> {types, ingress, sse, events}`,
+- `MCP_SUBMODULE_DAG` checks lateral edges across all 12 `src/mcp/*.rs`
+  submodules (`types -> ∅`, `catalog -> ∅`, `ingress -> {types}`,
+  `sse -> {types, ingress}`, `events -> {types, ingress, sse}`,
+  `stdio -> {types, ingress}`, `http -> {types, ingress, sse, events}`,
   `events_client -> {types, ingress, events, stdio}`,
-  `connection -> {types, ingress, sse, events, stdio, http, events_client}`,
-  `skills -> {types, ingress, connection}`,
+  `connection -> {types, catalog, ingress, sse, events, stdio, http, events_client}`,
+  `resources -> {types, ingress, connection}`,
+  `skills -> {types, ingress, connection, resources}`,
   `tasks -> {types, ingress, connection}`).
 - Root-inclusive (`include_root = true`) Tarjan SCC checks cover every
   multi-file module tree under `src/` (`platform`, `auth`, `mcp`, `daemon`, and
@@ -103,10 +108,11 @@ use an initialized session (`initialize`), while `2026-07-28` servers can answer
 services can also hold application state outside MCP session IDs, and an HTTP
 session ID by itself cannot preserve a live client worker across processes.
 
-Connections open lazily on the first `server`, `tools`, `inspect`, `call`, or
-`events` command for that server and stay open until `reset`, `daemon stop`, a
-termination signal, or transport failure. `--oneshot` opens a private
-connection for one command and closes it before exit.
+Connections open lazily on the first `server`, `tools`, `inspect`, `call`,
+`grep` (without `--connected-only`), `resources`, or `events` command for that
+server and stay open until `reset`, `daemon stop`, a termination signal, or
+transport failure. `--oneshot` opens a private connection for one command and
+closes it before exit.
 
 Session identity combines the canonical configuration path with `--session NAME`
 or `MCPCLI_SESSION` (default `default`). Distinct session names run separate
@@ -122,13 +128,17 @@ that upstream state.
 | `agents` | Full configured global `AGENTS.md` file | No |
 | `search QUERY` | Offline case-insensitive substring match across `AGENTS.md`, servers, and skills | No |
 | `config validate` | Offline validation of `mcpcli.json`, `AGENTS.md`, and configured skill roots | No |
-| `auth login [--callback-port PORT] [--callback-path PATH] [--client-name NAME] SERVER` | OAuth 2.1 PKCE (`S256`) discovery, registration, and token storage for an HTTP server | No |
-| `auth status [SERVER]` | Stored OAuth credential state, scopes, and expiry without exposing raw tokens | No |
+| `auth login [--grant authorization-code\|client-credentials] [--client-id ID] [--client-secret-stdin] [--client-metadata-url URL] [--token-endpoint URL] [--callback-port PORT] [--callback-path PATH] [--client-name NAME] SERVER` | OAuth 2.1 PKCE (`S256`), CIMD, or M2M `client_credentials` login and token storage for an HTTP server | No |
+| `auth status [SERVER]` | Stored OAuth credential state, `grantType`, scopes, and expiry without exposing raw tokens | No |
 | `auth logout SERVER` | Remove stored OAuth credentials for an HTTP server | No |
+| `grep PATTERN [--server SERVER]... [--connected-only] [--case-sensitive] [--limit N] [--refresh]` | Cross-server live tool name and description search across enabled servers | Unless `--connected-only` |
 | `server SERVER` | Lifecycle metadata, negotiated version, capabilities, and upstream instructions | If needed |
-| `tools [--filter SUBSTR] [--summary] SERVER` | Fresh, complete paginated tool definitions, with optional client-side filtering and summary projection | If needed |
-| `inspect [--schema FILE] [--schema-mode exact|compatible] SERVER TOOL` | Complete definition and schemas for one tool, with optional contract check | If needed |
-| `call [--detach] [--schema FILE] [--schema-mode exact|compatible] [--inline-media] [--max-timeout SECS] SERVER TOOL [KEY:=VALUE...]` | One tool call (default polls `resultType: "task"` to completion; `--detach` returns the task handle) | If needed |
+| `tools [--filter SUBSTR] [--summary] [--refresh] SERVER` | Paginated tool definitions (cached 60s unless `--refresh`), with optional client-side filtering and summary projection | If needed |
+| `inspect [--schema FILE] [--schema-mode exact\|compatible] [--refresh] SERVER TOOL` | Complete definition and schemas for one tool, with optional contract check | If needed |
+| `call [--detach] [--schema FILE] [--schema-mode exact\|compatible] [--inline-media] [--refresh] [--max-timeout SECS] SERVER TOOL [KEY:=VALUE...]` | One tool call (default polls `resultType: "task"` to completion; `--detach` returns the task handle) | If needed |
+| `resources` (`resource`) `list SERVER` | Paginated resource listing from `resources/list` | If needed |
+| `resources` (`resource`) `templates SERVER` | Paginated resource URI template listing from `resources/templates/list` | If needed |
+| `resources` (`resource`) `read [--inline-media] SERVER URI` | Lossless `resources/read` with atomic multi-blob media caching by default | If needed |
 | `tasks` (`task`) `get [--wait] [--inline-media] [--max-timeout SECS] SERVER TASK_ID` | Fetch a task snapshot or wait for terminal state, saving completed binary media by default | If needed |
 | `tasks` (`task`) `update SERVER TASK_ID (--args \| --args-file \| --stdin)` | Send `inputResponses` to an `input_required` task | If needed |
 | `tasks` (`task`) `cancel SERVER TASK_ID` | Request cancellation of an MCP task | If needed |
@@ -143,17 +153,122 @@ that upstream state.
 | `reset [--force] SERVER` | Close one server connection and clear its local slot | No |
 | `daemon start|status|stop|restart|run` | Manage the daemon for the selected session | No |
 
-Tool schemas are fetched only for the requested server. Every `tools`,
-`inspect`, and `call` command fetches the current tool pages before acting,
-populating `2026-07-28` HTTP `x-mcp-header` (`Mcp-Param-*`) mappings and
-dropping tools withdrawn by the server or rejected by the SDK. For regular
-commands, discovery, pagination, and request execution share one operation
-deadline; for `call`, queueing, connection setup, and discovery share a
-pre-dispatch deadline before switching to the progress-resettable inactivity
-timeout (see Section 6).
+### Tool catalog cache
 
-`tools` accepts optional client-side filters applied to the fresh paginated
-response: `--filter SUBSTR` performs a non-empty case-insensitive substring
+`mcpcli` stores no persistent disk cache and keeps `rmcp`'s built-in response
+cache disabled (`ClientCacheConfig::disabled()`). Instead, each live
+`McpConnection` shares an in-memory `Arc<ToolCatalogCache>` (`src/mcp/catalog.rs`)
+with its `Handler`, guarded by a short synchronous
+`std::sync::Mutex<Option<Arc<CachedToolCatalog>>>` that is never held across
+`.await`. Each `CachedToolCatalog` holds `pages: Leased<Vec<Value>>`,
+`names: Leased<HashSet<String>>`, and a monotonic `fetched_at: Instant` with a
+fixed `DEFAULT_TOOL_CACHE_TTL` of 60 seconds.
+
+- **Zero-copy borrowing and `ByteBudget` accounting**: `call_inner` and
+  `ToolsGrep` borrow `&CachedToolCatalog` via `Arc::clone` for existence
+  checks, `--schema` validation, `x-mcp-header` routing bounds, and substring
+  matching with zero deep copies and zero extra `ByteLease`. Callers that need
+  owned pages (`list_tool_pages` / `list_tools`) reserve a fresh `ByteLease`
+  for the clone from `ByteBudget` and fail with `memory_limit_exceeded` if the
+  budget is exhausted.
+- **Anti-race refresh order and pressure guardrail**: On a cache miss or when
+  `--refresh` is passed (`tools`, `inspect`, `call`, or `grep`), the connection
+  clears `tool_cache` first so a failed refresh leaves no stale snapshot,
+  resets `tools_changed.swap(false, Ordering::AcqRel)`, awaits `walk_tools`
+  (which also refreshes `2026-07-28` HTTP `x-mcp-header` routing metadata in
+  `rmcp`), and stores the new `Arc<CachedToolCatalog>` only if
+  `!tools_changed.load(Ordering::Acquire)` and
+  `budget.used() <= budget.limit() / 2`. That dynamic 50% guardrail keeps
+  headroom available for large `tools/call` ingress parsing.
+- **Lifecycle cleanup**: Receiving `ServerNotification::ToolListChangedNotification`
+  sets `tools_changed` and calls `tool_cache.clear()` immediately.
+  `ServerState::mark_lost()`, `McpConnection::close()`, and `reset` also call
+  `clear_tool_cache()`, and `Status`, `ToolsGrep`, and `ServerState` access
+  evict expired entries opportunistically so idle connections do not pin up to
+  16 MiB of `ByteLease`.
+- **Pre-dispatch self-healing and MCP `2026-07-28` stateless HTTP trade-off**:
+  Inside `call_inner`'s `pre_dispatch_deadline`, a cache hit that misses the
+  requested tool name or fails `--schema` validation triggers at most one
+  forced `walk_tools` refresh before returning an error (`outcome_unknown: false`).
+  Dispatched `tools/call` requests are never retried; if a dispatched call fails
+  with `-32020` (`HEADER_MISMATCH`), `-32601` (`METHOD_NOT_FOUND`), or
+  `-32602` (`INVALID_PARAMS`), the connection clears `tool_cache` before
+  returning with `outcome_unknown: true` so the next call refreshes. Because
+  `mcpcli` does not open a background `subscriptions/listen` stream for tool
+  catalogs, stateless `2026-07-28` HTTP servers do not push
+  `ToolListChangedNotification`; freshness relies on the 60s TTL, pre-dispatch
+  single self-healing refresh, post-dispatch `-32020/-32601/-32602` cache
+  clearing, and explicit `--refresh`.
+
+### Cross-server tool grep
+
+`mcpcli grep <PATTERN> [--server <SERVER>]... [--connected-only] [--case-sensitive] [--limit <N>] [--refresh]`
+searches live tool names and descriptions across enabled servers (`src/daemon/grep.rs`
+and `src/cli/resources.rs`), keeping `mcpcli search` strictly offline.
+`<PATTERN>` must be non-empty, `--limit` ranges from `1` to `1000` (default
+`50`), unknown or disabled `--server` targets fail locally with exit `2`, and
+`--connected-only` is mutually exclusive with `--oneshot` (exit `2`). When
+`--timeout` is omitted, `grep` uses a 60-second total budget independent of
+individual server `timeout` settings.
+
+In the daemon, `Operation::ToolsGrep` dispatches in `App::execute()` before the
+single-server lock block using structured concurrency
+(`futures_util::stream::buffer_unordered(MAX_GREP_CONCURRENCY)` with
+`MAX_GREP_CONCURRENCY = 4`, no detached `tokio::spawn`) so client disconnects
+or daemon shutdown cancel in-flight subtasks immediately. The parent
+orchestrator never holds an `app.work` permit: cache hits borrow
+`Arc<CachedToolCatalog>` under the per-server mutex without acquiring
+`app.work`, while cold connects or cache refreshes acquire `app.work` only for
+the network step. Each subtask deadline reserves a 250 ms margin ahead of
+`deadlines.pre_dispatch` (or half the remaining budget when `<= 500 ms`) so
+partial `matches` and timed-out `errors[]` aggregate deterministically before
+the outer transport timeout fires.
+
+With `--connected-only`, each target server uses `server_state.try_lock()`:
+busy, unconnected, or lost servers go to `skippedServers` without blocking or
+cold-starting; if `conn.is_closed()` is true, `state.mark_lost()` clears its
+cache and records the server as skipped. In `--oneshot` mode, `src/cli/resources.rs`
+runs `buffer_unordered(4)` directly over target servers (connect,
+`list_tool_pages`, close) under the same deadline and `ByteBudget`. Matches are
+sorted deterministically by `(server, name_matched desc, name)`, truncated to
+`--limit` with descriptions normalized via `safe_text` to 256 Unicode scalar
+values (omitting `inputSchema`), and exit codes follow strict precedence:
+`2` (invalid arguments or unknown/disabled server) > `0` (at least one server
+succeeded, or all targets skipped under `--connected-only` with empty `errors`)
+> `5` (zero succeeded and every error has `code == 5`) > `4` (zero succeeded
+with at least one non-timeout error).
+
+### Generic MCP Resources
+
+`mcpcli resources` (alias `resource`) exposes `resources list <SERVER>`,
+`resources templates <SERVER>`, and `resources read <SERVER> <URI> [--inline-media]`
+in both daemon and `--oneshot` modes (`src/mcp/resources.rs` and
+`src/cli/resources.rs`):
+
+- `McpConnection::check_resources_support()` verifies
+  `capabilities.resources.is_some()` locally and returns exit `4`
+  (`kind: "mcp_protocol"`) without sending a request when unsupported.
+- Both CLI and daemon validate `<URI>` as non-empty, `<= 8 KiB` UTF-8, and free
+  of control characters or NUL. Remote URIs pass through as untrusted data and
+  never construct local paths.
+- `Ingress::track` and `Ingress::observe_owned` track `resources/list` and
+  `resources/templates/list` (clearing SDK copies of `resources`,
+  `resource_templates`, and `meta` while retaining `next_cursor`).
+  `RESOURCE_READ_MAX_FRAME_BYTES` (32 MiB) caps `resources/read` responses for
+  both generic resources and remote skills.
+- `src/mcp/resources.rs` implements paginated `list_resources` and
+  `list_resource_templates` (up to 256 pages, 10,000 items, and 16 MiB) and
+  lossless `read_resource_raw` supporting `0..N` `contents[]` items.
+  `src/mcp/skills.rs` wraps `read_resource_raw` thinly while retaining
+  skill-specific single-entry, exact-URI, and manifest integrity checks.
+- Unless `--inline-media` is set, `MediaStore::extract_resource_contents`
+  (`src/media.rs`) decodes every string `"blob"` entry across `contents[]`
+  under one `prepare_cache_locked`, one `InflightBatch`, and one `save_index`
+  (atomically rolling back all temporary files on any decode or capacity
+  failure) and wraps the response as `{"result": ..., "savedMedia": [...]}`.
+
+`tools` accepts optional client-side filters applied to the tool pages:
+`--filter SUBSTR` performs a non-empty case-insensitive substring
 match on tool `name` or `description` (an empty string fails with exit `2`),
 and `--summary` projects each matched tool to `name`, optional single-line
 `description` (normalized with `safe_text` and truncated to 256 Unicode scalar
@@ -168,11 +283,6 @@ configured, and discovers configured `skills`, printing
 `{"valid":true,"servers":N,"enabledServers":E,"skills":M,"warnings":[...]}`
 (or readable lines with `--text`) and exiting `0`, or exiting `2` on validation
 errors.
-
-`mcpcli` stores no persistent tool schema cache and disables the SDK response
-cache. Live connections accept `notifications/tools/list_changed` messages
-without subscribing to `2026-07-28` tool notification streams, and fresh listing
-never relies on notification delivery.
 
 Tool and event filter arguments are passed as one JSON object through
 `--args JSON`, `--args-file PATH`, or `--stdin` (`call` defaults to `{}`).
@@ -220,31 +330,43 @@ typos fail early, while skipping `~/` expansion, `cwd` canonicalization, and
 the server disabled. Disabled servers appear in `catalog` and `search` with
 `"enabled": false` and in `daemon status` with `"state": "disabled"`.
 `config validate` validates their schema without running env, `~/`, or `cwd`
-checks. `server`, `tools`, `inspect`, `call`, `events *`, `auth login`, and
-`reset` reject disabled servers locally (and defensively in the daemon) with
-exit `2` (`kind: "server_disabled"`) without opening a connection.
-`auth status` and `auth logout` stay available for disabled HTTP servers so
-stored credentials can still be inspected or deleted, with `auth logout`
-skipping confidential-client remote revocation so unexpanded `${VAR}` literals
-are never transmitted.
+checks. `server`, `tools`, `inspect`, `call`, `grep --server`, `resources *`,
+`events *`, `auth login`, and `reset` reject disabled servers locally (and
+defensively in the daemon) with exit `2` (`kind: "server_disabled"`) without
+opening a connection. `auth status` and `auth logout` stay available for
+disabled HTTP servers so stored credentials can still be inspected or deleted,
+with `auth logout` skipping confidential-client remote revocation so unexpanded
+`${VAR}` literals are never transmitted.
 
 Per-server `timeout` sets the default `--timeout` for commands targeting that
 server when `--timeout` is omitted (`server`, `tools`, `inspect`, `call`
-including `--stdin` argument reads, `events list`, `events poll`, `reset`,
-`auth login`, and `auth logout`). It does not override `events stream`, whose
-`--timeout` is an optional millisecond run budget.
+including `--stdin` argument reads, `resources *`, `events list`, `events poll`,
+`reset`, `auth login`, and `auth logout`). It does not override `grep` (which
+defaults to a 60-second total budget) or `events stream`, whose `--timeout` is
+an optional millisecond run budget.
 
 HTTP servers accept an optional `oauth` object (rejected on `stdio` servers)
-with optional `client_id`, `client_secret`, `client_name`, `callback_port`
-(`1..=65535`), `callback_path` (starts with `/`, printable ASCII without `?`,
-`#`, whitespace, or control characters, up to 256 bytes, default `"/callback"`),
-`scopes` (non-empty whitespace-free strings), `auth_server_metadata_url`, and
-`account` (1 to 64 ASCII alphanumerics, `_`, or `-`). `client_id` and
-`client_secret` expand `${VAR}` whole-value and inline templates like `headers`;
-`client_secret` requires a non-empty `client_id`. `client_name` (non-empty, up
-to 128 printable ASCII characters) applies to Dynamic Client Registration only
-and is rejected when `client_id` is set. `OAuthConfig` implements `Debug`
-manually to redact `client_secret` as `"[REDACTED]"`.
+with optional `grant_type` (`"authorization_code"`, default, or
+`"client_credentials"`), `client_id`, `client_secret`, `client_name`,
+`client_metadata_url`, `token_endpoint`, `callback_port` (`1..=65535`),
+`callback_path` (starts with `/`, printable ASCII without `?`, `#`, whitespace,
+or control characters, up to 256 bytes, default `"/callback"`), `scopes`
+(non-empty whitespace-free strings), `auth_server_metadata_url`, and `account`
+(1 to 64 ASCII alphanumerics, `_`, or `-`). `client_id` and `client_secret`
+expand `${VAR}` whole-value and inline templates like `headers`; `client_secret`
+requires a non-empty `client_id`. `client_metadata_url` applies to
+`authorization_code` only and is mutually exclusive with `client_id` and
+`client_name`. `client_name` (non-empty, up to 128 printable ASCII characters)
+applies to Dynamic Client Registration only and is rejected when `client_id` or
+`client_metadata_url` is set. `token_endpoint` is allowed only when
+`grant_type` is `"client_credentials"` and is mutually exclusive with
+`auth_server_metadata_url`; `grant_type: "client_credentials"` also forbids
+`callback_port`, `callback_path`, `client_name`, and `client_metadata_url`.
+Both `client_metadata_url` and `token_endpoint` pass `oauth_url` validation,
+and `validate_client_metadata_url` rejects leading/trailing whitespace, control
+characters, `\`, root-only paths, and `.` or `..` path segments (including
+percent-encoded variants) before URL normalization. `OAuthConfig` implements
+`Debug` manually to redact `client_secret` as `"[REDACTED]"`.
 
 `"~"` and leading `"~/"` (plus `"~\\"` on Windows) expand in `agents`,
 `skills[]`, `stdio.command`, and `stdio.cwd` before path validation and
@@ -305,7 +427,7 @@ that allow directory replacement or junction grafting. Pinned directory handles
 keep verified paths stable during file operations.
 
 Each namespace hashes the canonical configuration path and session name. Every
-IPC request carries protocol version `6` (`ipc::PROTOCOL = 6`), namespace,
+IPC request carries protocol version `7` (`ipc::PROTOCOL = 7`), namespace,
 executable SHA-256 (`/proc/self/exe` on Linux, native executable path
 elsewhere), configuration digest, timeout budget (`timeout_ms`), optional
 `max_timeout_ms` (valid only for `uses_dual_clock()` operations: `Call` without
@@ -314,8 +436,8 @@ monotonic deadline, and optional explicit deadline. Version, binary, or
 configuration mismatches fail with exit status `6`. Within the same IPC version,
 `daemon restart` clears binary or configuration mismatches.
 
-Before upgrading from an earlier IPC protocol version (such as IPC 5 in v0.7)
-to IPC 6, use the older binary to run `daemon stop` for each active
+Before upgrading from an earlier IPC protocol version (such as IPC 6 in v0.8)
+to IPC 7, use the older binary to run `daemon stop` for each active
 configuration and session. Then install the new binary and run `daemon start`,
 or let the next command start the daemon. If the new binary is already
 installed while an older daemon is running, use a retained or re-downloaded
@@ -345,17 +467,18 @@ or over-limit lengths before allocating body buffers. A bounded
 `uses_dual_clock()` response stream also permits one standalone `[0u8; 4]`
 header after the daemon enters task polling. This control marker has no JSON
 body and grants the cleanup grace described below; other zero-length headers
-are rejected. Standard operations
-(`status`, `stop`, `server`, `tools`, `call` with optional `detach` and
-`expected_schema`, `reset`, `events_list`, `events_poll`, `skills_list`,
-`skills_get`, `skills_files`, `skills_read`, `tasks_get`, `tasks_update`, and
-`tasks_cancel`) exchange one `Request` and one `Response`.
+are rejected. Standard operations (`status`, `stop`, `server`, `tools` with optional
+`refresh`, `call` with optional `detach`, `expected_schema`, and `refresh`,
+`tools_grep`, `resources_list`, `resources_templates`, `resources_read`,
+`reset`, `events_list`, `events_poll`, `skills_list`, `skills_get`,
+`skills_files`, `skills_read`, `tasks_get`, `tasks_update`, and `tasks_cancel`)
+exchange one `Request` and one `Response`.
 
 Streaming operations (`events_stream`) read one `Request` on the data endpoint,
 acquire one of `MAX_EVENT_STREAMS = 32` concurrent stream permits, release the
 short-lived accept connection permit so active event streams cannot starve
 regular RPC traffic, and write a sequence of length-prefixed `StreamFrame`
-records (`protocol: 6`, `namespace`, `build`, `epoch`, `kind`). Each `kind`
+records (`protocol: 7`, `namespace`, `build`, `epoch`, `kind`). Each `kind`
 carries `frame: "notification"` (`method` and optional `params`),
 `frame: "error"` (`error: Failure`), or `frame: "end"`. Streaming IPC frames
 omit the 1-hour total request cap and apply the 60-second per-frame idle
@@ -431,11 +554,13 @@ with no client-side wall-clock cutoff during Stage 1b; callers can pass
 
 `--timeout` has three command-specific contracts:
 
-- Regular request/response commands (`server`, `tools`, `inspect`,
+- Regular request/response commands (`server`, `tools`, `inspect`, `resources *`,
   `events list`, `events poll`, `reset`, `auth login`, `auth logout`) interpret
   `--timeout` in seconds (`1` to `3600`, defaulting to the server's configured
   `timeout` or `60`) covering slot queueing, connection setup (capped at `30`
-  seconds), discovery or listing, and request execution.
+  seconds), discovery or listing, and request execution. `grep` defaults to `60`
+  seconds total when `--timeout` is omitted rather than reading a single
+  server's `timeout`.
 - `call` uses a dual-clock progress timeout. `--timeout` (`1` to `3600` seconds,
   defaulting to the server's configured `timeout` or `60`) bounds queueing
   (`ServerState` mutex and 8-slot `work` semaphore), connection setup (capped at
@@ -466,13 +591,14 @@ is set and subsequent transport or timeout failures report
 effects that already ran remain in effect.
 
 The application's stdio and HTTP adapters enforce a 512 MiB message or event
-limit (tightened to 32 MiB during in-flight `resources/read` calls via
-`Ingress::active_response_limit` both in streaming readers `ChildTransport` /
-`BoundedHttp` and at the top of `Ingress::observe_owned` before budget
-allocation, failing hard with `IngressError::FrameTooLarge` and exit `4`) and
-use a shared 1 GiB non-blocking byte budget for their buffers and decoded
-values. `list_tool_pages`, `walk_skills`, and `walk_directory` enforce a 16 MiB
-catalog limit. SDK-owned allocations after handoff have the limits described
+limit (tightened to `RESOURCE_READ_MAX_FRAME_BYTES = 32 MiB` during in-flight
+`resources/read` calls via `Ingress::active_response_limit` both in streaming
+readers `ChildTransport` / `BoundedHttp` and at the top of
+`Ingress::observe_owned` before budget allocation, failing hard with
+`IngressError::FrameTooLarge` and exit `4`) and use a shared 1 GiB non-blocking
+byte budget for their buffers and decoded values. `list_tool_pages`,
+`list_resources`, `list_resource_templates`, `walk_skills`, and `walk_directory`
+enforce a 16 MiB catalog limit. SDK-owned allocations after handoff have the limits described
 under WONT FIX:
 
 - `ChildTransport` reads stdio lines directly via `BufReader::fill_buf` and
@@ -718,51 +844,86 @@ and a `MAX_STDERR_BYTES = 64 KiB` rolling `stderr` capture buffer:
 `mcpcli auth` provides a non-GUI, Unix-style OAuth 2.1 client workflow for
 Streamable HTTP MCP servers:
 
-- `mcpcli auth login SERVER [--scope SCOPE]... [--client-id ID] [--client-name NAME] [--callback-port PORT] [--callback-path PATH] [--no-browser]`
+- `mcpcli auth login SERVER [--grant authorization-code|client-credentials] [--scope SCOPE]... [--client-id ID] [--client-secret-stdin] [--client-metadata-url URL] [--token-endpoint URL] [--client-name NAME] [--callback-port PORT] [--callback-path PATH] [--no-browser]`
 - `mcpcli auth status [SERVER]`
 - `mcpcli auth logout SERVER`
 
 HTTP servers may also declare a per-server `oauth` block in `mcpcli.json`
-(`client_id`, `client_secret`, `client_name`, `callback_port`, `callback_path`,
+(`grant_type`, `client_id`, `client_secret`, `client_name`,
+`client_metadata_url`, `token_endpoint`, `callback_port`, `callback_path`,
 `scopes`, `auth_server_metadata_url`, and `account`). CLI flags on `auth login`
 override the server's `oauth` fields for that invocation, and `--scope` merges
-and deduplicates onto configured `oauth.scopes`. Passing `--client-name` when
-either `--client-id` or `oauth.client_id` is set fails validation (exit `2`).
-Passing a `--client-id` different from `oauth.client_id` clears
-`oauth.client_secret` for that invocation so a secret for one client is never
-sent under another client ID.
+and deduplicates onto configured `oauth.scopes`. `--client-id`,
+`--client-metadata-url`, and `--client-name` are mutually exclusive in `clap`.
+Passing `--client-name` when `oauth.client_id` or `oauth.client_metadata_url`
+is set fails validation (exit `2`, `kind: "arguments"`). Passing `--client-id`
+or `--client-metadata-url` overrides the other configured identity, clearing
+`oauth.client_secret` whenever the effective client ID changes so a secret for
+one client is never sent under another client ID. Mode-specific flags are
+rejected with exit `2`: `authorization_code` rejects `--token-endpoint` and
+`--client-secret-stdin`, while `client_credentials` rejects `--no-browser`,
+`--callback-port`, `--callback-path`, `--client-name`, and
+`--client-metadata-url`.
 
-When `oauth.auth_server_metadata_url` is omitted, `auth login` discovers
-Protected Resource Metadata ([RFC 9728](https://datatracker.ietf.org/doc/html/rfc9728))
+When `oauth.auth_server_metadata_url` is omitted (and no direct
+`token_endpoint` is active in `client_credentials` mode), `auth login`
+discovers Protected Resource Metadata ([RFC 9728](https://datatracker.ietf.org/doc/html/rfc9728))
 from the server's `WWW-Authenticate` `resource_metadata` parameter or
 well-known endpoint, verifies canonical resource binding, and fetches
 Authorization Server Metadata ([RFC 8414](https://datatracker.ietf.org/doc/html/rfc8414)).
 When `oauth.auth_server_metadata_url` is set, `auth login` skips RFC 9728
 discovery, fetches AS metadata directly from that URL (with HTTPS and DNS SSRF
 checks), and uses the server's canonical resource URL as the RFC 8707
-`resource` parameter. The returned metadata document must carry a non-empty
-`issuer` passing OAuth endpoint validation and matching the metadata URL under
-RFC 8414 Section 3.3 and OIDC 1.0 origin and path ownership rules: same scheme,
-host, and port, and metadata path matching
+`resource` parameter. `AuthorizationServerMetadata.authorization_endpoint` is
+optional to support M2M-only authorization servers: `authorization_endpoint`
+and `code_challenge_methods_supported` containing `"S256"` are required only
+for `authorization_code`, while `client_credentials` validates `token_endpoint`
+(and optional `revocation_endpoint`). The returned metadata document must carry
+a non-empty `issuer` passing OAuth endpoint validation and matching the
+metadata URL under RFC 8414 Section 3.3 and OIDC 1.0 origin and path ownership
+rules: same scheme, host, and port, and metadata path matching
 `/.well-known/oauth-authorization-server<issuer_path>`,
 `/.well-known/openid-configuration<issuer_path>`, or
 `<issuer_path>/.well-known/openid-configuration` (with trailing slash
 normalization on `<issuer_path>`).
 
-`auth login` binds a literal `127.0.0.1:<port>` loopback HTTP callback listener
-(`http://127.0.0.1:<port><callback_path>`, ephemeral port `0` and `"/callback"`
-by default, per RFC 8252 Section 8.3 to avoid IPv4/IPv6 `localhost` mismatch)
-before client resolution. The listener compares callback paths after URL
-normalization, including ordinary dot segments; registration, authorization,
-and token exchange retain the same original `redirect_uri`.
-When no `client_id` is supplied by CLI or config,
-every login performs Dynamic Client Registration
-([RFC 7591](https://datatracker.ietf.org/doc/html/rfc7591)) as a public native
-CLI client (`client_name` defaulting to `"mcpcli"`,
-`token_endpoint_auth_method = "none"`,
-`grant_types = ["authorization_code", "refresh_token"]`,
-`response_types = ["code"]`) bound to that invocation's loopback `redirect_uri`
-rather than reusing a prior client registration tied to an older port.
+In `authorization_code` mode, `auth login` binds a literal `127.0.0.1:<port>`
+loopback HTTP callback listener (`http://127.0.0.1:<port><callback_path>`,
+ephemeral port `0` and `"/callback"` by default, per RFC 8252 Section 8.3 to
+avoid IPv4/IPv6 `localhost` mismatch) before client resolution. The listener
+compares callback paths after URL normalization, including ordinary dot
+segments; registration, authorization, and token exchange retain the same
+original `redirect_uri`. Client identity resolves in three steps:
+
+1. Pre-registered client (`--client-id` or `oauth.client_id`).
+2. Client ID Metadata Document (CIMD, via `--client-metadata-url` or
+   `oauth.client_metadata_url`): raw path validation rejects leading/trailing
+   whitespace, control characters, `\`, root-only paths, and `.` or `..`
+   segments (including percent-encoded variants) before URL normalization. If
+   the AS metadata advertises `client_id_metadata_document_supported: true`,
+   `mcpcli` uses that URL as `client_id` with
+   `token_endpoint_auth_method = "none"` and skips DCR; otherwise it fails
+   closed with exit `4` (`kind: "mcp_protocol"`).
+3. Dynamic Client Registration ([RFC 7591](https://datatracker.ietf.org/doc/html/rfc7591))
+   when neither `client_id` nor `client_metadata_url` is set, registering a
+   public native CLI client (`client_name` defaulting to `"mcpcli"`,
+   `token_endpoint_auth_method = "none"`,
+   `grant_types = ["authorization_code", "refresh_token"]`,
+   `response_types = ["code"]`) bound to that invocation's loopback
+   `redirect_uri`.
+
+In M2M `client_credentials` mode (`io.modelcontextprotocol/oauth-client-credentials`,
+advertised on `2026-07-28` connections and stripped on `<= 2025-11-25`
+handshakes), `auth login` requires both `client_id` and a secret supplied via
+`oauth.client_secret` or `--client-secret-stdin` (single line up to 16 KiB;
+there is no plaintext `--client-secret` argv flag). Passing `--token-endpoint`
+or configuring `oauth.token_endpoint` skips RFC 9728/8414 discovery (with CLI
+`--token-endpoint` overriding `oauth.auth_server_metadata_url`), defaults
+client authentication to `client_secret_basic`, and stores the canonical origin
+(`scheme://host[:port]`) of `token_endpoint` in `StoredCredential.issuer`.
+`StoredCredential` records `grant_type: Option<String>` (omitted for
+`authorization_code`, `"client_credentials"` for M2M), keeping
+`credentials.json` at version `1`. `client_secret` is never persisted to disk.
 
 When `oauth.client_secret` is configured with `client_id`, `auth login` acts as
 a confidential client. Configured client IDs retain their exact expanded value
@@ -820,19 +981,35 @@ tokens, or logging out takes effect immediately on live daemons without
 restarting other server sessions.
 
 When a stored access token is within 30 seconds of expiry (`expires_at <= now + 30s`)
-or an upstream HTTP server returns any `401 Unauthorized` while a
-`refresh_token` is held, `BoundedHttp` runs `grant_type=refresh_token` once
-under the per-storage-key file lock shared by daemon and oneshot processes,
-authenticating with the runtime `oauth.client_secret` and stored
-`token_endpoint_auth_method` when present (falling back to `"none"` for public
-clients or legacy records), atomically persists rotated credentials, and
-retries the request once. Login commits and logout use the same lock, so a
-completed refresh cannot overwrite a later login or restore a logged-out
-credential. The complete refresh exchange, including its response body, has a
-15-second deadline. If the token endpoint rejects refresh with `invalid_grant`,
-`invalid_client`, or `unauthorized_client`, `mcpcli` clears the stored
-`refresh_token` on disk and withholds confirmed-expired access tokens from
-upstream requests.
+or an upstream HTTP server returns any `401 Unauthorized`, `BoundedHttp` renews
+the token once under the per-storage-key file lock shared by daemon and oneshot
+processes:
+
+- For `authorization_code` credentials with a `refresh_token`, it runs
+  `grant_type=refresh_token` using the runtime `oauth.client_secret` and stored
+  `token_endpoint_auth_method` when present (falling back to `"none"` for
+  public clients or legacy records).
+- For `client_credentials` credentials, automatic renewal runs only when
+  `cred.grant_type == Some("client_credentials")`, `self.client_id == Some(cred.client_id)`,
+  and `self.client_secret.is_some()`. It re-executes
+  `grant_type=client_credentials` (re-sending `cred.scopes` when non-empty and
+  preserving `grant_type: Some("client_credentials")` on writeback). If
+  `client_id` does not match or no runtime `oauth.client_secret` is configured
+  (for example, after a `--client-secret-stdin` login), `mcpcli` never sends
+  another client's secret and returns `auth_required`.
+
+Login commits and logout use the same lock, so a completed renewal cannot
+overwrite a later login or restore a logged-out credential. The complete
+renewal exchange, including its response body, has a 15-second deadline. If the
+token endpoint rejects renewal with `invalid_grant`, `invalid_client`, or
+`unauthorized_client`, `mcpcli` clears `refresh_token` on disk and, under the
+credential lock, sets `entry.expires_at = Some(0)` only when
+`entry.access_token == cred.access_token && entry.client_id == cred.client_id`
+so a concurrent `auth login` is not overwritten while confirmed-expired tokens
+are withheld from upstream requests. `auth status` includes `grantType` and
+reports `client_credentials` credentials as auto-renewable only when
+`server.enabled()` is true and the configured `oauth.client_id` and
+`oauth.client_secret` match the stored `client_id`.
 
 The logout deadline covers lock acquisition and local credential deletion.
 After deletion, remote RFC 7009 revocation is best effort using the remaining
@@ -877,12 +1054,16 @@ decodes them into a private media directory using random hex stems and a fixed
 21-MIME extension allowlist (`.mp4`, `.webm`, `.mov`, `.3gp`, `.avi`, `.m4a`,
 `.wav`, `.mp3`, `.ogg`, `.flac`, `.aac`, `.aiff`, `.pdf`, `.png`, `.jpg`,
 `.gif`, `.webp`, `.bmp`, `.tiff`, `.heic`, `.heif`, or `.bin` for other MIME
-types, ignoring upstream URIs), and returns `{result, savedMedia}`. All other
-upstream fields, including a remote `result.savedMedia`, remain untouched. The
-local top-level `savedMedia` array (empty when nothing was saved) contains
-entries (`contentIndex`, `kind`, `savedPath`, `mimeType`, `bytes`).
-`--inline-media` skips extraction and wrapping and prints the verified MCP
-result with Base64 strings and all remote fields untouched. Local records
+types, ignoring upstream URIs), and returns `{result, savedMedia}`. `resources read`
+applies the same atomic caching across all `contents[]` string `"blob"` entries
+via `MediaStore::extract_resource_contents` under one `prepare_cache_locked`,
+one `InflightBatch`, and one `save_index` (rolling back all temporary files on
+any decode or capacity error). All other upstream fields, including a remote
+`result.savedMedia`, remain untouched. The local top-level `savedMedia` array
+(empty when nothing was saved) contains entries (`contentIndex`, `kind`,
+`savedPath`, `mimeType`, `bytes`). `--inline-media` skips extraction and
+wrapping and prints the verified MCP result with Base64 strings and all remote
+fields untouched. Local records
 reserve their path, MIME, kind, and field-name payload before construction and
 retain that charge with the result. Path construction and the rollback list
 reserve their overlapping allocations separately. MIME matching borrows its
@@ -998,18 +1179,20 @@ refresh when a `skills/list` entry goes stale, and save binary resources via
 | CLI arguments / configuration / schema file | 1 MiB each |
 | Argument and schema container nesting | 64 |
 | Process active byte budget | 1 GiB |
-| IPC protocol / frame limits | Version 6; 4 MiB request / 512 MiB response or stream frame |
+| IPC protocol / frame limits | Version 7; 4 MiB request / 512 MiB response or stream frame |
 | IPC request read / frame transfer idle | 5 s / 60 s |
 | `call` / `tasks get --wait` `--max-timeout` | 1 to 86,400 s (optional; `+3s` daemon / `+5s` client grace) |
 | Concurrent daemon task waiters / event streams | 24 (`MAX_TASK_WAITERS`) / 32 (`MAX_EVENT_STREAMS`) |
+| Cross-server `grep` concurrency / limit | 4 (`MAX_GREP_CONCURRENCY`) / 1..=1,000 (default 50) |
+| Tool catalog cache TTL | 60 s in-memory per connection (skipped if `budget.used() > limit / 2`) |
 | Event notification / queue depth | 4 MiB / 128 notifications per subscription |
 | Event catalog pages | 100 (`MAX_EVENT_PAGES`) |
 | Cursor file / stream ack / callback stderr | 64 KiB each |
-| MCP stdio message / HTTP JSON / SSE | 512 MiB (32 MiB cap for `resources/read`) |
+| MCP stdio message / HTTP JSON / SSE | 512 MiB (`RESOURCE_READ_MAX_FRAME_BYTES = 32 MiB` for `resources/read`) |
 | MCP stdio `stderr` ring buffer / diagnostic tail | 16 KiB / 4 KiB |
 | SSE event ID | 8 KiB of UTF-8 bytes |
 | Media cache | 2 GiB total, 60 s retention after writeback |
-| Tool catalog | 256 pages, 10,000 tools, 16 MiB |
+| Tool catalog / resource listing catalog | 256 pages, 10,000 items, 16 MiB (8 KiB max resource URI) |
 | Remote skills catalog / resource | 64 pages, 1,024 skills, 16 MiB catalog / 16 MiB resource |
 | Global `AGENTS.md` | 1 MiB |
 | Local skill manifest / resource | 1 MiB |
