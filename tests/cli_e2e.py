@@ -2050,6 +2050,7 @@ def v09_cross_server_grep(f):
     assert status["servers"]["beta"]["state"] == "lazy"
 
     # 250ms deadline margin: 1 fast + 1 slow server under --timeout 2 -> exit 0 + slow timeout in errors[].
+    f.value("daemon", "start", session="margin", timeout=None)
     margin = f.value("grep", "read", "--server", "alpha", "--server", "slow", timeout=2, session="margin")
     assert len(margin["matches"]) == 3
     assert len(margin["errors"]) == 1
@@ -2067,6 +2068,7 @@ def v09_cross_server_grep(f):
     ]
 
     # Exit code priority: 5 when 0 succeeded and all errors are timeout; 4 when 0 succeeded and non-timeout error.
+    f.value("daemon", "start", session="timeout-only", timeout=None)
     only_timeout = f.invoke("grep", "read", "--server", "slow", timeout=1, session="timeout-only", code=5)
     timeout_json = json.loads(only_timeout.stdout)
     assert timeout_json["matches"] == []

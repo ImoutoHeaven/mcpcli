@@ -229,7 +229,7 @@ busy, unconnected, or lost servers go to `skippedServers` without blocking or
 cold-starting; if `conn.is_closed()` is true, `state.mark_lost()` clears its
 cache and records the server as skipped. In `--oneshot` mode, `src/cli/resources.rs`
 runs `buffer_unordered(4)` directly over target servers (connect,
-`list_tool_pages`, close) under the same deadline and `ByteBudget`. Matches are
+`cached_tool_catalog`, close) under the same deadline and `ByteBudget`. Matches are
 sorted deterministically by `(server, name_matched desc, name)`, truncated to
 `--limit` with descriptions normalized via `safe_text` to 256 Unicode scalar
 values (omitting `inputSchema`), and exit codes follow strict precedence:
