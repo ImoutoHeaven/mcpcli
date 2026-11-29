@@ -403,13 +403,48 @@ fn parse_request_frame_body(
     let scratch = budget
         .try_acquire(crate::json::scratch_bytes(&body))
         .ok_or_else(exhausted)?;
-    let value = crate::json::parse(&body).map_err(|err| io::Error::other(format!("{err:#}")))?;
+    // Request, Operation, and ExpectedSchema each add one fixed envelope container.
+    let value = crate::json::parse_with_max_depth(&body, crate::json::MAX_DEPTH + 3)
+        .map_err(|err| io::Error::other(format!("{err:#}")))?;
     drop(scratch);
     drop(body);
     let (value, value_lease) = crate::budget::Leased::new(value, value_lease).into_parts();
     let typed_lease = budget.try_acquire(len).ok_or_else(exhausted)?;
     let typed = serde_json::from_value::<Request>(value).map_err(io::Error::other)?;
     drop(value_lease);
+    let arguments_depth_ok = |arguments: &Map<String, Value>| {
+        arguments
+            .values()
+            .all(|value| crate::schema::schema_depth_ok(value, crate::json::MAX_DEPTH - 1))
+    };
+    let depth_ok = match &typed.operation {
+        Operation::Call {
+            arguments,
+            expected_schema,
+            ..
+        } => {
+            arguments_depth_ok(arguments)
+                && expected_schema.as_ref().is_none_or(|schema| {
+                    crate::schema::schema_depth_ok(&schema.input_schema, crate::json::MAX_DEPTH)
+                        && schema.output_schema.as_ref().is_none_or(|output| {
+                            crate::schema::schema_depth_ok(output, crate::json::MAX_DEPTH)
+                        })
+                })
+        }
+        Operation::EventsPoll { arguments, .. } | Operation::EventsStream { arguments, .. } => {
+            arguments.as_ref().is_none_or(arguments_depth_ok)
+        }
+        Operation::TasksUpdate {
+            input_responses, ..
+        } => arguments_depth_ok(input_responses),
+        _ => true,
+    };
+    if !depth_ok {
+        return Err(io::Error::other(format!(
+            "IPC payload nesting exceeds {} containers",
+            crate::json::MAX_DEPTH
+        )));
+    }
     Ok((typed, typed_lease))
 }
 
@@ -905,6 +940,84 @@ mod tests {
             operation: tasks_wait,
         };
         assert_eq!(req_wait.admission_deadline_ms(), 7_000);
+    }
+
+    #[tokio::test]
+    async fn request_payloads_keep_their_64_container_depth_allowance() {
+        let mut schema = Value::Bool(true);
+        for _ in 0..64 {
+            schema = serde_json::json!({"type": "object", "additionalProperties": schema});
+        }
+        let arguments = schema.as_object().unwrap().clone();
+        let expected_schema = crate::schema::ExpectedSchema {
+            input_schema: schema.clone(),
+            output_schema: Some(schema.clone()),
+            has_tool_envelope: true,
+            mode: crate::schema::SchemaMode::Compatible,
+        };
+        let operations = [
+            Operation::Call {
+                server: "s".into(),
+                tool: "t".into(),
+                arguments: arguments.clone(),
+                inline_media: false,
+                detach: false,
+                expected_schema: Some(expected_schema),
+                refresh: false,
+            },
+            Operation::EventsPoll {
+                server: "s".into(),
+                event: "e".into(),
+                arguments: Some(arguments.clone()),
+                cursor: None,
+                max_age_ms: None,
+                max_events: None,
+            },
+            Operation::EventsStream {
+                server: "s".into(),
+                event: "e".into(),
+                arguments: Some(arguments.clone()),
+                cursor: None,
+                max_age_ms: None,
+                heartbeat_ms: None,
+            },
+            Operation::TasksUpdate {
+                server: "s".into(),
+                task_id: "t".into(),
+                input_responses: arguments,
+            },
+        ];
+        assert!(crate::json::parse(&serde_json::to_vec(&schema).unwrap()).is_ok());
+        let budget = ByteBudget::new(1 << 20);
+        for operation in operations {
+            let request = Request {
+                protocol: PROTOCOL,
+                namespace: "ns".into(),
+                build: "b".into(),
+                digest: "d".into(),
+                timeout_ms: 1_000,
+                max_timeout_ms: None,
+                deadline_ms: 1_000,
+                explicit_deadline_ms: None,
+                operation,
+            };
+            let (framed, encoded_lease) =
+                encode_frame_leased(&request, REQUEST_LIMIT, &budget).unwrap();
+            let (decoded, decoded_lease) =
+                read_request_frame_with_budget(&mut framed.as_slice(), REQUEST_LIMIT, &budget)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                serde_json::to_value(&decoded).unwrap(),
+                serde_json::to_value(&request).unwrap()
+            );
+            drop(decoded);
+            drop(decoded_lease);
+            drop(framed);
+            drop(encoded_lease);
+            assert_eq!(budget.used(), 0);
+        }
     }
 
     #[tokio::test]

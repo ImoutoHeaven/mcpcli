@@ -158,9 +158,9 @@ that upstream state.
 `mcpcli` stores no persistent disk cache and keeps `rmcp`'s built-in response
 cache disabled (`ClientCacheConfig::disabled()`). Instead, each live
 `McpConnection` shares an in-memory `Arc<ToolCatalogCache>` (`src/mcp/catalog.rs`)
-with its `Handler`, guarded by a short synchronous
-`std::sync::Mutex<Option<Arc<CachedToolCatalog>>>` that is never held across
-`.await`. Each `CachedToolCatalog` holds `pages: Leased<Vec<Value>>`,
+with its `Handler`, guarded by a short synchronous `std::sync::Mutex<CacheState>`
+that is never held across `.await`. The state holds an optional catalog snapshot
+and an `invalidated` flag. Each `CachedToolCatalog` holds `pages: Leased<Vec<Value>>`,
 `names: Leased<HashSet<String>>`, and a monotonic `fetched_at: Instant` with a
 fixed `DEFAULT_TOOL_CACHE_TTL` of 60 seconds.
 
@@ -171,15 +171,20 @@ fixed `DEFAULT_TOOL_CACHE_TTL` of 60 seconds.
   fresh `ByteLease` for the clone from `ByteBudget` and fail with
   `memory_limit_exceeded` if the budget is exhausted.
 - On a cache miss or when `--refresh` is passed (`tools`, `inspect`, `call`, or
-  `grep`), the connection clears `tool_cache` first so a failed refresh leaves
-  no stale snapshot, resets `tools_changed.swap(false, Ordering::AcqRel)`,
-  awaits `walk_tools` (which also refreshes `2026-07-28` HTTP `x-mcp-header`
-  routing metadata in `rmcp`), and stores the new `Arc<CachedToolCatalog>` only
-  if `!tools_changed.load(Ordering::Acquire)` and
-  `budget.used() <= budget.limit() / 2`. That dynamic 50% guardrail keeps
-  headroom available for large `tools/call` ingress parsing.
+  `grep`), the connection first acquires the exclusive `Ingress` capture.
+  `begin_refresh` clears the snapshot and resets `invalidated` under the cache
+  mutex. The connection resets the public `tools_changed` flag and awaits
+  `walk_tools` (which also refreshes `2026-07-28` HTTP `x-mcp-header` routing
+  metadata in `rmcp`). The capture remains held through cache publication, so a
+  concurrent discovery cannot reset another walk's invalidation state. A failed
+  refresh leaves no stale snapshot. When `budget.used() <= budget.limit() / 2`,
+  publication checks `invalidated` and stores the snapshot under one cache lock.
+  That dynamic 50% guardrail keeps headroom available for large `tools/call`
+  ingress parsing.
 - Receiving `ServerNotification::ToolListChangedNotification` sets
-  `tools_changed` and calls `tool_cache.clear()` immediately.
+  `tools_changed` and calls `tool_cache.clear()`, which clears the snapshot and
+  sets `invalidated` under the cache mutex. Consuming the public notification
+  flag does not reset this internal invalidation state.
   `ServerState::mark_lost()`, `McpConnection::close()`, and `reset` also call
   `clear_tool_cache()`, and `Status`, `ToolsGrep`, and `ServerState` access
   evict expired entries opportunistically so idle connections do not pin up to
@@ -252,8 +257,10 @@ in both daemon and `--oneshot` modes (`src/mcp/resources.rs` and
 - `Ingress::track` and `Ingress::observe_owned` track `resources/list` and
   `resources/templates/list` (clearing SDK copies of `resources`,
   `resource_templates`, and `meta` while retaining `next_cursor`).
-  `RESOURCE_READ_MAX_FRAME_BYTES` (32 MiB) caps `resources/read` responses for
-  both generic resources and remote skills.
+  `RESOURCE_READ_MAX_FRAME_BYTES` (32 MiB) caps each response frame for
+  `resources/read`, `resources/list`, `resources/templates/list`,
+  `resources/directory/read`, `skills/list`, and `tools/list`.
+  Catalog byte totals and pagination limits apply separately.
 - `src/mcp/resources.rs` implements paginated `list_resources` and
   `list_resource_templates` (up to 256 pages, 10,000 items, and 16 MiB) and
   lossless `read_resource_raw` supporting `0..N` `contents[]` items.
@@ -470,7 +477,10 @@ are rejected. Standard operations (`status`, `stop`, `server`, `tools` with opti
 `tools_grep`, `resources_list`, `resources_templates`, `resources_read`,
 `reset`, `events_list`, `events_poll`, `skills_list`, `skills_get`,
 `skills_files`, `skills_read`, `tasks_get`, `tasks_update`, and `tasks_cancel`)
-exchange one `Request` and one `Response`.
+exchange one `Request` and one `Response`. Request decoding rejects duplicate
+JSON keys and numeric precision loss. Arguments, task input responses, and each
+expected input/output schema retain their 64-container nesting limit; the fixed
+`Request`, `Operation`, and `ExpectedSchema` envelopes have a separate allowance.
 
 Streaming operations (`events_stream`) read one `Request` on the data endpoint,
 acquire one of `MAX_EVENT_STREAMS = 32` concurrent stream permits, release the
@@ -589,15 +599,16 @@ is set and subsequent transport or timeout failures report
 effects that already ran remain in effect.
 
 The application's stdio and HTTP adapters enforce a 512 MiB message or event
-limit (tightened to `RESOURCE_READ_MAX_FRAME_BYTES = 32 MiB` during in-flight
-`resources/read` calls via `Ingress::active_response_limit` both in streaming
-readers `ChildTransport` / `BoundedHttp` and at the top of
-`Ingress::observe_owned` before budget allocation, failing hard with
-`IngressError::FrameTooLarge` and exit `4`) and use a shared 1 GiB non-blocking
-byte budget for their buffers and decoded values. `list_tool_pages`,
-`list_resources`, `list_resource_templates`, `walk_skills`, and `walk_directory`
-enforce a 16 MiB catalog limit. SDK-owned allocations after handoff have the limits described
-under WONT FIX:
+limit. `Ingress::active_response_limit` tightens it to
+`RESOURCE_READ_MAX_FRAME_BYTES = 32 MiB` while awaiting `resources/read`,
+`resources/list`, `resources/templates/list`, `resources/directory/read`,
+`skills/list`, or `tools/list`. Streaming readers `ChildTransport`,
+`BoundedHttp`, and `BoundedSseStream` apply this frame limit, as does
+`Ingress::observe_owned` before budget allocation. An oversized frame fails
+with exit `4`. Buffers and decoded values share a 1 GiB non-blocking byte budget.
+Separately, `list_tool_pages`, `list_resources`, `list_resource_templates`,
+`walk_skills`, and `walk_directory` enforce a 16 MiB aggregate catalog limit.
+SDK-owned allocations after handoff have the limits described under WONT FIX:
 
 - `ChildTransport` reads stdio lines directly via `BufReader::fill_buf` and
   `consume`, releases the completed line buffer, and refuses writes once
@@ -981,33 +992,41 @@ restarting other server sessions.
 When a stored access token is within 30 seconds of expiry (`expires_at <= now + 30s`)
 or an upstream HTTP server returns any `401 Unauthorized`, `BoundedHttp` renews
 the token once under the per-storage-key file lock shared by daemon and oneshot
-processes:
+processes. `HttpAuthManager` retains the configured `oauth_policy`;
+`StoredCredential::allows_session` checks the canonical resource, valid
+endpoints, and stored `oauth_policy_digest` against that policy. Credentials
+without a digest use the explicit policy checks.
 
 - For `authorization_code` credentials with a `refresh_token`, it runs
-  `grant_type=refresh_token` using the runtime `oauth.client_secret` and stored
-  `token_endpoint_auth_method` when present (falling back to `"none"` for
-  public clients or legacy records).
-- For `client_credentials` credentials, automatic renewal runs only when
-  `cred.grant_type == Some("client_credentials")`, `self.client_id == Some(cred.client_id)`,
-  and `self.client_secret.is_some()`. It re-executes
-  `grant_type=client_credentials` (re-sending `cred.scopes` when non-empty and
-  preserving `grant_type: Some("client_credentials")` on writeback). If
-  `client_id` does not match or no runtime `oauth.client_secret` is configured
-  (for example, after a `--client-secret-stdin` login), `mcpcli` never sends
-  another client's secret and returns `auth_required`.
+  `grant_type=refresh_token` with the stored `token_endpoint_auth_method`
+  (defaulting to `"none"` when absent). Confidential clients resolve the runtime
+  `oauth.client_secret` through `resolvable_client_secret`, which requires the
+  configured client ID and applicable grant, token endpoint, and metadata issuer
+  bindings to match the stored credential.
+- For `client_credentials` credentials, automatic renewal requires the stored
+  M2M grant, an allowed session, and the same `resolvable_client_secret` policy
+  checks. It re-executes `grant_type=client_credentials`, re-sends the stored
+  granted `cred.scopes` when non-empty, and preserves the M2M grant on writeback.
+  A matching policy digest allows those granted scopes to differ from configured
+  scopes after authorization-server narrowing or CLI `--scope` additions.
+  Records without a digest retain the configured-scope fallback check.
+  A client ID mismatch or absent runtime secret (for example, after a
+  `--client-secret-stdin` login) prevents automatic renewal and requires login
+  again when the access token expires.
 
 Login commits and logout use the same lock, so a completed renewal cannot
 overwrite a later login or restore a logged-out credential. The complete
 renewal exchange, including its response body, has a 15-second deadline. If the
 token endpoint rejects renewal with `invalid_grant`, `invalid_client`, or
-`unauthorized_client`, `mcpcli` clears `refresh_token` on disk and, under the
-credential lock, sets `entry.expires_at = Some(0)` only when
-`entry.access_token == cred.access_token && entry.client_id == cred.client_id`
-so a concurrent `auth login` is not overwritten while confirmed-expired tokens
-are withheld from upstream requests. `auth status` includes `grantType` and
-reports `client_credentials` credentials as auto-renewable only when
-`server.enabled()` is true and the configured `oauth.client_id` and
-`oauth.client_secret` match the stored `client_id`.
+`unauthorized_client`, `mcpcli` clears `refresh_token` on disk and sets
+`entry.expires_at = Some(0)` under the credential lock. It invalidates only the
+matching stored credential: M2M renewal matches the previous access token and
+client ID; refresh-token renewal matches the previous refresh token. This
+preserves a concurrent `auth login` and withholds invalidated tokens from
+upstream requests. `auth status` includes `grantType` and
+uses the same session, policy, scope, and runtime-secret checks when deciding
+whether expired `client_credentials` credentials remain authenticated through
+automatic renewal; the configured server must also be enabled.
 
 The logout deadline covers lock acquisition and local credential deletion.
 After deletion, remote RFC 7009 revocation is best effort using the remaining
@@ -1186,7 +1205,7 @@ refresh when a `skills/list` entry goes stale, and save binary resources via
 | Event notification / queue depth | 4 MiB / 128 notifications per subscription |
 | Event catalog pages | 100 (`MAX_EVENT_PAGES`) |
 | Cursor file / stream ack / callback stderr | 64 KiB each |
-| MCP stdio message / HTTP JSON / SSE | 512 MiB (`RESOURCE_READ_MAX_FRAME_BYTES = 32 MiB` for `resources/read`) |
+| MCP stdio message / HTTP JSON / SSE | 512 MiB; 32 MiB per frame for `resources/{read,list,templates/list,directory/read}`, `skills/list`, and `tools/list` |
 | MCP stdio `stderr` ring buffer / diagnostic tail | 16 KiB / 4 KiB |
 | SSE event ID | 8 KiB of UTF-8 bytes |
 | Media cache | 2 GiB total, 60 s retention after writeback |

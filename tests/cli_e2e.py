@@ -1913,6 +1913,24 @@ def v07_auth_login_flags_and_conflicts(f):
         srv.server_close()
 
 
+def v09_deep_arguments_and_schema_match_oneshot(f):
+    nested = "boundary"
+    for _ in range(63):
+        nested = [nested]
+    arguments = {"value": nested}
+    schema_file = f.root / "deep-schema.json"
+    schema_file.write_text(json.dumps({
+        "type": "object", "additionalProperties": True, "examples": nested,
+    }), encoding="utf-8")
+    for extra in ([], ["--oneshot"]):
+        out = f.value(*extra, "call", "state", "get",
+                      "--args", json.dumps(arguments), "--schema", str(schema_file))
+        assert out["result"]["structuredContent"]["state"] == {}
+    calls = f.events("call", tool="get")
+    assert len(calls) == 2
+    assert all(call["arguments"] == arguments for call in calls)
+
+
 def v09_tool_catalog_cache_and_refresh(f):
     def tools_list_count():
         if not f.log.exists():
@@ -2633,6 +2651,7 @@ CASES = [
     v07_config_validate_enabled_and_server_timeout,
     v07_tools_filter_and_summary,
     v07_auth_login_flags_and_conflicts,
+    v09_deep_arguments_and_schema_match_oneshot,
     v09_tool_catalog_cache_and_refresh,
     v09_cross_server_grep,
     v09_oauth_cimd_and_client_credentials,

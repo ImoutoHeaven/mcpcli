@@ -9,7 +9,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
 
-const MAX_DEPTH: usize = 64;
+pub(crate) const MAX_DEPTH: usize = 64;
 
 struct Unique(Value);
 
@@ -151,16 +151,20 @@ pub fn serialized_len(value: &impl serde::Serialize) -> serde_json::Result<usize
 }
 
 pub fn parse(bytes: &[u8]) -> Result<Value> {
+    parse_with_max_depth(bytes, MAX_DEPTH)
+}
+
+pub(crate) fn parse_with_max_depth(bytes: &[u8], max_depth: usize) -> Result<Value> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     let Unique(value) = Unique::deserialize(&mut deserializer).context("invalid JSON")?;
     deserializer.end().context("trailing data after JSON")?;
     drop(deserializer);
-    validate_tokens(bytes)?;
+    validate_tokens(bytes, max_depth)?;
     Ok(value)
 }
 
 // Syntax is already validated. Inspect tokens outside strings without building another JSON tree.
-fn validate_tokens(bytes: &[u8]) -> Result<()> {
+fn validate_tokens(bytes: &[u8], max_depth: usize) -> Result<()> {
     let mut index = 0;
     let mut depth = 0;
     while index < bytes.len() {
@@ -175,8 +179,8 @@ fn validate_tokens(bytes: &[u8]) -> Result<()> {
             b'[' | b'{' => {
                 depth += 1;
                 ensure!(
-                    depth <= MAX_DEPTH,
-                    "JSON nesting exceeds {MAX_DEPTH} containers"
+                    depth <= max_depth,
+                    "JSON nesting exceeds {max_depth} containers"
                 );
                 index += 1;
             }
