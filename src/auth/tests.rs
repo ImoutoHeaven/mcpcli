@@ -267,6 +267,25 @@ fn pasted_callback_validates_state_and_issuer() {
     );
 }
 
+#[test]
+fn pasted_callback_accepts_padded_opaque_codes() {
+    for code in ["Y29kZQ==", "Y29kZTE="] {
+        assert_eq!(
+            parse_pasted_callback(code, "st_ok", "https://auth.example.com").unwrap(),
+            code
+        );
+    }
+    for query in [
+        "code=Y29kZQ%3D%3D&state=st_ok",
+        "?code=Y29kZQ%3D%3D&state=st_ok",
+    ] {
+        assert_eq!(
+            parse_pasted_callback(query, "st_ok", "https://auth.example.com").unwrap(),
+            "Y29kZQ=="
+        );
+    }
+}
+
 async fn read_http_body(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let mut reader = BufReader::new(socket);

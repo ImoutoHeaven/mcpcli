@@ -92,7 +92,15 @@ pub(super) fn parse_pasted_callback(
             .map_err(|_| {
                 Failure::new(4, "mcp_protocol", "invalid OAuth callback query on stdin")
             })?;
-        return validate_callback_params(&synthetic, expected_state, canonical_issuer);
+        let has_callback_field = synthetic.query_pairs().any(|(key, _)| {
+            matches!(
+                key.as_ref(),
+                "code" | "state" | "iss" | "error" | "error_description" | "error_uri"
+            )
+        });
+        if trimmed.starts_with('?') || has_callback_field {
+            return validate_callback_params(&synthetic, expected_state, canonical_issuer);
+        }
     }
     Ok(trimmed.to_owned())
 }
