@@ -2381,6 +2381,139 @@ async fn client_credentials_login_validation_discovery_direct_and_secret_safety(
 }
 
 #[tokio::test]
+async fn client_credentials_renews_granted_scopes_after_downscoping_or_cli_extension() {
+    use crate::config::OAuthGrantType;
+
+    let _env_guard = test_env_lock().lock().await;
+    #[cfg(unix)]
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(windows)]
+    let dir = tempfile::tempdir().unwrap();
+    let cred_path = dir.path().canonicalize().unwrap().join("credentials.json");
+    let previous = std::env::var_os("MCPCLI_CREDENTIALS");
+    unsafe { std::env::set_var("MCPCLI_CREDENTIALS", &cred_path) };
+
+    let resource = "http://127.0.0.1:9200/mcp";
+    let client = reqwest::Client::new();
+    for (configured, cli, granted) in [
+        (vec!["mcp:read", "mcp:write"], vec![], "mcp:read"),
+        (vec!["mcp:read"], vec!["mcp:write"], "mcp:read mcp:write"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        let token_server = tokio::spawn(async move {
+            for (index, expected_scope) in ["mcp:read mcp:write", granted, granted]
+                .into_iter()
+                .enumerate()
+            {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (request_line, _, bytes) = read_http_request(&mut socket).await;
+                assert_eq!(request_line, "POST /token HTTP/1.1");
+                let body = String::from_utf8(bytes).unwrap();
+                let form = reqwest::Url::parse(&format!("http://localhost/?{body}")).unwrap();
+                let params: BTreeMap<_, _> = form.query_pairs().into_owned().collect();
+                assert_eq!(params["grant_type"], "client_credentials");
+                assert_eq!(params["scope"], expected_scope);
+                assert_eq!(params["resource"], resource);
+                let body = json!({
+                    "access_token": format!("scoped_token_{}", index + 1),
+                    "token_type": "Bearer",
+                    "expires_in": 10,
+                    "scope": granted
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let oauth = OAuthConfig {
+            grant_type: Some(OAuthGrantType::ClientCredentials),
+            client_id: Some("scope-client".into()),
+            client_secret: Some("scope-secret".into()),
+            token_endpoint: Some(endpoint),
+            scopes: configured.into_iter().map(str::to_owned).collect(),
+            ..OAuthConfig::default()
+        };
+        let cli_scopes: Vec<String> = cli.into_iter().map(str::to_owned).collect();
+        let (summary, _) = login(LoginOptions {
+            server_name: "scoped",
+            server_url: resource,
+            configured_oauth: Some(&oauth),
+            scopes: &cli_scopes,
+            budget: Duration::from_secs(5),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(summary["authenticated"], true);
+        let granted_scopes: Vec<_> = granted.split_whitespace().collect();
+        let stored = read_store_at(&cred_path).unwrap().resources[resource].clone();
+        assert_eq!(stored.scopes, granted_scopes);
+        assert!(stored.oauth_policy_digest.is_some());
+
+        let manager = HttpAuthManager::for_server(resource, Some(&oauth)).unwrap();
+        assert_eq!(
+            manager.prepare_token(&client).await,
+            (Some("scoped_token_2".into()), true)
+        );
+        mutate_store(|store| {
+            store.resources.get_mut(resource).unwrap().expires_at = Some(0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let servers = BTreeMap::from([(
+            "scoped".into(),
+            ServerConfig::Http {
+                url: resource.into(),
+                headers: BTreeMap::new(),
+                description: None,
+                enabled: true,
+                timeout: None,
+                oauth: Some(oauth.clone()),
+            },
+        )]);
+        let (entry, _) = status(&servers, Some("scoped")).unwrap();
+        assert_eq!(entry["authenticated"], true);
+        assert_eq!(entry["scopes"], json!(granted_scopes));
+        assert_eq!(
+            manager
+                .refresh_after_401(&client, Some("scoped_token_2"))
+                .await,
+            Some("scoped_token_3".into())
+        );
+        token_server.await.unwrap();
+        let renewed = read_store_at(&cred_path).unwrap().resources[resource].clone();
+        assert_eq!(renewed.scopes, granted_scopes);
+        assert!(renewed.refresh_token.is_none());
+
+        // A v1 credential without a policy digest still requires matching configured scopes.
+        mutate_store(|store| {
+            let credential = store.resources.get_mut(resource).unwrap();
+            credential.oauth_policy_digest = None;
+            credential.expires_at = Some(0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            status(&servers, Some("scoped")).unwrap().0["authenticated"],
+            false
+        );
+        assert_eq!(manager.prepare_token(&client).await, (None, false));
+    }
+    unsafe {
+        match previous {
+            Some(value) => std::env::set_var("MCPCLI_CREDENTIALS", value),
+            None => std::env::remove_var("MCPCLI_CREDENTIALS"),
+        }
+    }
+}
+
+#[tokio::test]
 async fn client_credentials_auto_renewal_invalid_client_race_and_status() {
     use std::sync::atomic::AtomicUsize;
 

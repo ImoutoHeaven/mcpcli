@@ -194,6 +194,10 @@ impl StoredCredential {
     }
 
     pub(super) fn m2m_scopes_match(&self, configured_scopes: &[String]) -> bool {
+        // Callers validate the policy digest before accepting the scopes granted at login.
+        if self.oauth_policy_digest.is_some() {
+            return true;
+        }
         let cfg_set = normalized_scopes(configured_scopes);
         cfg_set.is_empty() || cfg_set == normalized_scopes(&self.scopes)
     }
