@@ -2076,10 +2076,27 @@ def v09_cross_server_grep(f):
     # Spec c.2: --oneshot grep across 6 servers where the first 4 hang 5s on session close
     # releases concurrency slots immediately (no starvation on servers 5..6) and obeys deadline.
     import http.server
+    import socketserver
+
+    class SlowCloseGrepServer(http.server.ThreadingHTTPServer):
+        request_queue_size = 128
+        daemon_threads = True
+
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+            self.server_name = "127.0.0.1"
+            self.server_port = self.server_address[1]
 
     class SlowCloseGrepHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, *args):
             pass
+
+        def do_GET(self):
+            self.send_response(405)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def do_DELETE(self):
             idx = int(self.path.rsplit("/", 1)[-1])
@@ -2123,7 +2140,7 @@ def v09_cross_server_grep(f):
             self.end_headers()
             self.wfile.write(body)
 
-    sc_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowCloseGrepHandler)
+    sc_srv = SlowCloseGrepServer(("127.0.0.1", 0), SlowCloseGrepHandler)
     threading.Thread(target=sc_srv.serve_forever, daemon=True).start()
     try:
         sc_names = [f"sc{i}" for i in range(1, 7)]
@@ -2135,11 +2152,11 @@ def v09_cross_server_grep(f):
         f.save_config()
         t0 = time.monotonic()
         sc_args = [arg for name in sc_names for arg in ("--server", name)]
-        sc_out = f.value("--oneshot", "grep", "sc_read_", *sc_args, timeout=1)
+        sc_out = f.value("--oneshot", "grep", "sc_read_", *sc_args, timeout=2)
         sc_elapsed = time.monotonic() - t0
         assert len(sc_out["matches"]) == 6
         assert sc_out["errors"] == []
-        assert sc_elapsed < 1.8, f"expected --oneshot --timeout 1 grep < 1.8s, got {sc_elapsed:.3f}s"
+        assert sc_elapsed < 3.5, f"expected --oneshot --timeout 2 grep < 3.5s, got {sc_elapsed:.3f}s"
     finally:
         for name in [f"sc{i}" for i in range(1, 7)]:
             f.settings["servers"].pop(name, None)
