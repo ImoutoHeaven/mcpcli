@@ -1877,11 +1877,13 @@ def v07_auth_login_flags_and_conflicts(f):
         }
         f.save_config()
 
-        # Conflict: --client-name with configured or CLI client_id fails with exit 2.
+        # Conflict: --client-name with configured client_id fails with exit 2 (arguments);
+        # --client-id + --client-name on CLI are mutually exclusive via clap (exit 2).
         assert f.fail("auth", "login", "cid_srv", "--client-name", "bad", "--no-browser", code=2)["kind"] == "arguments"
-        assert f.fail(
+        cli_conflict = f.invoke(
             "auth", "login", "dcr_srv", "--client-id", "x", "--client-name", "bad", "--no-browser", code=2
-        )["kind"] == "arguments"
+        )
+        assert "cannot be used with" in cli_conflict.stderr
 
         # Find a free ephemeral port for --callback-port.
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
@@ -1911,6 +1913,482 @@ def v07_auth_login_flags_and_conflicts(f):
         srv.server_close()
 
 
+def v09_tool_catalog_cache_and_refresh(f):
+    def tools_list_count():
+        if not f.log.exists():
+            return 0
+        count = 0
+        for line in f.log.read_text(encoding="utf-8").splitlines():
+            entry = json.loads(line)
+            if entry.get("event") == "method" and entry.get("method") == "tools/list":
+                count += 1
+        return count
+
+    # 10 consecutive tool calls within TTL must trigger only 1 tools/list RTT.
+    for expected in range(1, 11):
+        out = f.value("call", "state", "increment")
+        assert out["result"]["structuredContent"]["state"]["counter"] == expected
+    assert tools_list_count() == 1, f"expected 1 tools/list for 10 calls, got {tools_list_count()}"
+
+    # Sending notifications/tools/list_changed invalidates cache; next call fetches +1.
+    f.value("call", "state", "unlock")
+    f.value("call", "state", "increment")
+    assert tools_list_count() == 2, f"expected 2 tools/list after list_changed, got {tools_list_count()}"
+
+    # --refresh bypasses cache on tools, inspect, and call (+1 each).
+    f.value("tools", "state", "--refresh")
+    assert tools_list_count() == 3
+    f.value("inspect", "state", "get", "--refresh")
+    assert tools_list_count() == 4
+    f.value("call", "state", "get", "--refresh")
+    assert tools_list_count() == 5
+
+    # Subsequent call without --refresh hits the newly populated cache.
+    f.value("call", "state", "get")
+    assert tools_list_count() == 5
+
+
+def v09_cross_server_grep(f):
+    v09_script = f.script.with_name("v09_server.py")
+    alpha_tools = json.dumps([
+        {"name": "read_file", "description": "Read a UTF-8 file", "inputSchema": {"type": "object"}},
+        {"name": "write_file", "description": "Write file; see read_file", "inputSchema": {"type": "object"}},
+        {"name": "Zeta_Read", "description": "Uppercase name check", "inputSchema": {"type": "object"}},
+    ])
+    beta_tools = json.dumps([
+        {"name": "read_db", "description": "Query database", "inputSchema": {"type": "object"}},
+        {"name": "list_tables", "description": "List tables for READ access", "inputSchema": {"type": "object"}},
+    ])
+    f.settings["servers"] = {
+        "alpha": {
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": [str(v09_script), "--name", "alpha", "--tools-json", alpha_tools],
+        },
+        "beta": {
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": [str(v09_script), "--name", "beta", "--tools-json", beta_tools],
+        },
+        "slow": {
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": [str(v09_script), "--name", "slow", "--tools-json", alpha_tools, "--delay-list", "15"],
+        },
+        "broken": {
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": [str(v09_script), "--name", "broken", "--fail-init"],
+        },
+        "disabled_srv": {
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": [str(v09_script), "--name", "disabled_srv"],
+            "enabled": False,
+        },
+    }
+    f.save_config()
+
+    # Exit 2 validation checks (pattern, limit, unknown/disabled server, oneshot+connected-only).
+    assert f.fail("grep", "", code=2)["kind"] == "invalid_pattern"
+    assert f.fail("grep", "read", "--limit", "0", code=2)["kind"] == "invalid_limit"
+    assert f.fail("grep", "read", "--limit", "1001", code=2)["kind"] == "invalid_limit"
+    assert f.fail("grep", "read", "--server", "missing", code=2)["kind"] == "unknown_server"
+    assert f.fail("grep", "read", "--server", "disabled_srv", code=2)["kind"] == "server_disabled"
+    assert f.fail("--oneshot", "grep", "read", "--connected-only", code=2)["kind"] == "mode"
+
+    # Multi-server search with deterministic ordering: (server, name_match desc, tool_name).
+    res = f.value("grep", "read", "--server", "beta", "--server", "alpha")
+    assert [(m["server"], m["name"]) for m in res["matches"]] == [
+        ("alpha", "Zeta_Read"),
+        ("alpha", "read_file"),
+        ("alpha", "write_file"),
+        ("beta", "read_db"),
+        ("beta", "list_tables"),
+    ]
+    assert res["totalMatches"] == 5
+    assert res["truncated"] is False
+    assert res["searchedServers"] == ["alpha", "beta"]
+    assert res["skippedServers"] == []
+    assert res["errors"] == []
+
+    # --limit truncation and --case-sensitive.
+    limited = f.value("grep", "read", "--server", "alpha", "--server", "beta", "--limit", "2")
+    assert len(limited["matches"]) == 2
+    assert limited["totalMatches"] == 5
+    assert limited["truncated"] is True
+
+    cs = f.value("grep", "READ", "--server", "alpha", "--server", "beta", "--case-sensitive")
+    assert [(m["server"], m["name"]) for m in cs["matches"]] == [("beta", "list_tables")]
+
+    # --text output: matches, zero matches (empty stdout), and stderr diagnostic on error.
+    txt = f.invoke("--text", "grep", "read_file", "--server", "alpha")
+    assert txt.stdout == "alpha / read_file\tRead a UTF-8 file\nalpha / write_file\tWrite file; see read_file\n"
+    assert txt.stderr == ""
+
+    empty_txt = f.invoke("--text", "grep", "no_such_tool_xyz", "--server", "alpha")
+    assert empty_txt.stdout == ""
+    assert empty_txt.stderr == ""
+
+    partial_txt = f.invoke("--text", "grep", "read_file", "--server", "alpha", "--server", "broken")
+    assert "alpha / read_file\tRead a UTF-8 file\n" in partial_txt.stdout
+    assert "broken" in partial_txt.stderr
+
+    # --connected-only skips unconnected servers without cold-starting them.
+    cold = f.value("grep", "read", "--server", "alpha", "--server", "beta", "--connected-only", session="conn-only")
+    assert cold["matches"] == []
+    assert cold["searchedServers"] == []
+    assert cold["skippedServers"] == ["alpha", "beta"]
+    assert cold["errors"] == []
+
+    f.value("server", "alpha", session="conn-only")
+    warm = f.value("grep", "read", "--server", "alpha", "--server", "beta", "--connected-only", session="conn-only")
+    assert warm["searchedServers"] == ["alpha"]
+    assert warm["skippedServers"] == ["beta"]
+    assert len(warm["matches"]) == 3
+    status = f.value("daemon", "status", session="conn-only", timeout=None)
+    assert status["servers"]["beta"]["state"] == "lazy"
+
+    # 250ms deadline margin: 1 fast + 1 slow server under --timeout 2 -> exit 0 + slow timeout in errors[].
+    margin = f.value("grep", "read", "--server", "alpha", "--server", "slow", timeout=2, session="margin")
+    assert len(margin["matches"]) == 3
+    assert len(margin["errors"]) == 1
+    assert margin["errors"][0]["server"] == "slow"
+    assert margin["errors"][0]["error"]["code"] == 5
+
+    # --oneshot grep connects concurrently and closes cleanly.
+    oneshot = f.value("--oneshot", "grep", "read", "--server", "alpha", "--server", "beta")
+    assert [(m["server"], m["name"]) for m in oneshot["matches"]] == [
+        ("alpha", "Zeta_Read"),
+        ("alpha", "read_file"),
+        ("alpha", "write_file"),
+        ("beta", "read_db"),
+        ("beta", "list_tables"),
+    ]
+
+    # Exit code priority: 5 when 0 succeeded and all errors are timeout; 4 when 0 succeeded and non-timeout error.
+    only_timeout = f.invoke("grep", "read", "--server", "slow", timeout=1, session="timeout-only", code=5)
+    timeout_json = json.loads(only_timeout.stdout)
+    assert timeout_json["matches"] == []
+    assert timeout_json["errors"][0]["server"] == "slow"
+    assert timeout_json["errors"][0]["error"]["code"] == 5
+
+    non_timeout = f.invoke("grep", "read", "--server", "broken", timeout=5, session="broken-only", code=4)
+    broken_json = json.loads(non_timeout.stdout)
+    assert broken_json["matches"] == []
+    assert broken_json["errors"][0]["server"] == "broken"
+
+    # Existing offline search remains 100% intact.
+    offline = f.value("search", "ops", timeout=None)
+    assert any(item["name"] == "ops" for item in offline["skills"])
+
+
+def v09_oauth_cimd_and_client_credentials(f):
+    import base64
+    import http.server
+    import urllib.parse
+    import urllib.request
+
+    state = {
+        "cimd_supported": False,
+        "authorize_client_ids": [],
+        "dcr_calls": 0,
+        "m2m_calls": [],
+        "active_tokens": {},
+        "force_401_once": set(),
+    }
+    lock = threading.Lock()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _json(self, code, payload, extra_headers=None):
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            base = f"http://127.0.0.1:{self.server.server_port}"
+            if self.path == "/.well-known/oauth-protected-resource/mcp":
+                self._json(200, {"resource": f"{base}/mcp", "authorization_servers": [f"{base}/issuer"]})
+            elif self.path == "/.well-known/oauth-authorization-server/issuer":
+                with lock:
+                    cimd_ok = state["cimd_supported"]
+                self._json(200, {
+                    "issuer": f"{base}/issuer",
+                    "authorization_endpoint": f"{base}/oauth/authorize",
+                    "token_endpoint": f"{base}/oauth/token",
+                    "registration_endpoint": f"{base}/oauth/register",
+                    "response_types_supported": ["code"],
+                    "code_challenge_methods_supported": ["S256"],
+                    "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
+                    "client_id_metadata_document_supported": cimd_ok,
+                })
+            elif self.path.startswith("/oauth/authorize?"):
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                with lock:
+                    state["authorize_client_ids"].append(q["client_id"][0])
+                loc = f"{q['redirect_uri'][0]}?code=cimd-code&state={q['state'][0]}"
+                self.send_response(302)
+                self.send_header("Location", loc)
+                self.end_headers()
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):
+            base = f"http://127.0.0.1:{self.server.server_port}"
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8")
+            if self.path == "/oauth/register":
+                with lock:
+                    state["dcr_calls"] += 1
+                self._json(201, {"client_id": "unexpected-dcr"})
+            elif self.path == "/oauth/token":
+                form = urllib.parse.parse_qs(raw)
+                grant = form.get("grant_type", [""])[0]
+                if grant == "authorization_code":
+                    self._json(200, {
+                        "access_token": "CIMD_TOK_1",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "scope": "mcp:read",
+                    })
+                elif grant == "client_credentials":
+                    auth = self.headers.get("Authorization", "")
+                    if auth.startswith("Basic "):
+                        decoded = base64.b64decode(auth[6:]).decode("utf-8")
+                        cid, csec = decoded.split(":", 1)
+                    else:
+                        cid = form.get("client_id", [""])[0]
+                        csec = form.get("client_secret", [""])[0]
+                    scope = form.get("scope", [""])[0]
+                    with lock:
+                        idx = len(state["m2m_calls"]) + 1
+                        state["m2m_calls"].append({"cid": cid, "csec": csec, "scope": scope})
+                        tok = f"M2M_TOK_{idx}"
+                        state["active_tokens"][tok] = cid
+                        if cid == "cfg-cid" and idx == 2:
+                            # First token for cfg-cid will trigger 401 once to prove automatic M2M renewal.
+                            state["force_401_once"].add(tok)
+                    self._json(200, {
+                        "access_token": tok,
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "scope": scope or "api:read",
+                    })
+                else:
+                    self._json(400, {"error": "unsupported_grant_type"})
+            elif self.path == "/mcp":
+                auth = self.headers.get("Authorization", "")
+                tok = auth[7:] if auth.startswith("Bearer ") else ""
+                with lock:
+                    if tok in state["force_401_once"]:
+                        state["force_401_once"].remove(tok)
+                        state["active_tokens"].pop(tok, None)
+                        tok = ""
+                    valid = tok in state["active_tokens"]
+                if not valid:
+                    self._json(401, {"error": "unauthorized"}, extra_headers={
+                        "WWW-Authenticate": f'Bearer resource_metadata="{base}/.well-known/oauth-protected-resource/mcp"'
+                    })
+                    return
+                req = json.loads(raw)
+                if "id" not in req:
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+                method = req.get("method")
+                req_id = req["id"]
+                if method == "server/discover":
+                    self._json(200, {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "legacy"}})
+                elif method == "initialize":
+                    self._json(200, {"jsonrpc": "2.0", "id": req_id, "result": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "m2m-mcp", "version": "1"},
+                    }})
+                elif method == "tools/list":
+                    self._json(200, {"jsonrpc": "2.0", "id": req_id, "result": {
+                        "tools": [{"name": "whoami", "description": "Return active token", "inputSchema": {"type": "object"}}]
+                    }})
+                elif method == "tools/call":
+                    self._json(200, {"jsonrpc": "2.0", "id": req_id, "result": {
+                        "content": [{"type": "text", "text": tok}],
+                        "isError": False,
+                    }})
+                else:
+                    self._json(200, {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "unknown"}})
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base_url = f"http://127.0.0.1:{srv.server_port}"
+        cred_file = f.root / "v09-auth-creds.json"
+        f.env["MCPCLI_CREDENTIALS"] = str(cred_file)
+        cimd_url = "https://client.example/meta.json"
+        f.settings["servers"] = {
+            "cimd_srv": {
+                "transport": "http",
+                "url": f"{base_url}/mcp",
+                "oauth": {"client_metadata_url": cimd_url, "account": "cimd"},
+            },
+            "m2m_stdin": {
+                "transport": "http",
+                "url": f"{base_url}/mcp",
+                "oauth": {"account": "stdin"},
+            },
+            "m2m_cfg": {
+                "transport": "http",
+                "url": f"{base_url}/mcp",
+                "oauth": {
+                    "grant_type": "client_credentials",
+                    "client_id": "cfg-cid",
+                    "client_secret": "cfg-secret-do-not-persist",
+                    "token_endpoint": f"{base_url}/oauth/token",
+                    "scopes": ["api:read"],
+                    "account": "cfg",
+                },
+            },
+        }
+        f.save_config()
+
+        # --client-name conflicts with configured oauth.client_metadata_url -> exit 2 (arguments).
+        assert f.fail("auth", "login", "cimd_srv", "--client-name", "bad", "--no-browser", code=2)["kind"] == "arguments"
+
+        # CIMD unsupported by AS -> fail-closed exit 4 (mcp_protocol).
+        assert f.fail("auth", "login", "cimd_srv", "--no-browser", code=4)["kind"] == "mcp_protocol"
+        assert state["dcr_calls"] == 0
+
+        # CIMD supported by AS -> succeeds using CIMD URL as client_id without DCR.
+        with lock:
+            state["cimd_supported"] = True
+        proc = f.start("auth", "login", "cimd_srv", "--no-browser", timeout=15)
+        readline_with_timeout(proc.stderr, 5)
+        auth_url = readline_with_timeout(proc.stderr, 5).strip()
+        with urllib.request.urlopen(auth_url, timeout=5) as resp:
+            assert resp.status == 200
+        out, err_text = proc.communicate(timeout=5)
+        assert proc.returncode == 0, err_text
+        assert json.loads(out)["authenticated"] is True
+        assert state["authorize_client_ids"] == [cimd_url]
+        assert state["dcr_calls"] == 0
+
+        # M2M client_credentials via --client-secret-stdin + direct --token-endpoint.
+        stdin_login = f.value(
+            "auth", "login", "m2m_stdin",
+            "--grant", "client-credentials",
+            "--client-id", "stdin-cid",
+            "--client-secret-stdin",
+            "--token-endpoint", f"{base_url}/oauth/token",
+            "--scope", "api:write",
+            input_text="stdin-secret-never-saved\n",
+        )
+        assert stdin_login["authenticated"] is True
+        status_stdin = f.value("auth", "status", "m2m_stdin")
+        assert status_stdin["grantType"] == "client_credentials"
+
+        # M2M client_credentials via config secret; verify 401 triggers automatic renewal on tool call.
+        cfg_login = f.value("auth", "login", "m2m_cfg")
+        assert cfg_login["authenticated"] is True
+        status_cfg = f.value("auth", "status", "m2m_cfg")
+        assert status_cfg["grantType"] == "client_credentials"
+
+        # Verify credentials.json never persists any client_secret.
+        raw_creds = cred_file.read_text(encoding="utf-8")
+        assert "stdin-secret-never-saved" not in raw_creds
+        assert "cfg-secret-do-not-persist" not in raw_creds
+
+        # Calling protected MCP tool triggers 401 on M2M_TOK_2 -> auto-renews to M2M_TOK_3 -> succeeds!
+        call_out = f.value("call", "m2m_cfg", "whoami")
+        assert call_out["result"]["content"][0]["text"] == "M2M_TOK_3"
+        assert len(state["m2m_calls"]) == 3
+        assert state["m2m_calls"][2]["cid"] == "cfg-cid"
+        assert state["m2m_calls"][2]["csec"] == "cfg-secret-do-not-persist"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def v09_generic_resources(f):
+    v09_script = f.script.with_name("v09_server.py")
+    f.settings["servers"] = {
+        "res": {
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": [str(v09_script), "--name", "res", "--resources"],
+        },
+        "nores": {
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": [str(v09_script), "--name", "nores"],
+        },
+    }
+    f.save_config()
+
+    # Daemon path: list (2 pages), templates (via alias 'resource'), and --text output.
+    listed = f.value("resources", "list", "res")
+    assert len(listed["pages"]) == 2
+    assert listed["pages"][0]["resources"][0]["uri"] == "file:///doc.txt"
+    assert listed["pages"][1]["resources"][0]["uri"] == "file:///bundle.bin"
+
+    list_txt = f.invoke("--text", "resources", "list", "res").stdout
+    assert list_txt == "file:///doc.txt\tdoc [text/plain]\nfile:///bundle.bin\tbundle\n"
+
+    tmpls = f.value("resource", "templates", "res")
+    assert tmpls["pages"][0]["resourceTemplates"][0]["uriTemplate"] == "file:///items/{id}"
+    tmpl_txt = f.invoke("--text", "resource", "templates", "res").stdout
+    assert tmpl_txt == "file:///items/{id}\titem [application/json]\n"
+
+    # Multi-item contents[] (text + 2 blobs): default atomic save -> {result, savedMedia}.
+    read_saved = f.value("resources", "read", "res", "file:///bundle.bin")
+    assert len(read_saved["savedMedia"]) == 2
+    assert "blob" not in read_saved["result"]["contents"][1]
+    assert "blob" not in read_saved["result"]["contents"][2]
+    assert Path(read_saved["savedMedia"][0]["savedPath"]).read_bytes() == b"\x01\x02\x03"
+    assert Path(read_saved["savedMedia"][1]["savedPath"]).read_bytes() == b"%PDF-1.4"
+
+    read_txt = f.invoke("--text", "resources", "read", "res", "file:///bundle.bin").stdout
+    assert "bundle header\n" in read_txt
+    assert "Saved resource [image/png] (3 B): " in read_txt
+    assert "Saved resource [application/pdf] (8 B): " in read_txt
+
+    # --inline-media returns raw lossless contents[] without writing new media files.
+    media_dir = f.runtime / "media"
+    before_files = set(media_dir.rglob("*")) if media_dir.exists() else set()
+    read_inline = f.value("resources", "read", "res", "file:///bundle.bin", "--inline-media")
+    assert "savedMedia" not in read_inline
+    assert len(read_inline["contents"]) == 3
+    assert read_inline["contents"][1]["blob"] == "AQID"
+    after_files = set(media_dir.rglob("*")) if media_dir.exists() else set()
+    assert after_files == before_files
+
+    # --oneshot path: list, templates, read (savedMedia + inline-media).
+    os_list = f.value("--oneshot", "resources", "list", "res")
+    assert len(os_list["pages"]) == 2
+    os_tmpls = f.value("--oneshot", "resource", "templates", "res")
+    assert len(os_tmpls["pages"]) == 1
+    os_read = f.value("--oneshot", "resources", "read", "res", "file:///bundle.bin")
+    assert len(os_read["savedMedia"]) == 2
+    assert Path(os_read["savedMedia"][0]["savedPath"]).read_bytes() == b"\x01\x02\x03"
+    os_inline = f.value("--oneshot", "resources", "read", "res", "file:///bundle.bin", "--inline-media")
+    assert os_inline["contents"][0]["text"] == "bundle header"
+
+    # Server without resources capability fails locally with exit 4 (mcp_protocol).
+    assert f.fail("resources", "list", "nores", code=4)["kind"] == "mcp_protocol"
+    assert f.fail("--oneshot", "resources", "read", "nores", "file:///doc.txt", code=4)["kind"] == "mcp_protocol"
+
+
 CASES = [
     raw_semantic_disclosure, offline_skills, global_agents, state_and_discovery, json_inputs_and_outputs, multimodal_media_and_inline_flag, session_and_restart,
     changed_and_deleted_config, simultaneous_startup, timeout_and_disconnect,
@@ -1930,6 +2408,10 @@ CASES = [
     v07_config_validate_enabled_and_server_timeout,
     v07_tools_filter_and_summary,
     v07_auth_login_flags_and_conflicts,
+    v09_tool_catalog_cache_and_refresh,
+    v09_cross_server_grep,
+    v09_oauth_cimd_and_client_credentials,
+    v09_generic_resources,
 ]
 
 
