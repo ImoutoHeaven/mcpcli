@@ -2,6 +2,7 @@ use super::challenge::{
     BearerChallenge, canonical_resource_url, parse_www_authenticate, validate_mcp_server_url,
 };
 use crate::{
+    config::OAuthGrantType,
     discovery::safe_text,
     ipc::Failure,
     oauth_url::{
@@ -274,7 +275,8 @@ pub(super) struct ProtectedResourceMetadata {
 pub(super) struct AuthorizationServerMetadata {
     #[serde(default)]
     pub(super) issuer: Option<String>,
-    pub(super) authorization_endpoint: String,
+    #[serde(default)]
+    pub(super) authorization_endpoint: Option<String>,
     pub(super) token_endpoint: String,
     #[serde(default)]
     pub(super) registration_endpoint: Option<String>,
@@ -284,6 +286,8 @@ pub(super) struct AuthorizationServerMetadata {
     pub(super) code_challenge_methods_supported: Vec<String>,
     #[serde(default)]
     pub(super) token_endpoint_auth_methods_supported: Option<Vec<String>>,
+    #[serde(default)]
+    pub(super) client_id_metadata_document_supported: bool,
 }
 
 #[derive(Deserialize)]
@@ -477,6 +481,7 @@ pub(super) async fn discover_authorization_server(
     issuer_url: &reqwest::Url,
     canonical_issuer: &str,
     allow_loopback: bool,
+    grant_type: OAuthGrantType,
     deadline: Instant,
 ) -> Result<AuthorizationServerMetadata> {
     let candidates = authorization_server_metadata_urls(issuer_url);
@@ -541,7 +546,7 @@ pub(super) async fn discover_authorization_server(
                 .into());
             }
         }
-        validate_authorization_server_endpoints(&meta, allow_loopback)?;
+        validate_authorization_server_endpoints(&meta, allow_loopback, grant_type)?;
         return Ok(meta);
     }
     let detail = match last_status {
@@ -559,31 +564,42 @@ pub(super) async fn discover_authorization_server(
 fn validate_authorization_server_endpoints(
     meta: &AuthorizationServerMetadata,
     allow_loopback: bool,
+    grant_type: OAuthGrantType,
 ) -> Result<()> {
-    if !meta
-        .code_challenge_methods_supported
-        .iter()
-        .any(|m| m == "S256")
-    {
-        return Err(Failure::new(
-            4,
-            "mcp_protocol",
-            "authorization server does not support PKCE S256",
-        )
-        .into());
+    if grant_type == OAuthGrantType::AuthorizationCode {
+        if !meta
+            .code_challenge_methods_supported
+            .iter()
+            .any(|m| m == "S256")
+        {
+            return Err(Failure::new(
+                4,
+                "mcp_protocol",
+                "authorization server does not support PKCE S256",
+            )
+            .into());
+        }
+        let auth_ep = meta
+            .authorization_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                Failure::new(
+                    4,
+                    "mcp_protocol",
+                    "authorization server metadata document is missing authorization_endpoint",
+                )
+            })?;
+        validate_oauth_endpoint_url(auth_ep, "authorization_endpoint", allow_loopback)
+            .map_err(|e| Failure::new(4, "mcp_protocol", e.to_string()))?;
+        if let Some(ref reg) = meta.registration_endpoint {
+            validate_oauth_endpoint_url(reg, "registration_endpoint", allow_loopback)
+                .map_err(|e| Failure::new(4, "mcp_protocol", e.to_string()))?;
+        }
     }
-    validate_oauth_endpoint_url(
-        &meta.authorization_endpoint,
-        "authorization_endpoint",
-        allow_loopback,
-    )
-    .map_err(|e| Failure::new(4, "mcp_protocol", e.to_string()))?;
     validate_oauth_endpoint_url(&meta.token_endpoint, "token_endpoint", allow_loopback)
         .map_err(|e| Failure::new(4, "mcp_protocol", e.to_string()))?;
-    if let Some(ref reg) = meta.registration_endpoint {
-        validate_oauth_endpoint_url(reg, "registration_endpoint", allow_loopback)
-            .map_err(|e| Failure::new(4, "mcp_protocol", e.to_string()))?;
-    }
     if let Some(ref rev) = meta.revocation_endpoint {
         validate_oauth_endpoint_url(rev, "revocation_endpoint", allow_loopback)
             .map_err(|e| Failure::new(4, "mcp_protocol", e.to_string()))?;
@@ -595,6 +611,7 @@ pub(super) async fn fetch_explicit_authorization_server_metadata(
     client: &reqwest::Client,
     metadata_url: &reqwest::Url,
     allow_loopback: bool,
+    grant_type: OAuthGrantType,
     deadline: Instant,
 ) -> Result<(AuthorizationServerMetadata, String)> {
     ensure_resolved_host_allowed(metadata_url, "auth_server_metadata_url", allow_loopback)
@@ -668,7 +685,7 @@ pub(super) async fn fetch_explicit_authorization_server_metadata(
             format!("invalid authorization server issuer: {e}"),
         )
     })?;
-    validate_authorization_server_endpoints(&meta, allow_loopback)?;
+    validate_authorization_server_endpoints(&meta, allow_loopback, grant_type)?;
     Ok((meta, canonical_issuer))
 }
 
@@ -744,4 +761,150 @@ pub(super) async fn register_public_client(
         .into());
     }
     Ok(reg.client_id)
+}
+
+pub(super) fn canonical_origin(url: &reqwest::Url) -> Result<String> {
+    let host = url.host_str().context("URL is missing host")?;
+    Ok(match url.port() {
+        Some(port) => format!("{}://{host}:{port}", url.scheme()),
+        None => format!("{}://{host}", url.scheme()),
+    })
+}
+
+pub(super) async fn discover_as_metadata(
+    oauth_client: &reqwest::Client,
+    server_url: &reqwest::Url,
+    canonical_server_resource: &str,
+    auth_server_metadata_url: Option<&str>,
+    allow_loopback: bool,
+    grant_type: OAuthGrantType,
+    deadline: Instant,
+) -> Result<(AuthorizationServerMetadata, String, String, BearerChallenge)> {
+    if let Some(meta_raw) = auth_server_metadata_url {
+        let meta_url =
+            validate_oauth_endpoint_url(meta_raw, "auth_server_metadata_url", allow_loopback)
+                .map_err(|e| Failure::new(2, "configuration", e.to_string()))?;
+        let (asm, canonical_issuer) = fetch_explicit_authorization_server_metadata(
+            oauth_client,
+            &meta_url,
+            allow_loopback,
+            grant_type,
+            deadline,
+        )
+        .await?;
+        return Ok((
+            asm,
+            canonical_issuer,
+            canonical_server_resource.to_owned(),
+            BearerChallenge::default(),
+        ));
+    }
+    let connect_cap = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_secs(15));
+    let probe_client = build_oauth_http_client(server_url.as_str(), true, connect_cap)
+        .map_err(|e| Failure::new(4, "mcp_transport", e.to_string()))?;
+    let probe_budget = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_secs(10));
+    if probe_budget.is_zero() {
+        return Err(Failure::new(5, "timeout", "OAuth login timed out").into());
+    }
+    let challenge = probe_mcp_server_challenge(&probe_client, server_url, probe_budget).await?;
+    let prm_urls =
+        protected_resource_metadata_urls(server_url, challenge.resource_metadata.as_deref())
+            .map_err(|e| Failure::new(4, "mcp_protocol", e.to_string()))?;
+    let prm =
+        discover_protected_resource(oauth_client, &prm_urls, canonical_server_resource, deadline)
+            .await?;
+    let issuer_raw = &prm.authorization_servers[0];
+    let issuer_url =
+        validate_oauth_endpoint_url(issuer_raw, "authorization server issuer", allow_loopback)
+            .map_err(|e| Failure::new(4, "mcp_protocol", e.to_string()))?;
+    let canonical_issuer = canonical_resource_url(issuer_raw)
+        .map_err(|e| Failure::new(4, "mcp_protocol", e.to_string()))?;
+    let asm = discover_authorization_server(
+        oauth_client,
+        &issuer_url,
+        &canonical_issuer,
+        allow_loopback,
+        grant_type,
+        deadline,
+    )
+    .await?;
+    Ok((asm, canonical_issuer, prm.resource, challenge))
+}
+
+pub(super) async fn exchange_token_request(
+    oauth_client: &reqwest::Client,
+    token_url: reqwest::Url,
+    mut form_pairs: Vec<(&str, &str)>,
+    client_id: &str,
+    client_secret: Option<&str>,
+    token_auth_method: &str,
+    deadline: Instant,
+) -> Result<TokenEndpointResponse> {
+    let exchange_rem = deadline.saturating_duration_since(Instant::now());
+    if exchange_rem.is_zero() {
+        return Err(Failure::new(5, "timeout", "OAuth token exchange timed out").into());
+    }
+    let token_req = apply_client_auth(
+        oauth_client
+            .post(token_url)
+            .header(
+                http::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .header(http::header::ACCEPT, "application/json"),
+        &mut form_pairs,
+        client_id,
+        client_secret,
+        Some(token_auth_method),
+    )
+    .map_err(|e| Failure::new(4, "mcp_protocol", e.to_string()))?;
+    let form = encode_form(&form_pairs);
+    let token_resp = timeout(exchange_rem, token_req.body(form).send())
+        .await
+        .map_err(|_| Failure::new(5, "timeout", "OAuth token exchange timed out"))?
+        .map_err(|e| {
+            Failure::new(
+                4,
+                "mcp_transport",
+                format!("OAuth token exchange failed: {}", e.without_url()),
+            )
+        })?;
+    if !token_resp.status().is_success() {
+        return Err(Failure::new(
+            4,
+            "mcp_protocol",
+            format!(
+                "OAuth token exchange failed with HTTP {}",
+                token_resp.status().as_u16()
+            ),
+        )
+        .into());
+    }
+    let token_json = read_bounded_json(token_resp)
+        .await
+        .map_err(|e| Failure::new(4, "mcp_protocol", format!("{e:#}")))?;
+    let parsed_tok: TokenEndpointResponse = serde_json::from_value(token_json).map_err(|_| {
+        Failure::new(
+            4,
+            "mcp_protocol",
+            "OAuth token endpoint returned invalid token fields",
+        )
+    })?;
+    if let Some(ref tt) = parsed_tok.token_type
+        && !tt.eq_ignore_ascii_case("bearer")
+    {
+        return Err(Failure::new(
+            4,
+            "mcp_protocol",
+            format!("unsupported OAuth token_type {}", safe_text(tt)),
+        )
+        .into());
+    }
+    validate_bearer_token_string(&parsed_tok.access_token)
+        .map_err(|e| Failure::new(4, "mcp_protocol", e.to_string()))?;
+    Ok(parsed_tok)
 }

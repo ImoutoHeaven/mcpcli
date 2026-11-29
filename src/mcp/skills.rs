@@ -4,8 +4,8 @@ use std::{collections::HashSet, time::Duration};
 
 use rmcp::model::{
     ErrorCode, GetSkillRequestParams, PaginatedRequestParams, ProtocolVersion,
-    ReadResourceDirectoryRequestParams, ReadResourceRequestParams, ServerPeerInfo, Skill,
-    SkillResource, SkillResources, skill_name_from_uri,
+    ReadResourceDirectoryRequestParams, ServerPeerInfo, Skill, SkillResource, SkillResources,
+    skill_name_from_uri,
 };
 use serde_json::{Map, Value};
 use tokio::time::{Instant, timeout};
@@ -13,7 +13,8 @@ use tokio::time::{Instant, timeout};
 use super::{
     connection::McpConnection,
     ingress::{busy_capture, observed_result, service_failure},
-    types::{McpOpError as Failure, routing_header_payload_bound},
+    resources::read_resource_raw,
+    types::McpOpError as Failure,
 };
 use crate::{
     budget::{ByteLease, Leased, format_bytes},
@@ -470,104 +471,33 @@ async fn read_resource_single(
     uri: &str,
     deadline: Instant,
 ) -> std::result::Result<(Value, ByteLease), Failure> {
-    let budget = remaining_budget(deadline, "Remote skill resource read")?;
-    let copies = if conn.http { 2 } else { 1 };
-    let header_bytes = if conn.http {
-        routing_header_payload_bound(uri)
-    } else {
-        0
+    let (mut raw, lease) = read_resource_raw(conn, uri, deadline).await?;
+    let Some(contents) = raw.get_mut("contents").and_then(Value::as_array_mut) else {
+        return Err(Failure::new(
+            4,
+            "mcp_protocol",
+            "resources/read response is missing 'contents' array",
+        ));
     };
-    let _param_lease = conn
-        .limits
-        .budget
-        .try_acquire(
-            uri.len()
-                .saturating_mul(copies)
-                .saturating_add(header_bytes.saturating_mul(5)),
-        )
-        .ok_or_else(|| {
-            Failure::new(
-                1,
-                "memory_limit_exceeded",
-                "Resource URI and routing headers exceed the active memory limit",
-            )
-        })?;
-    if conn.termination.is_terminated() {
-        conn.abort_service();
-        let err = conn
-            .attach_stderr_tail(conn.termination.failure(false))
-            .await;
-        return Err(Failure::from_error(err, false));
+    if contents.len() != 1 {
+        return Err(Failure::new(
+            4,
+            "mcp_protocol",
+            format!(
+                "resources/read returned {} content items; expected exactly 1",
+                contents.len()
+            ),
+        ));
     }
-    conn.termination.clear_transient();
-    let _capture = conn
-        .ingress
-        .capture()
-        .ok_or_else(|| Failure::from_error(busy_capture(), false))?;
-
-    let read = async {
-        let fut = conn
-            .peer
-            .read_resource_once(ReadResourceRequestParams::new(uri.to_owned()));
-        let res = tokio::select! {
-            biased;
-            () = conn.termination.cancelled() => {
-                conn.abort_service();
-                return Err(Failure::from_error(conn.termination.failure(false), false));
-            }
-            res = fut => res.map_err(|e| {
-                Failure::from_error(
-                    service_failure(e, false, &conn.ingress, &conn.termination),
-                    false,
-                )
-            })?,
-        };
-        if !matches!(res, rmcp::model::ReadResourceResponse::Complete(_)) {
-            return Err(Failure::new(
-                4,
-                "mcp_protocol",
-                "Remote skill resource requires unsupported interactive input",
-            ));
-        }
-        let (_, mut raw, lease) =
-            observed_result(conn.ingress.take(), Some("resources/read"), false)
-                .map_err(|e| Failure::from_error(e, false))?;
-        let Some(contents) = raw.get_mut("contents").and_then(Value::as_array_mut) else {
-            return Err(Failure::new(
-                4,
-                "mcp_protocol",
-                "resources/read response is missing 'contents' array",
-            ));
-        };
-        if contents.len() != 1 {
-            return Err(Failure::new(
-                4,
-                "mcp_protocol",
-                format!(
-                    "resources/read returned {} content items; expected exactly 1",
-                    contents.len()
-                ),
-            ));
-        }
-        let item = contents.remove(0);
-        if item.get("uri").and_then(Value::as_str) != Some(uri) {
-            return Err(Failure::new(
-                4,
-                "skill_integrity",
-                format!("resources/read returned mismatched URI for {uri:?}"),
-            ));
-        }
-        Ok((item, lease))
-    };
-
-    match timeout(budget, read).await {
-        Ok(res) => res,
-        Err(_) => Err(Failure::new(
-            5,
-            "timeout",
-            "Remote skill resource read timed out",
-        )),
+    let item = contents.remove(0);
+    if item.get("uri").and_then(Value::as_str) != Some(uri) {
+        return Err(Failure::new(
+            4,
+            "skill_integrity",
+            format!("resources/read returned mismatched URI for {uri:?}"),
+        ));
     }
+    Ok((item, lease))
 }
 
 async fn walk_directory(
@@ -1316,6 +1246,7 @@ mod tests {
         let service = rmcp::service::serve_directly(
             Handler {
                 tools_changed: tools_changed.clone(),
+                tool_cache: Default::default(),
             },
             EventNotificationTransport::new(
                 ChildTransport::from_parts(
@@ -1347,6 +1278,7 @@ mod tests {
             closing: None,
             cleanup: CleanupState::default(),
             tools_changed,
+            tool_cache: Default::default(),
             http: false,
         };
         (connection, tokio::io::BufReader::new(server))

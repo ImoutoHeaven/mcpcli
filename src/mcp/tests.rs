@@ -227,6 +227,7 @@ mod stdio_transport_tests {
             let service = rmcp::service::serve_directly(
                 Handler {
                     tools_changed: tools_changed.clone(),
+                    tool_cache: Default::default(),
                 },
                 EventNotificationTransport::new(
                     ChildTransport::from_parts(
@@ -258,6 +259,7 @@ mod stdio_transport_tests {
                 closing: None,
                 cleanup: CleanupState::default(),
                 tools_changed,
+                tool_cache: Default::default(),
                 http: false,
             };
             let mut server = BufReader::new(server);
@@ -1226,6 +1228,7 @@ mod rpc_fidelity_tests {
         }
         let handler = Handler {
             tools_changed: Arc::new(AtomicBool::new(false)),
+            tool_cache: Default::default(),
         };
         let mut service = rmcp::service::serve_directly(handler.clone(), Idle, None);
         for method in ["ping".to_owned(), "local/".to_owned() + &"x".repeat(4096)] {
@@ -1366,6 +1369,7 @@ mod event_lifecycle_tests {
             let service = rmcp::service::serve_directly(
                 Handler {
                     tools_changed: Arc::new(AtomicBool::new(false)),
+                    tool_cache: Default::default(),
                 },
                 EventNotificationTransport::new(
                     Wire {
@@ -2010,6 +2014,7 @@ for line in sys.stdin:
     fn handler_declares_events_and_tasks_and_strips_for_legacy_initialize() {
         let handler = Handler {
             tools_changed: Arc::new(AtomicBool::new(false)),
+            tool_cache: Default::default(),
         };
         let info = handler.get_info();
         assert!(info.capabilities.elicitation.is_none());
@@ -2026,7 +2031,8 @@ for line in sys.stdin:
                 "capabilities": {
                     "extensions": {
                         "io.modelcontextprotocol/events": {},
-                        "io.modelcontextprotocol/tasks": {}
+                        "io.modelcontextprotocol/tasks": {},
+                        "io.modelcontextprotocol/oauth-client-credentials": {}
                     }
                 },
                 "clientInfo": {"name": "mcpcli", "version": "0.7.0"}
@@ -2041,6 +2047,38 @@ for line in sys.stdin:
             panic!("expected initialize");
         };
         assert!(init.params.capabilities.extensions.is_none());
+
+        let mut modern_init: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2026-07-28",
+                "capabilities": {
+                    "extensions": {
+                        "io.modelcontextprotocol/oauth-client-credentials": {}
+                    }
+                },
+                "clientInfo": {"name": "mcpcli", "version": "0.9.0"}
+            }
+        }))
+        .unwrap();
+        strip_modern_extensions_for_legacy_initialize(&mut modern_init);
+        let ClientJsonRpcMessage::Request(modern_req) = &modern_init else {
+            panic!("expected request");
+        };
+        let ClientRequest::InitializeRequest(modern_init_req) = &modern_req.request else {
+            panic!("expected initialize");
+        };
+        assert!(
+            modern_init_req
+                .params
+                .capabilities
+                .extensions
+                .as_ref()
+                .expect("modern extensions")
+                .contains_key(OAUTH_CLIENT_CREDENTIALS_EXTENSION_ID)
+        );
 
         assert!(is_standard_notification("notifications/tasks"));
         for method in [
@@ -2161,6 +2199,7 @@ for line in sys.stdin:
                 &args,
                 CallOptions {
                     expected_schema: Some(&mismatch),
+                    ..Default::default()
                 },
                 budgets,
                 &dispatched,

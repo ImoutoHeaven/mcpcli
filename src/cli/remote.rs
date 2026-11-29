@@ -188,6 +188,7 @@ async fn remote_inner(
                                 arguments,
                                 CallOptions {
                                     expected_schema: expected_schema.as_ref(),
+                                    ..Default::default()
                                 },
                                 budgets,
                                 uncertain,
@@ -1074,6 +1075,7 @@ pub(super) async fn run_online(
                     account: oauth.as_ref().and_then(|o| o.account.as_deref()),
                     no_browser: *no_browser,
                     budget,
+                    ..Default::default()
                 })
                 .await?;
                 notify_daemon_reset(cli, loaded, server, deadline).await;

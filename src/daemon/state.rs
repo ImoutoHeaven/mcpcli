@@ -57,6 +57,15 @@ impl ServerState {
     pub(super) fn mark_lost(&mut self) {
         self.lost = true;
         self.streams_cancel.cancel();
+        if let Some(connection) = &self.connection {
+            connection.clear_tool_cache();
+        }
+    }
+
+    pub(super) fn evict_expired_tool_cache(&self) {
+        if let Some(connection) = &self.connection {
+            connection.evict_expired_tool_cache();
+        }
     }
 
     pub(super) async fn session_lost(&mut self, server: &str) -> Failure {
@@ -210,18 +219,21 @@ impl App {
                     json!({"state": "disabled", "calls": 0})
                 } else {
                     match state.try_lock() {
-                        Ok(state) => json!({
-                            "state": if state.lost {
-                                "lost"
-                            } else {
-                                match &state.connection {
-                                    Some(c) if c.is_closed() => "lost",
-                                    Some(_) => "connected",
-                                    None => "lazy",
-                                }
-                            },
-                            "calls": state.calls
-                        }),
+                        Ok(state) => {
+                            state.evict_expired_tool_cache();
+                            json!({
+                                "state": if state.lost {
+                                    "lost"
+                                } else {
+                                    match &state.connection {
+                                        Some(c) if c.is_closed() => "lost",
+                                        Some(_) => "connected",
+                                        None => "lazy",
+                                    }
+                                },
+                                "calls": state.calls
+                            })
+                        }
                         Err(_) => json!({"state": "busy"}),
                     }
                 };
@@ -254,6 +266,7 @@ impl App {
             Failure::new(2, "unknown_server", format!("unknown server {server:?}"))
         })?;
         let mut state = state.lock().await;
+        state.evict_expired_tool_cache();
         if Instant::now() >= deadline {
             return Err(Failure::new(
                 5,
@@ -308,5 +321,83 @@ impl App {
                 state.mark_lost();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ServerConfig;
+
+    #[tokio::test]
+    async fn mark_lost_clears_tool_cache_and_releases_byte_lease() {
+        let python = std::env::var("MCPCLI_TEST_PYTHON")
+            .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("mark_lost_server.py");
+        std::fs::write(
+            &script,
+            r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    i = msg.get("id")
+    if m == "server/discover":
+        out = {"jsonrpc": "2.0", "id": i, "error": {"code": -32601, "message": "no"}}
+    elif m == "initialize":
+        out = {"jsonrpc": "2.0", "id": i, "result": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "s", "version": "1"}}}
+    elif m == "tools/list":
+        out = {"jsonrpc": "2.0", "id": i, "result": {"tools": [{"name": "ping", "description": "x" * 2048, "inputSchema": {"type": "object"}}]}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(out) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+        let budget = ByteBudget::new(256 * 1024);
+        let cfg = ServerConfig::Stdio {
+            command: python,
+            args: vec![script.display().to_string()],
+            env: BTreeMap::new(),
+            cwd: None,
+            description: None,
+            enabled: true,
+            timeout: None,
+        };
+        let limits = McpLimits {
+            budget: budget.clone(),
+            ..McpLimits::default()
+        };
+        let conn = McpConnection::connect_with_limits(&cfg, Duration::from_secs(5), limits)
+            .await
+            .unwrap();
+        let baseline = budget.used();
+        let tools = conn.list_tools(Duration::from_secs(5)).await.unwrap();
+        drop(tools);
+        let cached_used = budget.used();
+        assert!(
+            cached_used > baseline + 1024,
+            "expected cached tool catalog to retain a ByteLease (baseline={baseline}, cached={cached_used})"
+        );
+
+        let mut state = ServerState {
+            connection: Some(conn),
+            ..ServerState::default()
+        };
+        state.mark_lost();
+        assert!(state.lost);
+        assert!(state.connection.is_some());
+        assert_eq!(
+            budget.used(),
+            baseline,
+            "mark_lost() must release the cached tool catalog ByteLease"
+        );
+        state.connection.as_mut().unwrap().close().await.unwrap();
+        drop(state);
+        assert_eq!(budget.used(), 0);
     }
 }

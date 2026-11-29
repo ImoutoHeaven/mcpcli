@@ -538,6 +538,7 @@ impl App {
                 }
             }
         };
+        state.evict_expired_tool_cache();
         let _call_cancel_reg;
         let call_cancel = if operation.is_call() || operation.uses_dual_clock() {
             let base_token = client_cancel
@@ -747,6 +748,7 @@ impl App {
                         arguments,
                         CallOptions {
                             expected_schema: expected_schema.as_ref(),
+                            ..Default::default()
                         },
                         budgets,
                         dispatched,
@@ -960,5 +962,152 @@ impl App {
             }
             _ => unreachable!(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::budget::ByteBudget;
+    use crate::config::LoadedConfig;
+    use crate::daemon::state::{DaemonOptions, ServerState};
+    use crate::mcp::McpLimits;
+    use crate::runtime::{Paths, State};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::{Mutex, Semaphore};
+
+    #[tokio::test]
+    async fn execute_evicts_expired_tool_cache_on_server_state_access() {
+        let python = std::env::var("MCPCLI_TEST_PYTHON")
+            .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("evict_on_execute.py");
+        std::fs::write(
+            &script,
+            r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    i = msg.get("id")
+    if m == "server/discover":
+        out = {"jsonrpc": "2.0", "id": i, "error": {"code": -32601, "message": "no"}}
+    elif m == "initialize":
+        out = {"jsonrpc": "2.0", "id": i, "result": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "s", "version": "1"}}}
+    elif m == "tools/list":
+        out = {"jsonrpc": "2.0", "id": i, "result": {"tools": [{"name": "ping", "description": "x" * 2048, "inputSchema": {"type": "object"}}]}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(out) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let cfg_path = temp.path().join("mcpcli.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_vec(&json!({
+                "servers": {
+                    "srv": {
+                        "transport": "stdio",
+                        "command": python,
+                        "args": [script.display().to_string()]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let config = LoadedConfig::load(&cfg_path).unwrap();
+        let paths =
+            Paths::with_root(config.path.clone(), "evict-test", &temp.path().join("run")).unwrap();
+
+        let budget = ByteBudget::new(256 * 1024);
+        let limits = McpLimits {
+            budget: budget.clone(),
+            ..McpLimits::default()
+        };
+        let conn = McpConnection::connect_with_limits(
+            &config.config.servers["srv"],
+            Duration::from_secs(5),
+            limits.clone(),
+        )
+        .await
+        .unwrap();
+        let baseline = budget.used();
+        let tools = conn.list_tools(Duration::from_secs(5)).await.unwrap();
+        drop(tools);
+        let cached_used = budget.used();
+        assert!(cached_used > baseline + 1024);
+
+        let app = App {
+            paths,
+            config,
+            state: State::fresh(),
+            options: DaemonOptions {
+                budget: budget.clone(),
+                mcp_limits: limits,
+                ..DaemonOptions::default()
+            },
+            servers: BTreeMap::from([(
+                "srv".to_owned(),
+                Arc::new(Mutex::new(ServerState {
+                    connection: Some(conn),
+                    conn_id: 1,
+                    ..ServerState::default()
+                })),
+            )]),
+            call_cancels: BTreeMap::from([("srv".to_owned(), Default::default())]),
+            work: Semaphore::new(4),
+            event_streams: Semaphore::new(4),
+            task_waiters: Arc::new(Semaphore::new(4)),
+            shutdown: CancellationToken::new(),
+        };
+
+        // Advance paused Tokio clock past TTL (60s), then access ServerState via App::execute().
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let dispatched = AtomicBool::new(false);
+        let polling = AtomicBool::new(false);
+        let deadlines = ExecuteDeadlines {
+            pre_dispatch: Instant::now() + Duration::from_secs(5),
+            call_idle: Duration::from_secs(5),
+            call_hard: None,
+        };
+        let mut conn_permit = None;
+        let (_, lease, _) = app
+            .execute(
+                &Operation::Server {
+                    server: "srv".into(),
+                },
+                ExecuteContext {
+                    deadlines,
+                    dispatched: &dispatched,
+                    client_cancel: None,
+                    polling_started: &polling,
+                    grace_notify: None,
+                },
+                &mut conn_permit,
+            )
+            .await
+            .unwrap();
+        drop(lease);
+        assert_eq!(
+            budget.used(),
+            baseline,
+            "App::execute() must evict expired tool cache entries on ServerState access"
+        );
+
+        tokio::time::resume();
+        let mut guard = app.servers["srv"].lock().await;
+        guard.connection.as_mut().unwrap().close().await.unwrap();
+        drop(guard);
+        drop(app);
+        assert_eq!(budget.used(), 0);
     }
 }

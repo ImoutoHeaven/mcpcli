@@ -44,6 +44,10 @@ pub fn mcp_error(error: anyhow::Error, calling: bool) -> Failure {
 }
 
 pub fn mcp_error_for_server(error: anyhow::Error, calling: bool, server: Option<&str>) -> Failure {
+    let error = match error.downcast::<McpOpError>() {
+        Ok(op) => return mcp_op_error(op, server),
+        Err(error) => error,
+    };
     if let Ok(error) = error.downcast::<McpFailure>() {
         let (code, kind) = match error.kind {
             FailureKind::Timeout => (5, "timeout"),
@@ -78,5 +82,35 @@ pub fn mcp_error_for_server(error: anyhow::Error, calling: bool, server: Option<
         failure
     } else {
         Failure::new(4, "mcp_error", "MCP operation failed").uncertain(calling)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_error_for_server_preserves_mcp_op_error() {
+        let mut op = McpOpError::new(
+            1,
+            "memory_limit_exceeded",
+            "Tool catalog copy exceeds the active memory limit",
+        );
+        op.stderr_tail = Some("child stderr".into());
+        let failure = mcp_error_for_server(op.into(), false, Some("srv"));
+        assert_eq!(failure.code, 1);
+        assert_eq!(failure.kind, "memory_limit_exceeded");
+        assert_eq!(
+            failure.message,
+            "Tool catalog copy exceeds the active memory limit"
+        );
+        assert_eq!(
+            failure
+                .data
+                .as_ref()
+                .and_then(|d| d.get("stderr_tail"))
+                .and_then(Value::as_str),
+            Some("child stderr")
+        );
     }
 }

@@ -36,6 +36,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
+    catalog::{CachedToolCatalog, ToolCatalogCache},
     events::{
         self, EVENTS_EXTENSION_ID, EventNotificationTransport, EventRouter, EventSchemaCache,
         EventStreamHandle, EventStreamReceiver, PollEventsParams, StreamEventsParams,
@@ -46,9 +47,9 @@ use super::{
     stdio::{ChildTransport, StderrCapture, attach_stderr_tail, attach_stderr_tail_and_abort},
     types::{
         CallBudgets, CallOptions, CallOutcome, CancelOnDropGuard, CleanupState, FailureKind,
-        MAX_CONNECT, McpFailure, McpLimits, McpOpError, PREFERRED_PROTOCOL_VERSIONS, TaskSeed,
-        TransportTermination, check_tasks_capability, failure, failure_with_outcome,
-        record_cleanup_failure,
+        MAX_CONNECT, McpFailure, McpLimits, McpOpError, OAUTH_CLIENT_CREDENTIALS_EXTENSION_ID,
+        PREFERRED_PROTOCOL_VERSIONS, TaskSeed, TransportTermination, check_tasks_capability,
+        failure, failure_with_outcome, record_cleanup_failure,
     },
 };
 use crate::{
@@ -62,6 +63,7 @@ const MAX_TOOL_PAGES: usize = 256;
 #[derive(Clone)]
 pub(super) struct Handler {
     pub(super) tools_changed: Arc<AtomicBool>,
+    pub(super) tool_cache: Arc<ToolCatalogCache>,
 }
 
 impl Service<RoleClient> for Handler {
@@ -69,6 +71,7 @@ impl Service<RoleClient> for Handler {
         let mut extensions = ExtensionCapabilities::new();
         extensions.insert(EVENTS_EXTENSION_ID.to_owned(), Map::new());
         extensions.insert(TASKS_EXTENSION_ID.to_owned(), Map::new());
+        extensions.insert(OAUTH_CLIENT_CREDENTIALS_EXTENSION_ID.to_owned(), Map::new());
         let mut capabilities = ClientCapabilities::default();
         capabilities.extensions = Some(extensions);
         capabilities.elicitation = None;
@@ -118,6 +121,7 @@ impl Service<RoleClient> for Handler {
             ServerNotification::ToolListChangedNotification(_)
         ) {
             self.tools_changed.store(true, Ordering::Release);
+            self.tool_cache.clear();
         }
         drop(notification);
         drop(context);
@@ -142,6 +146,7 @@ pub struct McpConnection {
     pub(super) closing: Option<CloseFuture>,
     pub(super) cleanup: CleanupState,
     pub(super) tools_changed: Arc<AtomicBool>,
+    pub(super) tool_cache: Arc<ToolCatalogCache>,
     pub(super) http: bool,
 }
 
@@ -164,6 +169,7 @@ impl McpConnection {
         limits: McpLimits,
     ) -> Result<Self> {
         let tools_changed = Arc::new(AtomicBool::new(false));
+        let tool_cache = Arc::new(ToolCatalogCache::new());
         let cleanup = CleanupState::default();
         let ingress = Ingress::default();
         let event_router = EventRouter::new(limits.budget.clone());
@@ -172,6 +178,7 @@ impl McpConnection {
         let _capture = ingress.capture().ok_or_else(busy_capture)?;
         let handler = Handler {
             tools_changed: tools_changed.clone(),
+            tool_cache: tool_cache.clone(),
         };
         let lifecycle = ClientLifecycleMode::Auto {
             preferred_versions: PREFERRED_PROTOCOL_VERSIONS.to_vec(),
@@ -388,6 +395,7 @@ impl McpConnection {
             closing: None,
             cleanup,
             tools_changed,
+            tool_cache,
             http: matches!(config, ServerConfig::Http { .. }),
         })
     }
@@ -417,6 +425,14 @@ impl McpConnection {
 
     pub fn take_tools_changed(&self) -> bool {
         self.tools_changed.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn clear_tool_cache(&self) {
+        self.tool_cache.clear();
+    }
+
+    pub fn evict_expired_tool_cache(&self) {
+        self.tool_cache.evict_if_expired(Instant::now());
     }
 
     pub fn server_info(&self) -> Result<Leased<Value>> {
@@ -454,8 +470,26 @@ impl McpConnection {
             .await
     }
 
+    pub async fn cached_tool_catalog(
+        &self,
+        refresh: bool,
+        deadline: Instant,
+    ) -> Result<Arc<CachedToolCatalog>> {
+        let (catalog, _) = self.get_tool_catalog_inner(refresh, deadline, None).await?;
+        Ok(catalog)
+    }
+
     pub async fn list_tools(&self, budget: Duration) -> Result<Leased<Vec<Value>>> {
-        let (pages, _) = self.walk_tools(budget, None).await?;
+        self.list_tools_with_refresh(false, Instant::now() + budget)
+            .await
+    }
+
+    pub async fn list_tools_with_refresh(
+        &self,
+        refresh: bool,
+        deadline: Instant,
+    ) -> Result<Leased<Vec<Value>>> {
+        let pages = self.list_tool_pages_with_refresh(refresh, deadline).await?;
         let (pages, lease) = pages.into_parts();
         Ok(Leased::new(
             pages
@@ -473,7 +507,79 @@ impl McpConnection {
     }
 
     pub async fn list_tool_pages(&self, budget: Duration) -> Result<Leased<Vec<Value>>> {
-        self.walk_tools(budget, None).await.map(|(pages, _)| pages)
+        self.list_tool_pages_with_refresh(false, Instant::now() + budget)
+            .await
+    }
+
+    pub async fn list_tool_pages_with_refresh(
+        &self,
+        refresh: bool,
+        deadline: Instant,
+    ) -> Result<Leased<Vec<Value>>> {
+        let catalog = self.cached_tool_catalog(refresh, deadline).await?;
+        match Arc::try_unwrap(catalog) {
+            Ok(owned) => Ok(owned.into_pages()),
+            Err(shared) => {
+                let bytes = crate::json::serialized_len(&shared.pages())?;
+                let lease = self.limits.budget.try_acquire(bytes).ok_or_else(|| {
+                    McpOpError::new(
+                        1,
+                        "memory_limit_exceeded",
+                        "Tool catalog copy exceeds the active memory limit",
+                    )
+                })?;
+                Ok(Leased::new(shared.pages().to_vec(), lease))
+            }
+        }
+    }
+
+    async fn get_tool_catalog_inner(
+        &self,
+        refresh: bool,
+        deadline: Instant,
+        call_cancel: Option<&CancellationToken>,
+    ) -> Result<(Arc<CachedToolCatalog>, bool)> {
+        if call_cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(failure(FailureKind::Cancelled, "Tool discovery cancelled"));
+        }
+        if self.termination.is_terminated() {
+            self.abort_service();
+            return Err(self
+                .attach_stderr_tail(self.termination.failure(false))
+                .await);
+        }
+        if self.is_closed() {
+            self.clear_tool_cache();
+            return Err(self
+                .attach_stderr_tail(self.termination.failure(false))
+                .await);
+        }
+        let now = Instant::now();
+        if !refresh
+            && !self.tools_changed.load(Ordering::Acquire)
+            && let Some(cached) = self.tool_cache.get_fresh(now)
+        {
+            return Ok((cached, true));
+        }
+        let budget = deadline.saturating_duration_since(now);
+        if budget.is_zero() {
+            return Err(failure(FailureKind::Timeout, "Tool discovery timed out"));
+        }
+        // Clear stale snapshot and reset dirty flag before awaiting so a
+        // notification arriving mid-walk prevents caching the older snapshot.
+        self.tool_cache.clear();
+        self.tools_changed.swap(false, Ordering::AcqRel);
+        let (pages, names) = self.walk_tools(budget, call_cancel).await?;
+        let catalog = Arc::new(CachedToolCatalog::new(pages, names, Instant::now()));
+        if !self.tools_changed.load(Ordering::Acquire)
+            && self.limits.budget.used() <= self.limits.budget.limit() / 2
+        {
+            self.tool_cache.store(Arc::clone(&catalog));
+            if self.tools_changed.load(Ordering::Acquire) {
+                self.tool_cache.clear();
+            }
+        }
+        Ok((catalog, false))
     }
 
     async fn walk_tools(
@@ -662,7 +768,14 @@ impl McpConnection {
         call_cancel: CancellationToken,
     ) -> Result<(Value, ByteLease)> {
         match self
-            .call_inner(name, arguments, None, budgets, dispatched, call_cancel)
+            .call_inner(
+                name,
+                arguments,
+                CallOptions::default(),
+                budgets,
+                dispatched,
+                call_cancel,
+            )
             .await?
         {
             CallOutcome::Complete { value, lease } => Ok((value, lease)),
@@ -683,27 +796,22 @@ impl McpConnection {
         dispatched: &AtomicBool,
         call_cancel: CancellationToken,
     ) -> std::result::Result<CallOutcome, McpOpError> {
-        self.call_inner(
-            name,
-            arguments,
-            options.expected_schema,
-            budgets,
-            dispatched,
-            call_cancel,
-        )
-        .await
-        .map_err(|err| McpOpError::from_error(err, dispatched.load(Ordering::Acquire)))
+        self.call_inner(name, arguments, options, budgets, dispatched, call_cancel)
+            .await
+            .map_err(|err| McpOpError::from_error(err, dispatched.load(Ordering::Acquire)))
     }
 
     async fn call_inner(
         &self,
         name: &str,
         arguments: &Map<String, Value>,
-        expected_schema: Option<&crate::schema::ExpectedSchema>,
+        options: CallOptions<'_>,
         budgets: CallBudgets,
         dispatched: &AtomicBool,
         call_cancel: CancellationToken,
     ) -> Result<CallOutcome> {
+        let expected_schema = options.expected_schema;
+        let refresh = options.refresh;
         enum CallWaitOutcome {
             Terminated,
             Cancelled,
@@ -717,58 +825,87 @@ impl McpConnection {
                 "Tool was not dispatched: cancelled before discovery",
             ));
         }
-        let discovery_budget = budgets
+        if budgets
             .pre_dispatch_deadline
-            .saturating_duration_since(Instant::now());
-        if discovery_budget.is_zero() {
+            .saturating_duration_since(Instant::now())
+            .is_zero()
+        {
             return Err(failure(
                 FailureKind::Timeout,
                 "Tool was not dispatched: pre-dispatch deadline exceeded",
             ));
         }
-        // HTTP header annotations need the SDK's current catalog; fresh discovery
-        // also prevents invoking tools rejected by the transport or withdrawn.
-        let (pages, names) = self
-            .walk_tools(discovery_budget, Some(&call_cancel))
-            .await
-            .map_err(|error| -> anyhow::Error {
-                let message = format!("Tool was not dispatched: discovery failed: {error}");
-                match error.downcast::<McpFailure>() {
-                    Ok(mut error) => {
-                        error.message = message;
-                        error.outcome_unknown = false;
-                        error.into()
-                    }
-                    Err(_) => failure(FailureKind::Transport, message),
+        let map_discovery_err = |error: anyhow::Error| -> anyhow::Error {
+            let message = format!("Tool was not dispatched: discovery failed: {error}");
+            match error.downcast::<McpFailure>() {
+                Ok(mut error) => {
+                    error.message = message;
+                    error.outcome_unknown = false;
+                    error.into()
                 }
-            })?;
-        if !names.contains(name) {
+                Err(_) => failure(FailureKind::Transport, message),
+            }
+        };
+        let (mut catalog, mut from_cache) = self
+            .get_tool_catalog_inner(refresh, budgets.pre_dispatch_deadline, Some(&call_cancel))
+            .await
+            .map_err(map_discovery_err)?;
+        let mut refreshed_once = false;
+        if from_cache && !catalog.names().contains(name) {
+            let (fresh, _) = self
+                .get_tool_catalog_inner(true, budgets.pre_dispatch_deadline, Some(&call_cancel))
+                .await
+                .map_err(map_discovery_err)?;
+            catalog = fresh;
+            from_cache = false;
+            refreshed_once = true;
+        }
+        if !catalog.names().contains(name) {
             return Err(failure(
                 FailureKind::Protocol,
                 "Tool was not dispatched: not present in the current catalog",
             ));
         }
-        let tool = pages
-            .iter()
-            .filter_map(|page| page.get("tools").and_then(Value::as_array))
-            .flatten()
-            .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name));
         if let Some(expected) = expected_schema {
-            let live_input = tool
-                .and_then(|t| t.get("inputSchema"))
-                .unwrap_or(&Value::Null);
-            let live_output = tool
-                .and_then(|t| t.get("outputSchema"))
-                .filter(|v| !v.is_null());
-            if let Err(reason) =
+            let check_schema = |cat: &CachedToolCatalog| -> std::result::Result<(), String> {
+                let tool = cat.find_tool(name);
+                let live_input = tool
+                    .and_then(|t| t.get("inputSchema"))
+                    .unwrap_or(&Value::Null);
+                let live_output = tool
+                    .and_then(|t| t.get("outputSchema"))
+                    .filter(|v| !v.is_null());
                 crate::schema::verify_tool_schema(expected, live_input, live_output)
-            {
-                return Err(McpOpError::new(
-                    2,
-                    "schema_mismatch",
-                    format!("Tool {name:?} schema mismatch: {reason}"),
-                )
-                .into());
+            };
+            if let Err(reason) = check_schema(&catalog) {
+                let final_err = if from_cache && !refreshed_once {
+                    let (fresh, _) = self
+                        .get_tool_catalog_inner(
+                            true,
+                            budgets.pre_dispatch_deadline,
+                            Some(&call_cancel),
+                        )
+                        .await
+                        .map_err(map_discovery_err)?;
+                    catalog = fresh;
+                    if !catalog.names().contains(name) {
+                        return Err(failure(
+                            FailureKind::Protocol,
+                            "Tool was not dispatched: not present in the current catalog",
+                        ));
+                    }
+                    check_schema(&catalog).err()
+                } else {
+                    Some(reason)
+                };
+                if let Some(reason) = final_err {
+                    return Err(McpOpError::new(
+                        2,
+                        "schema_mismatch",
+                        format!("Tool {name:?} schema mismatch: {reason}"),
+                    )
+                    .into());
+                }
             }
         }
         let parameter_bytes = crate::json::serialized_len(arguments)?.saturating_add(name.len());
@@ -778,15 +915,15 @@ impl McpConnection {
                 .peer_info()
                 .is_some_and(|info| info.protocol_version >= ProtocolVersion::STANDARD_HEADERS)
         {
-            let schema = tool
+            let schema = catalog
+                .find_tool(name)
                 .and_then(|t| t.get("inputSchema"))
                 .and_then(Value::as_object);
             events::routing_header_payload_bound(name, Some(arguments), schema)
         } else {
             0
         };
-        drop(names);
-        drop(pages);
+        drop(catalog);
         let copies = if self.http { 2 } else { 1 };
         // HTTP holds one request plus either its POST clone or header Value
         // projection. Header construction also has bounded temporary encodings.
@@ -834,6 +971,9 @@ impl McpConnection {
         {
             Ok(handle) => handle,
             Err(error) => {
+                if should_clear_tool_cache(&error) {
+                    self.clear_tool_cache();
+                }
                 let err = service_failure(error, true, &self.ingress, &self.termination);
                 return Err(self.attach_stderr_tail(err).await);
             }
@@ -888,6 +1028,9 @@ impl McpConnection {
                         ));
                     }
                     Err(error) => {
+                        if should_clear_tool_cache(&error) {
+                            self.clear_tool_cache();
+                        }
                         let err = service_failure(error, true, &self.ingress, &self.termination);
                         return Err(self.attach_stderr_tail(err).await);
                     }
@@ -1000,6 +1143,7 @@ impl McpConnection {
     }
 
     pub async fn close(&mut self) -> Result<()> {
+        self.clear_tool_cache();
         if self.closing.is_none()
             && let Some(mut service) = self.service.take()
         {
@@ -1040,6 +1184,19 @@ impl McpConnection {
             None => Ok(()),
         }
     }
+}
+
+fn should_clear_tool_cache(error: &ServiceError) -> bool {
+    matches!(
+        error,
+        ServiceError::McpError(e)
+            if matches!(
+                e.code,
+                ErrorCode::HEADER_MISMATCH
+                    | ErrorCode::METHOD_NOT_FOUND
+                    | ErrorCode::INVALID_PARAMS
+            )
+    )
 }
 
 pub(super) fn init_failure(

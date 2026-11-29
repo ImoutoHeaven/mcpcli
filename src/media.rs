@@ -559,6 +559,68 @@ impl SavedMediaRecord<'_> {
     }
 }
 
+fn next_tool_media(block: &mut Value) -> Option<(&'static str, &str, Value)> {
+    let block_obj = block.as_object_mut()?;
+    match block_obj.get("type").and_then(Value::as_str) {
+        Some("image") => {
+            let raw = block_obj.remove("data")?;
+            let mime = block_obj
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("application/octet-stream");
+            Some(("image", mime, raw))
+        }
+        Some("audio") => {
+            let raw = block_obj.remove("data")?;
+            let mime = block_obj
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("application/octet-stream");
+            Some(("audio", mime, raw))
+        }
+        Some("resource") => {
+            let res_obj = block_obj
+                .get_mut("resource")
+                .and_then(Value::as_object_mut)?;
+            if !is_media_resource(res_obj) {
+                return None;
+            }
+            let raw = res_obj.remove("blob")?;
+            let mime = res_obj
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("application/octet-stream");
+            Some(("resource", mime, raw))
+        }
+        _ => None,
+    }
+}
+
+fn next_resource_content_media(item: &mut Value) -> Option<(&'static str, &str, Value)> {
+    let obj = item.as_object_mut()?;
+    if !obj.get("blob").is_some_and(Value::is_string) {
+        return None;
+    }
+    let raw = obj.remove("blob")?;
+    let mime = obj
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .unwrap_or("application/octet-stream");
+    Some(("resource", mime, raw))
+}
+
+fn resource_contents_has_blob(root: &serde_json::Map<String, Value>) -> bool {
+    root.get("contents")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.as_object()
+                    .and_then(|obj| obj.get("blob"))
+                    .is_some_and(Value::is_string)
+            })
+        })
+}
+
 fn wrap_saved_media(result: &mut Value, saved_media: Vec<Value>) {
     let mut output = serde_json::Map::new();
     output.insert("result".into(), result.take());
@@ -706,6 +768,7 @@ impl MediaStore {
         records_lease: &mut ByteLease,
         budget: &Arc<ByteBudget>,
         uncertain: bool,
+        next_media: fn(&mut Value) -> Option<(&'static str, &str, Value)>,
     ) -> std::result::Result<(Vec<Value>, InflightBatch), Failure> {
         let suffix = if uncertain {
             "; side effects may have occurred, the call was not retried"
@@ -726,51 +789,9 @@ impl MediaStore {
             let mut saved_entries = Vec::new();
 
             for (content_idx, block) in content.iter_mut().enumerate() {
-                let Some(block_obj) = block.as_object_mut() else {
+                let Some((kind, mime_type, raw_value)) = next_media(block) else {
                     continue;
                 };
-                let (kind, mime_type, raw_value) =
-                    match block_obj.get("type").and_then(Value::as_str) {
-                        Some("image") => {
-                            let Some(raw) = block_obj.remove("data") else {
-                                continue;
-                            };
-                            let mime = block_obj
-                                .get("mimeType")
-                                .and_then(Value::as_str)
-                                .unwrap_or("application/octet-stream");
-                            ("image", mime, raw)
-                        }
-                        Some("audio") => {
-                            let Some(raw) = block_obj.remove("data") else {
-                                continue;
-                            };
-                            let mime = block_obj
-                                .get("mimeType")
-                                .and_then(Value::as_str)
-                                .unwrap_or("application/octet-stream");
-                            ("audio", mime, raw)
-                        }
-                        Some("resource") => {
-                            let Some(res_obj) =
-                                block_obj.get_mut("resource").and_then(Value::as_object_mut)
-                            else {
-                                continue;
-                            };
-                            if !is_media_resource(res_obj) {
-                                continue;
-                            }
-                            let Some(raw) = res_obj.remove("blob") else {
-                                continue;
-                            };
-                            let mime = res_obj
-                                .get("mimeType")
-                                .and_then(Value::as_str)
-                                .unwrap_or("application/octet-stream");
-                            ("resource", mime, raw)
-                        }
-                        _ => continue,
-                    };
 
                 let Value::String(encoded) = raw_value else {
                     return Err(Failure::new(
@@ -992,7 +1013,55 @@ impl MediaStore {
             .and_then(Value::as_array_mut)
             .expect("verified content array");
         let (saved_entries, inflight) = self
-            .extract_content_media(content, result_lease, &mut records_lease, budget, true)
+            .extract_content_media(
+                content,
+                result_lease,
+                &mut records_lease,
+                budget,
+                true,
+                next_tool_media,
+            )
+            .await?;
+        wrap_saved_media(result, saved_entries);
+        result_lease.merge(records_lease);
+        Ok(Some(inflight))
+    }
+
+    /// Extract binary `blob` entries from a `resources/read` result's `contents`
+    /// array in place under a single atomic `InflightBatch`, wrapping the result
+    /// as `{"result": <stripped_raw>, "savedMedia": [...]}`.
+    pub async fn extract_resource_contents(
+        &self,
+        result: &mut Value,
+        result_lease: &mut ByteLease,
+        budget: &Arc<ByteBudget>,
+    ) -> std::result::Result<Option<InflightBatch>, Failure> {
+        let mut records_lease = budget
+            .try_acquire(WRAPPER_KEY_BYTES)
+            .ok_or_else(|| media_memory_failure(budget, false))?;
+        let Some(root) = result.as_object_mut() else {
+            wrap_saved_media(result, Vec::new());
+            result_lease.merge(records_lease);
+            return Ok(None);
+        };
+        if !resource_contents_has_blob(root) {
+            wrap_saved_media(result, Vec::new());
+            result_lease.merge(records_lease);
+            return Ok(None);
+        }
+        let contents = root
+            .get_mut("contents")
+            .and_then(Value::as_array_mut)
+            .expect("verified contents array");
+        let (saved_entries, inflight) = self
+            .extract_content_media(
+                contents,
+                result_lease,
+                &mut records_lease,
+                budget,
+                false,
+                next_resource_content_media,
+            )
             .await?;
         wrap_saved_media(result, saved_entries);
         result_lease.merge(records_lease);
@@ -1029,7 +1098,14 @@ impl MediaStore {
             .and_then(Value::as_array_mut)
             .expect("verified task result content array");
         let (saved_entries, inflight) = self
-            .extract_content_media(content, result_lease, &mut records_lease, budget, false)
+            .extract_content_media(
+                content,
+                result_lease,
+                &mut records_lease,
+                budget,
+                false,
+                next_tool_media,
+            )
             .await?;
         root.insert("savedMedia".into(), Value::Array(saved_entries));
         result_lease.merge(records_lease);

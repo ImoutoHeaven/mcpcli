@@ -43,6 +43,7 @@ const MAX_PROD_LINES: usize = 1500;
 /// Lateral dependency allowlist among `src/mcp/*.rs` sibling submodules.
 const MCP_SUBMODULE_DAG: &[(&str, &[&str])] = &[
     ("types", &[]),
+    ("catalog", &[]),
     ("ingress", &["types"]),
     ("sse", &["types", "ingress"]),
     ("events", &["types", "ingress", "sse"]),
@@ -53,6 +54,7 @@ const MCP_SUBMODULE_DAG: &[(&str, &[&str])] = &[
         "connection",
         &[
             "types",
+            "catalog",
             "ingress",
             "sse",
             "events",
@@ -61,7 +63,8 @@ const MCP_SUBMODULE_DAG: &[(&str, &[&str])] = &[
             "events_client",
         ],
     ),
-    ("skills", &["types", "ingress", "connection"]),
+    ("resources", &["types", "ingress", "connection"]),
+    ("skills", &["types", "ingress", "connection", "resources"]),
     ("tasks", &["types", "ingress", "connection"]),
 ];
 

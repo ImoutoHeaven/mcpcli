@@ -11,15 +11,36 @@ fn default_enabled() -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthGrantType {
+    #[default]
+    AuthorizationCode,
+    ClientCredentials,
+}
+
+impl OAuthGrantType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AuthorizationCode => "authorization_code",
+            Self::ClientCredentials => "client_credentials",
+        }
+    }
+}
+
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OAuthConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_type: Option<OAuthGrantType>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_metadata_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callback_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -29,22 +50,27 @@ pub struct OAuthConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_server_metadata_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
 }
 
 impl std::fmt::Debug for OAuthConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OAuthConfig")
+            .field("grant_type", &self.grant_type)
             .field("client_id", &self.client_id)
             .field(
                 "client_secret",
                 &self.client_secret.as_ref().map(|_| "[REDACTED]"),
             )
             .field("client_name", &self.client_name)
+            .field("client_metadata_url", &self.client_metadata_url)
             .field("callback_port", &self.callback_port)
             .field("callback_path", &self.callback_path)
             .field("scopes", &self.scopes)
             .field("auth_server_metadata_url", &self.auth_server_metadata_url)
+            .field("token_endpoint", &self.token_endpoint)
             .field("account", &self.account)
             .finish()
     }
@@ -459,13 +485,16 @@ fn diagnose_config_shape(value: &serde_json::Value) -> String {
                             for key in oauth_map.keys() {
                                 if !matches!(
                                     key.as_str(),
-                                    "client_id"
+                                    "grant_type"
+                                        | "client_id"
                                         | "client_secret"
                                         | "client_name"
+                                        | "client_metadata_url"
                                         | "callback_port"
                                         | "callback_path"
                                         | "scopes"
                                         | "auth_server_metadata_url"
+                                        | "token_endpoint"
                                         | "account"
                                 ) {
                                     return format!(
@@ -474,12 +503,32 @@ fn diagnose_config_shape(value: &serde_json::Value) -> String {
                                     );
                                 }
                             }
+                            if let Some(grant) = oauth_map.get("grant_type")
+                                && !grant.is_null()
+                            {
+                                match grant.as_str() {
+                                    Some("authorization_code" | "client_credentials") => {}
+                                    Some(_) => {
+                                        return format!(
+                                            "invalid configuration shape at {servers_field}.{label}.oauth.grant_type: expected \"authorization_code\" or \"client_credentials\""
+                                        );
+                                    }
+                                    None => {
+                                        return format!(
+                                            "invalid configuration shape at {servers_field}.{label}.oauth.grant_type: expected string (\"authorization_code\" or \"client_credentials\"), got {}",
+                                            json_kind(grant)
+                                        );
+                                    }
+                                }
+                            }
                             for field in [
                                 "client_id",
                                 "client_secret",
                                 "client_name",
+                                "client_metadata_url",
                                 "callback_path",
                                 "auth_server_metadata_url",
+                                "token_endpoint",
                                 "account",
                             ] {
                                 if let Some(val) = oauth_map.get(field)
@@ -679,6 +728,42 @@ pub fn validate_client_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validate a CIMD URL: check the raw path before `Url::parse` normalization to reject
+/// root-only paths and `.` / `..` segments, then apply standard OAuth endpoint URL checks.
+pub fn validate_client_metadata_url(raw: &str, allow_loopback: bool) -> Result<reqwest::Url> {
+    if raw.trim() != raw || raw.chars().any(char::is_control) || raw.contains('\\') {
+        bail!("invalid client_metadata_url URL");
+    }
+    let Some((_, rest)) = raw.split_once("://") else {
+        bail!("invalid client_metadata_url URL");
+    };
+    let before_qf = rest.split(['?', '#']).next().unwrap_or(rest);
+    let Some(slash) = before_qf.find('/') else {
+        bail!("client_metadata_url must include a non-root path");
+    };
+    let raw_path = &before_qf[slash..];
+    if !raw_path.split('/').any(|seg| !seg.is_empty()) {
+        bail!("client_metadata_url must include a non-root path");
+    }
+    for seg in raw_path.split('/') {
+        if seg == "."
+            || seg == ".."
+            || seg.eq_ignore_ascii_case("%2e")
+            || seg.eq_ignore_ascii_case("%2e%2e")
+            || seg.eq_ignore_ascii_case(".%2e")
+            || seg.eq_ignore_ascii_case("%2e.")
+        {
+            bail!("client_metadata_url path must not contain '.' or '..' segments");
+        }
+    }
+    let url =
+        crate::oauth_url::validate_oauth_endpoint_url(raw, "client_metadata_url", allow_loopback)?;
+    if url.path() == "/" {
+        bail!("client_metadata_url must include a non-root path");
+    }
+    Ok(url)
+}
+
 fn validate_oauth_config(
     name: &str,
     oauth: &mut OAuthConfig,
@@ -695,6 +780,7 @@ fn validate_oauth_config(
                 .with_context(|| format!("server {name}: invalid oauth.client_secret"))?;
         }
     }
+    let grant_type = oauth.grant_type.unwrap_or_default();
     if let Some(ref cid) = oauth.client_id
         && (cid.trim().is_empty() || cid.contains('\0'))
     {
@@ -708,11 +794,53 @@ fn validate_oauth_config(
             bail!("server {name}: oauth.client_secret must be nonempty without NUL");
         }
     }
+    if oauth.client_metadata_url.is_some() && oauth.client_id.is_some() {
+        bail!("server {name}: oauth.client_metadata_url cannot be combined with oauth.client_id");
+    }
+    if oauth.client_metadata_url.is_some() && oauth.client_name.is_some() {
+        bail!("server {name}: oauth.client_metadata_url cannot be combined with oauth.client_name");
+    }
+    if oauth.token_endpoint.is_some() && oauth.auth_server_metadata_url.is_some() {
+        bail!(
+            "server {name}: oauth.token_endpoint cannot be combined with oauth.auth_server_metadata_url"
+        );
+    }
+    if oauth.token_endpoint.is_some() && grant_type != OAuthGrantType::ClientCredentials {
+        bail!(
+            "server {name}: oauth.token_endpoint is only allowed when oauth.grant_type is \"client_credentials\""
+        );
+    }
+    if grant_type == OAuthGrantType::ClientCredentials {
+        if oauth.callback_port.is_some() {
+            bail!(
+                "server {name}: oauth.callback_port is not allowed when oauth.grant_type is \"client_credentials\""
+            );
+        }
+        if oauth.callback_path.is_some() {
+            bail!(
+                "server {name}: oauth.callback_path is not allowed when oauth.grant_type is \"client_credentials\""
+            );
+        }
+        if oauth.client_name.is_some() {
+            bail!(
+                "server {name}: oauth.client_name is not allowed when oauth.grant_type is \"client_credentials\""
+            );
+        }
+        if oauth.client_metadata_url.is_some() {
+            bail!(
+                "server {name}: oauth.client_metadata_url is not allowed when oauth.grant_type is \"client_credentials\""
+            );
+        }
+    }
     if let Some(ref cname) = oauth.client_name {
         if oauth.client_id.is_some() {
             bail!("server {name}: oauth.client_name cannot be combined with oauth.client_id");
         }
         validate_client_name(cname).with_context(|| format!("server {name}: invalid oauth"))?;
+    }
+    if let Some(ref cimd_url) = oauth.client_metadata_url {
+        validate_client_metadata_url(cimd_url, allow_loopback)
+            .with_context(|| format!("server {name}: invalid oauth.client_metadata_url"))?;
     }
     if let Some(port) = oauth.callback_port
         && port == 0
@@ -735,6 +863,10 @@ fn validate_oauth_config(
             allow_loopback,
         )
         .with_context(|| format!("server {name}: invalid oauth.auth_server_metadata_url"))?;
+    }
+    if let Some(ref token_ep) = oauth.token_endpoint {
+        crate::oauth_url::validate_oauth_endpoint_url(token_ep, "token_endpoint", allow_loopback)
+            .with_context(|| format!("server {name}: invalid oauth.token_endpoint"))?;
     }
     if let Some(ref acct) = oauth.account
         && !valid_name(acct)
@@ -1126,15 +1258,18 @@ mod tests {
     #[test]
     fn oauth_config_debug_redacts_client_secret() {
         let cfg = OAuthConfig {
+            grant_type: Some(OAuthGrantType::AuthorizationCode),
             client_id: Some("cid-123".into()),
             client_secret: Some("super_secret_value".into()),
             client_name: None,
+            client_metadata_url: None,
             callback_port: Some(8765),
             callback_path: Some("/cb".into()),
             scopes: vec!["mcp:tools".into()],
             auth_server_metadata_url: Some(
                 "https://auth.example.com/.well-known/openid-configuration".into(),
             ),
+            token_endpoint: None,
             account: Some("work".into()),
         };
         let rendered = format!("{cfg:?}");
@@ -1265,6 +1400,126 @@ mod tests {
         unsafe {
             std::env::remove_var("MCPCLI_TEST_OAUTH_ID");
             std::env::remove_var("MCPCLI_TEST_OAUTH_SECRET");
+        }
+    }
+
+    #[test]
+    fn oauth_cimd_and_client_credentials_config_validation_and_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcpcli.json");
+
+        // Valid CIMD config on remote HTTPS server.
+        std::fs::write(
+            &path,
+            r#"{"servers":{"h":{"transport":"http","url":"https://mcp.example.com/mcp","oauth":{"client_metadata_url":"https://client.example.com/oauth/client.json"}}}}"#,
+        )
+        .unwrap();
+        let loaded_cimd = LoadedConfig::load(&path).unwrap();
+        let cimd_oauth = loaded_cimd.config.servers["h"].oauth().unwrap();
+        assert_eq!(
+            cimd_oauth.client_metadata_url.as_deref(),
+            Some("https://client.example.com/oauth/client.json")
+        );
+
+        // Valid M2M client_credentials config with direct token_endpoint and omitted client_id/secret.
+        std::fs::write(
+            &path,
+            r#"{"servers":{"h":{"transport":"http","url":"https://mcp.example.com/mcp","oauth":{"grant_type":"client_credentials","token_endpoint":"https://auth.example.com/oauth/token"}}}}"#,
+        )
+        .unwrap();
+        let loaded_m2m = LoadedConfig::load(&path).unwrap();
+        let m2m_oauth = loaded_m2m.config.servers["h"].oauth().unwrap();
+        assert_eq!(
+            m2m_oauth.grant_type,
+            Some(OAuthGrantType::ClientCredentials)
+        );
+        assert_eq!(
+            m2m_oauth.token_endpoint.as_deref(),
+            Some("https://auth.example.com/oauth/token")
+        );
+        assert_ne!(loaded_cimd.digest, loaded_m2m.digest);
+
+        // Changing token_endpoint changes digest.
+        std::fs::write(
+            &path,
+            r#"{"servers":{"h":{"transport":"http","url":"https://mcp.example.com/mcp","oauth":{"grant_type":"client_credentials","token_endpoint":"https://auth.example.com/v2/token"}}}}"#,
+        )
+        .unwrap();
+        let loaded_m2m_v2 = LoadedConfig::load(&path).unwrap();
+        assert_ne!(loaded_m2m.digest, loaded_m2m_v2.digest);
+
+        // Invalid grant_type shape does not echo scalar value.
+        std::fs::write(
+            &path,
+            r#"{"servers":{"h":{"transport":"http","url":"https://mcp.example.com/mcp","oauth":{"grant_type":"SECRET_GRANT_VALUE"}}}}"#,
+        )
+        .unwrap();
+        let err = format!("{:#}", LoadedConfig::load(&path).err().unwrap());
+        assert!(!err.contains("SECRET_GRANT_VALUE"));
+        assert!(err.contains("grant_type"));
+
+        // CIMD raw path validation rejects root-only and dot segments before Url::parse normalization.
+        for bad_cimd in [
+            "https://client.example.com",
+            "https://client.example.com/",
+            "https://client.example.com//",
+            "https://client.example.com/.",
+            "https://client.example.com/..",
+            "https://client.example.com/./client.json",
+            "https://client.example.com/a/../client.json",
+            "https://client.example.com/a/.",
+            "https://client.example.com/a/%2e%2e/client.json",
+            "https://client.example.com/a/%2E/client.json",
+            "https://client.example.com/a\\..\\client.json",
+            "https://client.example.com/a/.\t./client.json",
+            " https://client.example.com/client.json",
+            "http://127.0.0.1:9000/client.json",
+            "https://169.254.169.254/client.json",
+            "https://user:pass@client.example.com/client.json",
+            "https://client.example.com/client.json#frag",
+        ] {
+            assert!(
+                validate_client_metadata_url(bad_cimd, false).is_err(),
+                "expected CIMD rejection for {bad_cimd}"
+            );
+        }
+        assert!(
+            validate_client_metadata_url("https://client.example.com/oauth/client.json", false)
+                .is_ok()
+        );
+        assert!(
+            validate_client_metadata_url("http://127.0.0.1:9000/oauth/client.json", true).is_ok()
+        );
+
+        // Semantic mutual exclusions and grant_type constraints.
+        let invalid_cases = [
+            serde_json::json!({"client_metadata_url": "https://client.example.com/c.json", "client_id": "cid"}),
+            serde_json::json!({"client_metadata_url": "https://client.example.com/c.json", "client_name": "app"}),
+            serde_json::json!({"token_endpoint": "https://auth.example.com/token"}),
+            serde_json::json!({"grant_type": "authorization_code", "token_endpoint": "https://auth.example.com/token"}),
+            serde_json::json!({"grant_type": "client_credentials", "token_endpoint": "https://auth.example.com/token", "auth_server_metadata_url": "https://auth.example.com/.well-known/openid-configuration"}),
+            serde_json::json!({"grant_type": "client_credentials", "callback_port": 8080}),
+            serde_json::json!({"grant_type": "client_credentials", "callback_path": "/cb"}),
+            serde_json::json!({"grant_type": "client_credentials", "client_name": "app"}),
+            serde_json::json!({"grant_type": "client_credentials", "client_metadata_url": "https://client.example.com/c.json"}),
+            serde_json::json!({"grant_type": "client_credentials", "token_endpoint": "http://127.0.0.1:9000/token"}),
+            serde_json::json!({"grant_type": "client_credentials", "token_endpoint": "https://169.254.169.254/token"}),
+        ];
+        for oauth_val in invalid_cases {
+            let doc = serde_json::json!({
+                "servers": {
+                    "h": {
+                        "transport": "http",
+                        "url": "https://mcp.example.com/mcp",
+                        "oauth": oauth_val
+                    }
+                }
+            });
+            std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+            assert!(
+                LoadedConfig::load(&path).is_err(),
+                "expected config rejection for oauth={oauth_val}"
+            );
         }
     }
 

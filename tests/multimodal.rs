@@ -2124,3 +2124,167 @@ async fn daemon_send_idle_timeout_completes_writeback_and_aborts_stalled_infligh
     daemon_task.await.unwrap();
     mcp_server.abort();
 }
+
+#[tokio::test]
+async fn extract_resource_contents_handles_empty_text_null_multi_blob_and_rollback() {
+    let dir = temp_dir();
+    let base = dir.path().canonicalize().unwrap();
+    let media_dir = base.join("media");
+    let now_ms = Arc::new(std::sync::atomic::AtomicU64::new(1_000));
+    let clock_ref = now_ms.clone();
+    let store = MediaStore::with_options(
+        media_dir.clone(),
+        128,
+        60_000,
+        Duration::from_secs(5),
+        Arc::new(move || Ok(clock_ref.load(Ordering::Acquire))),
+    );
+    let budget = ByteBudget::new(64 * 1024);
+
+    // 1. Empty contents array -> wrapped with empty savedMedia, no disk access.
+    let mut empty = json!({ "contents": [] });
+    let mut lease = budget.try_acquire(64).unwrap();
+    let batch = store
+        .extract_resource_contents(&mut empty, &mut lease, &budget)
+        .await
+        .unwrap();
+    assert!(batch.is_none());
+    assert_eq!(
+        empty,
+        json!({ "result": { "contents": [] }, "savedMedia": [] })
+    );
+    drop(lease);
+    assert_eq!(budget.used(), 0);
+    assert!(!media_dir.exists());
+
+    // 2. Pure text and explicit `"blob": null` entries -> preserved untouched, savedMedia [].
+    let mut text_and_null = json!({
+        "contents": [
+            { "uri": "file:///a.txt", "mimeType": "text/plain", "text": "hello" },
+            { "uri": "file:///b.bin", "mimeType": "application/octet-stream", "blob": null }
+        ]
+    });
+    let mut lease = budget.try_acquire(256).unwrap();
+    let batch = store
+        .extract_resource_contents(&mut text_and_null, &mut lease, &budget)
+        .await
+        .unwrap();
+    assert!(batch.is_none());
+    assert_eq!(text_and_null["savedMedia"], json!([]));
+    assert_eq!(text_and_null["result"]["contents"][0]["text"], "hello");
+    assert_eq!(text_and_null["result"]["contents"][1]["blob"], Value::Null);
+    drop(lease);
+    assert_eq!(budget.used(), 0);
+    assert!(!media_dir.exists());
+
+    // 3. Multi-blob atomic persistence in a single InflightBatch (mixed with text & blob: null).
+    let png_bytes = vec![0x89u8; 32];
+    let pdf_bytes = vec![0x25u8; 40];
+    let png_b64 = encode_base64(&png_bytes);
+    let pdf_b64 = encode_base64(&pdf_bytes);
+    let mut multi = json!({
+        "contents": [
+            { "uri": "file:///note.txt", "mimeType": "text/plain", "text": "keep me" },
+            { "uri": "file:///img.png", "mimeType": "image/png", "blob": png_b64 },
+            { "uri": "file:///empty.bin", "blob": null },
+            { "uri": "file:///doc.pdf", "mimeType": "application/pdf", "blob": pdf_b64 }
+        ]
+    });
+    let raw_len = serde_json::to_vec(&multi).unwrap().len();
+    let mut lease = budget.try_acquire(raw_len).unwrap();
+    let batch = store
+        .extract_resource_contents(&mut multi, &mut lease, &budget)
+        .await
+        .unwrap()
+        .expect("expected single InflightBatch");
+    batch.begin_writeback().unwrap();
+    batch.complete().await.unwrap();
+
+    assert_eq!(multi["result"]["contents"][0]["text"], "keep me");
+    assert!(multi["result"]["contents"][1].get("blob").is_none());
+    assert_eq!(multi["result"]["contents"][2]["blob"], Value::Null);
+    assert!(multi["result"]["contents"][3].get("blob").is_none());
+
+    let saved = multi["savedMedia"].as_array().unwrap();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0]["contentIndex"], 1);
+    assert_eq!(saved[0]["kind"], "resource");
+    assert_eq!(saved[0]["mimeType"], "image/png");
+    assert_eq!(saved[0]["bytes"], 32);
+    let p0 = PathBuf::from(saved[0]["savedPath"].as_str().unwrap());
+    assert!(p0.to_string_lossy().ends_with(".png"));
+    assert_eq!(std::fs::read(&p0).unwrap(), png_bytes);
+
+    assert_eq!(saved[1]["contentIndex"], 3);
+    assert_eq!(saved[1]["kind"], "resource");
+    assert_eq!(saved[1]["mimeType"], "application/pdf");
+    assert_eq!(saved[1]["bytes"], 40);
+    let p1 = PathBuf::from(saved[1]["savedPath"].as_str().unwrap());
+    assert!(p1.to_string_lossy().ends_with(".pdf"));
+    assert_eq!(std::fs::read(&p1).unwrap(), pdf_bytes);
+
+    drop(lease);
+    assert_eq!(budget.used(), 0);
+
+    // Expire previous files so rollback tests start from an empty cache directory.
+    now_ms.store(100_000, Ordering::Release);
+    assert_eq!(store.run_gc().await.unwrap(), 0);
+
+    let count_media_files = |dir: &Path| -> (usize, usize) {
+        let mut data_files = 0usize;
+        let mut tmp_or_inflight = 0usize;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            if name.starts_with(".tmp-") || name.starts_with(".inflight-") {
+                tmp_or_inflight += 1;
+            } else if !name.starts_with('.') {
+                data_files += 1;
+            }
+        }
+        (data_files, tmp_or_inflight)
+    };
+
+    // 4. Mid-batch invalid base64 rolls back the already-written first blob atomically.
+    let mut bad_b64 = json!({
+        "contents": [
+            { "uri": "file:///ok.png", "mimeType": "image/png", "blob": encode_base64(&[1u8; 16]) },
+            { "uri": "file:///bad.png", "mimeType": "image/png", "blob": "not!valid!b64" }
+        ]
+    });
+    let mut lease = budget
+        .try_acquire(serde_json::to_vec(&bad_b64).unwrap().len())
+        .unwrap();
+    let err = store
+        .extract_resource_contents(&mut bad_b64, &mut lease, &budget)
+        .await
+        .err()
+        .expect("expected invalid base64 failure");
+    assert_eq!(err.code, 4);
+    assert_eq!(err.kind, "mcp_protocol");
+    assert!(!err.outcome_unknown);
+    assert_eq!(count_media_files(&media_dir), (0, 0));
+    drop(lease);
+    assert_eq!(budget.used(), 0);
+
+    // 5. Mid-batch cache capacity overflow rolls back the first blob atomically (max_bytes = 128).
+    let mut overflow = json!({
+        "contents": [
+            { "uri": "file:///first.bin", "blob": encode_base64(&[2u8; 80]) },
+            { "uri": "file:///second.bin", "blob": encode_base64(&[3u8; 80]) }
+        ]
+    });
+    let mut lease = budget
+        .try_acquire(serde_json::to_vec(&overflow).unwrap().len())
+        .unwrap();
+    let err = store
+        .extract_resource_contents(&mut overflow, &mut lease, &budget)
+        .await
+        .err()
+        .expect("expected media_cache_full failure");
+    assert_eq!(err.code, 1);
+    assert_eq!(err.kind, "media_cache_full");
+    assert!(!err.outcome_unknown);
+    assert_eq!(count_media_files(&media_dir), (0, 0));
+    drop(lease);
+    assert_eq!(budget.used(), 0);
+}

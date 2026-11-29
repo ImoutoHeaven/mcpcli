@@ -837,3 +837,537 @@ for line in sys.stdin:
     drop(conn);
     assert_eq!(budget.used(), 0);
 }
+
+fn write_cache_test_server(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+    let script = dir.join("cache_server.py");
+    let log = dir.join("cache_wire.log");
+    std::fs::write(
+        &script,
+        r#"import json, sys, time
+
+log_path = sys.argv[1]
+mode = sys.argv[2]
+
+def log(entry):
+    with open(log_path, "a") as f:
+        f.write(entry + "\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+list_calls = 0
+schema_v2 = False
+beta_added = False
+mid_flight_added = False
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method:
+        log(method)
+    if method == "server/discover":
+        send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": "legacy"}})
+    elif method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"tools": {"listChanged": True}},
+                "serverInfo": {"name": "cache-fixture", "version": "1.0"}
+            }
+        })
+    elif method == "tools/list":
+        list_calls += 1
+        if mode == "race_list_changed":
+            cursor = msg.get("params", {}).get("cursor")
+            if cursor is None:
+                if list_calls == 1:
+                    # Emit list_changed while walk_tools is mid-flight between pages.
+                    mid_flight_added = True
+                    send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+                    time.sleep(0.05)
+                send({
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "tools": [{"name": "alpha", "inputSchema": {"type": "object"}}],
+                        "nextCursor": "p2"
+                    }
+                })
+            else:
+                tools = [{"name": "steady", "inputSchema": {"type": "object"}}]
+                if mid_flight_added and list_calls > 2:
+                    tools.append({"name": "mid_flight_tool", "inputSchema": {"type": "object"}})
+                send({"jsonrpc": "2.0", "id": msg_id, "result": {"tools": tools}})
+            continue
+
+        if mode == "self_heal":
+            if list_calls >= 2:
+                beta_added = True
+                schema_v2 = True
+            typed_prop = {"type": "integer"} if schema_v2 else {"type": "string"}
+            tools = [
+                {"name": "alpha", "inputSchema": {"type": "object"}},
+                {
+                    "name": "typed_tool",
+                    "inputSchema": {"type": "object", "properties": {"v": typed_prop}}
+                }
+            ]
+            if beta_added:
+                tools.append({"name": "beta", "inputSchema": {"type": "object"}})
+            send({"jsonrpc": "2.0", "id": msg_id, "result": {"tools": tools}})
+            continue
+
+        tools = [
+            {"name": "echo", "description": "x" * 1024, "inputSchema": {"type": "object"}},
+            {"name": "notify_change", "inputSchema": {"type": "object"}},
+            {"name": "err_header", "inputSchema": {"type": "object"}},
+            {"name": "err_method", "inputSchema": {"type": "object"}},
+            {"name": "err_params", "inputSchema": {"type": "object"}},
+        ]
+        if beta_added:
+            tools.append({"name": "added_after_notify", "inputSchema": {"type": "object"}})
+        send({"jsonrpc": "2.0", "id": msg_id, "result": {"tools": tools}})
+    elif method == "tools/call":
+        name = msg["params"]["name"]
+        log("call:" + name)
+        if name == "notify_change":
+            beta_added = True
+            send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+            send({"jsonrpc": "2.0", "id": msg_id, "result": {"content": [{"type": "text", "text": "notified"}]}})
+        elif name == "err_header":
+            send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32020, "message": "header mismatch"}})
+        elif name == "err_method":
+            send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": "method not found"}})
+        elif name == "err_params":
+            send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": "invalid params"}})
+        else:
+            send({"jsonrpc": "2.0", "id": msg_id, "result": {"content": [{"type": "text", "text": name}]}})
+"#,
+    )
+    .unwrap();
+    (script, log)
+}
+
+fn wire_count(log: &std::path::Path, entry: &str) -> usize {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| *line == entry)
+        .count()
+}
+
+fn cache_server_config(
+    script: &std::path::Path,
+    log: &std::path::Path,
+    mode: &str,
+) -> ServerConfig {
+    ServerConfig::Stdio {
+        command: python(),
+        args: vec![
+            script.display().to_string(),
+            log.display().to_string(),
+            mode.into(),
+        ],
+        env: BTreeMap::new(),
+        cwd: None,
+        description: None,
+        enabled: true,
+        timeout: None,
+    }
+}
+
+#[tokio::test]
+async fn tool_cache_reuses_catalog_across_calls_handles_refresh_and_list_changed() {
+    use mcpcli::mcp::{CallBudgets, CallOptions};
+    use std::sync::atomic::AtomicBool;
+    use tokio::time::Instant;
+    use tokio_util::sync::CancellationToken;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (script, log) = write_cache_test_server(temp.path());
+    let cfg = cache_server_config(&script, &log, "normal");
+    let mut conn = McpConnection::connect(&cfg, BUDGET).await.unwrap();
+
+    // 10 consecutive calls should only trigger a single tools/list round trip.
+    for _ in 0..10 {
+        let res = conn.call("echo", Map::new(), BUDGET).await.unwrap();
+        assert_eq!(res["content"][0]["text"], "echo");
+    }
+    assert_eq!(wire_count(&log, "tools/list"), 1);
+    assert_eq!(wire_count(&log, "tools/call"), 10);
+
+    // Explicit refresh bypasses the fresh cache on both list and call paths.
+    let _ = conn
+        .list_tools_with_refresh(false, Instant::now() + BUDGET)
+        .await
+        .unwrap();
+    assert_eq!(wire_count(&log, "tools/list"), 1);
+    let _ = conn
+        .list_tools_with_refresh(true, Instant::now() + BUDGET)
+        .await
+        .unwrap();
+    assert_eq!(wire_count(&log, "tools/list"), 2);
+    let dispatched = AtomicBool::new(false);
+    let _ = conn
+        .call_with_options_leased(
+            "echo",
+            &Map::new(),
+            CallOptions {
+                refresh: true,
+                ..Default::default()
+            },
+            CallBudgets {
+                pre_dispatch_deadline: Instant::now() + BUDGET,
+                idle: BUDGET,
+                hard: None,
+            },
+            &dispatched,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wire_count(&log, "tools/list"), 3);
+
+    // ToolListChangedNotification clears cache immediately and preserves take_tools_changed().
+    conn.call("notify_change", Map::new(), BUDGET)
+        .await
+        .unwrap();
+    wait_until(|| conn.take_tools_changed()).await;
+    assert!(!conn.take_tools_changed());
+    let tools = conn.list_tools(BUDGET).await.unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "added_after_notify"));
+    assert_eq!(wire_count(&log, "tools/list"), 4);
+
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn tool_cache_avoids_storing_snapshot_when_list_changed_arrives_during_walk() {
+    let temp = tempfile::tempdir().unwrap();
+    let (script, log) = write_cache_test_server(temp.path());
+    let cfg = cache_server_config(&script, &log, "race_list_changed");
+    let mut conn = McpConnection::connect(&cfg, BUDGET).await.unwrap();
+
+    // First walk receives list_changed between page 1 and page 2, so it must not cache.
+    let first = conn.list_tools(BUDGET).await.unwrap();
+    assert!(!first.iter().any(|t| t["name"] == "mid_flight_tool"));
+    assert_eq!(wire_count(&log, "tools/list"), 2);
+
+    // Next read without --refresh must re-fetch and observe the new tool.
+    let second = conn.list_tools(BUDGET).await.unwrap();
+    assert!(second.iter().any(|t| t["name"] == "mid_flight_tool"));
+    assert_eq!(wire_count(&log, "tools/list"), 4);
+
+    // Now stable: subsequent read hits cache.
+    let third = conn.list_tools(BUDGET).await.unwrap();
+    assert!(third.iter().any(|t| t["name"] == "mid_flight_tool"));
+    assert_eq!(wire_count(&log, "tools/list"), 4);
+
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn call_self_heals_unknown_tool_and_schema_mismatch_at_most_once() {
+    use mcpcli::mcp::{CallBudgets, CallOptions};
+    use mcpcli::schema::{ExpectedSchema, SchemaMode};
+    use std::sync::atomic::AtomicBool;
+    use tokio::time::Instant;
+    use tokio_util::sync::CancellationToken;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (script, log) = write_cache_test_server(temp.path());
+    let cfg = cache_server_config(&script, &log, "self_heal");
+    let mut conn = McpConnection::connect(&cfg, BUDGET).await.unwrap();
+
+    // Populate initial cache (only alpha + typed_tool with string schema).
+    let initial = conn.list_tools(BUDGET).await.unwrap();
+    assert!(!initial.iter().any(|t| t["name"] == "beta"));
+    assert_eq!(wire_count(&log, "tools/list"), 1);
+
+    // Calling "beta" hits stale cache, refreshes once, discovers "beta", and dispatches.
+    let res = conn.call("beta", Map::new(), BUDGET).await.unwrap();
+    assert_eq!(res["content"][0]["text"], "beta");
+    assert_eq!(wire_count(&log, "tools/list"), 2);
+    assert_eq!(wire_count(&log, "call:beta"), 1);
+
+    // Calling a nonexistent tool refreshes at most once and returns outcome_unknown = false.
+    let dispatched = AtomicBool::new(false);
+    let missing_err = conn
+        .call_with_dispatch("does_not_exist", Map::new(), BUDGET, &dispatched)
+        .await
+        .unwrap_err();
+    let missing_fail = missing_err.downcast_ref::<McpFailure>().unwrap();
+    assert!(!missing_fail.outcome_unknown);
+    assert!(!dispatched.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(wire_count(&log, "tools/list"), 3);
+    assert_eq!(wire_count(&log, "call:does_not_exist"), 0);
+
+    conn.close().await.unwrap();
+
+    // Fresh connection for --schema self-heal tests.
+    let temp2 = tempfile::tempdir().unwrap();
+    let (script2, log2) = write_cache_test_server(temp2.path());
+    let cfg2 = cache_server_config(&script2, &log2, "self_heal");
+    let mut conn2 = McpConnection::connect(&cfg2, BUDGET).await.unwrap();
+    let _ = conn2.list_tools(BUDGET).await.unwrap();
+    assert_eq!(wire_count(&log2, "tools/list"), 1);
+
+    // Expected integer schema mismatches cached string schema -> refreshes once -> succeeds.
+    let v2_schema = ExpectedSchema {
+        input_schema: json!({"type": "object", "properties": {"v": {"type": "integer"}}}),
+        output_schema: None,
+        has_tool_envelope: false,
+        mode: SchemaMode::Exact,
+    };
+    let dispatched = AtomicBool::new(false);
+    let outcome = conn2
+        .call_with_options_leased(
+            "typed_tool",
+            &Map::new(),
+            CallOptions {
+                expected_schema: Some(&v2_schema),
+                ..Default::default()
+            },
+            CallBudgets {
+                pre_dispatch_deadline: Instant::now() + BUDGET,
+                idle: BUDGET,
+                hard: None,
+            },
+            &dispatched,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, mcpcli::mcp::CallOutcome::Complete { .. }));
+    assert_eq!(wire_count(&log2, "tools/list"), 2);
+    assert_eq!(wire_count(&log2, "call:typed_tool"), 1);
+
+    // Expected boolean schema still mismatches after single refresh -> exit 2 schema_mismatch.
+    let bad_schema = ExpectedSchema {
+        input_schema: json!({"type": "object", "properties": {"v": {"type": "boolean"}}}),
+        output_schema: None,
+        has_tool_envelope: false,
+        mode: SchemaMode::Exact,
+    };
+    let dispatched2 = AtomicBool::new(false);
+    let err = match conn2
+        .call_with_options_leased(
+            "typed_tool",
+            &Map::new(),
+            CallOptions {
+                expected_schema: Some(&bad_schema),
+                ..Default::default()
+            },
+            CallBudgets {
+                pre_dispatch_deadline: Instant::now() + BUDGET,
+                idle: BUDGET,
+                hard: None,
+            },
+            &dispatched2,
+            CancellationToken::new(),
+        )
+        .await
+    {
+        Ok(_) => panic!("expected schema_mismatch"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code, 2);
+    assert_eq!(err.kind, "schema_mismatch");
+    assert!(!err.outcome_unknown);
+    assert!(!dispatched2.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(wire_count(&log2, "tools/list"), 3);
+    assert_eq!(wire_count(&log2, "call:typed_tool"), 1);
+
+    conn2.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn post_dispatch_rpc_errors_clear_cache_without_replaying_call() {
+    for (tool_name, expected_code) in [
+        ("err_header", -32020),
+        ("err_method", -32601),
+        ("err_params", -32602),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (script, log) = write_cache_test_server(temp.path());
+        let cfg = cache_server_config(&script, &log, "normal");
+        let mut conn = McpConnection::connect(&cfg, BUDGET).await.unwrap();
+
+        let _ = conn.list_tools(BUDGET).await.unwrap();
+        assert_eq!(wire_count(&log, "tools/list"), 1);
+
+        let err = conn.call(tool_name, Map::new(), BUDGET).await.unwrap_err();
+        let fail = err.downcast_ref::<McpFailure>().unwrap();
+        assert!(
+            fail.outcome_unknown,
+            "{tool_name} must remain outcome_unknown"
+        );
+        assert_eq!(
+            fail.rpc_error.as_ref().and_then(|v| v["code"].as_i64()),
+            Some(expected_code)
+        );
+        // Must not replay the dispatched call.
+        assert_eq!(wire_count(&log, &format!("call:{tool_name}")), 1);
+
+        // Cache was cleared, so next list_tools fetches fresh catalog.
+        let _ = conn.list_tools(BUDGET).await.unwrap();
+        assert_eq!(wire_count(&log, "tools/list"), 2);
+
+        conn.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn tool_cache_respects_half_budget_guardrail_and_charges_clones() {
+    use mcpcli::budget::ByteBudget;
+    use mcpcli::mcp::McpOpError;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (script, log) = write_cache_test_server(temp.path());
+    let cfg = cache_server_config(&script, &log, "normal");
+
+    let budget = ByteBudget::new(128 * 1024);
+    let limits = McpLimits {
+        budget: budget.clone(),
+        ..McpLimits::default()
+    };
+    let mut conn = McpConnection::connect_with_limits(&cfg, BUDGET, limits)
+        .await
+        .unwrap();
+
+    // Hold > 50% of budget externally: catalog must not be stored in cache.
+    let pressure = budget.try_acquire(70 * 1024).unwrap();
+    let before = budget.used();
+    let tools = conn.list_tools(BUDGET).await.unwrap();
+    assert!(!tools.is_empty());
+    drop(tools);
+    assert_eq!(
+        budget.used(),
+        before,
+        "catalog must not be cached when budget.used() > budget.limit() / 2"
+    );
+    assert_eq!(wire_count(&log, "tools/list"), 1);
+
+    // Second call under pressure must miss cache and re-fetch.
+    let _ = conn.list_tools(BUDGET).await.unwrap();
+    assert_eq!(wire_count(&log, "tools/list"), 2);
+
+    // Release pressure: next list stores in cache, and cloning charges ByteBudget.
+    drop(pressure);
+    let baseline = budget.used();
+    let pages = conn.list_tool_pages(BUDGET).await.unwrap();
+    let with_clone = budget.used();
+    drop(pages);
+    let cached_only = budget.used();
+    assert!(cached_only > baseline, "catalog should now be cached");
+    assert!(
+        with_clone > cached_only,
+        "cloned pages must acquire their own ByteLease"
+    );
+    assert_eq!(wire_count(&log, "tools/list"), 3);
+
+    // Exhaust remaining budget so cloning cached pages fails with memory_limit_exceeded.
+    let remaining = budget.limit() - budget.used();
+    let filler = budget.try_acquire(remaining.saturating_sub(16)).unwrap();
+    let err = conn.list_tool_pages(BUDGET).await.unwrap_err();
+    let op_err = err
+        .downcast_ref::<McpOpError>()
+        .expect("expected McpOpError on clone budget exhaustion");
+    assert_eq!(op_err.code, 1);
+    assert_eq!(op_err.kind, "memory_limit_exceeded");
+    let daemon_failure = mcpcli::daemon::mcp_error_for_server(err, false, Some("srv"));
+    assert_eq!(daemon_failure.code, 1);
+    assert_eq!(daemon_failure.kind, "memory_limit_exceeded");
+    drop(filler);
+
+    conn.close().await.unwrap();
+    drop(conn);
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn resources_list_and_read_attach_stderr_tail_on_server_crash() {
+    use tokio::time::Instant;
+
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("crash_resources.py");
+    std::fs::write(
+        &script,
+        r#"import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method == "server/discover":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {"code": -32601, "message": "not supported"}
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "initialize":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": "2026-07-28",
+                "capabilities": {"resources": {}},
+                "serverInfo": {"name": "res-crash", "version": "1.0"}
+            }
+        }) + "\n")
+        sys.stdout.flush()
+    elif method in ("resources/list", "resources/read"):
+        sys.stderr.write(f"fatal crash on {method}\n")
+        sys.stderr.flush()
+        sys.exit(1)
+"#,
+    )
+    .unwrap();
+
+    let cfg = ServerConfig::Stdio {
+        command: python(),
+        args: vec![script.display().to_string()],
+        env: BTreeMap::new(),
+        cwd: None,
+        description: None,
+        enabled: true,
+        timeout: None,
+    };
+
+    let mut conn_list = McpConnection::connect(&cfg, BUDGET).await.unwrap();
+    let err = conn_list
+        .list_resources(Instant::now() + BUDGET)
+        .await
+        .unwrap_err();
+    assert!(
+        err.stderr_tail
+            .as_deref()
+            .is_some_and(|s| s.contains("fatal crash on resources/list")),
+        "expected stderr_tail on list_resources crash, got: {err:?}"
+    );
+    let _ = conn_list.close().await;
+
+    let mut conn_read = McpConnection::connect(&cfg, BUDGET).await.unwrap();
+    let err = conn_read
+        .read_resource_raw("file:///boom.txt", Instant::now() + BUDGET)
+        .await
+        .unwrap_err();
+    assert!(
+        err.stderr_tail
+            .as_deref()
+            .is_some_and(|s| s.contains("fatal crash on resources/read")),
+        "expected stderr_tail on read_resource_raw crash, got: {err:?}"
+    );
+    let _ = conn_read.close().await;
+}

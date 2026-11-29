@@ -21,7 +21,7 @@ use super::types::{
     failure, failure_with_outcome, should_ignore_notification,
 };
 
-pub const SKILL_RESOURCE_MAX_FRAME_BYTES: usize = 32 << 20;
+pub const RESOURCE_READ_MAX_FRAME_BYTES: usize = 32 << 20;
 
 pub(super) enum ObserveOutcome {
     NotMatched,
@@ -68,6 +68,8 @@ impl Ingress {
                     | "tools/call"
                     | "skills/list"
                     | "skills/get"
+                    | "resources/list"
+                    | "resources/templates/list"
                     | "resources/read"
                     | "resources/directory/read"
                     | "tasks/get"
@@ -80,6 +82,8 @@ impl Ingress {
                             "tools/call" => "tools/call",
                             "skills/list" => "skills/list",
                             "skills/get" => "skills/get",
+                            "resources/list" => "resources/list",
+                            "resources/templates/list" => "resources/templates/list",
                             "resources/read" => "resources/read",
                             "resources/directory/read" => "resources/directory/read",
                             "tasks/get" => "tasks/get",
@@ -160,7 +164,7 @@ impl Ingress {
             )
         });
         if reading_resource {
-            default_limit.min(SKILL_RESOURCE_MAX_FRAME_BYTES)
+            default_limit.min(RESOURCE_READ_MAX_FRAME_BYTES)
         } else {
             default_limit
         }
@@ -419,8 +423,18 @@ impl Ingress {
                             res.meta = None;
                         }
                     }
-                    ("resources/directory/read", ServerResult::ListResourcesResult(res)) => {
+                    (
+                        "resources/directory/read" | "resources/list",
+                        ServerResult::ListResourcesResult(res),
+                    ) => {
                         res.resources.clear();
+                        res.meta = None;
+                    }
+                    (
+                        "resources/templates/list",
+                        ServerResult::ListResourceTemplatesResult(res),
+                    ) => {
+                        res.resource_templates.clear();
                         res.meta = None;
                     }
                     ("initialize", ServerResult::InitializeResult(_))
@@ -1226,7 +1240,7 @@ mod tests {
         ingress.track(&read_req);
         assert_eq!(
             ingress.active_response_limit(512 << 20),
-            SKILL_RESOURCE_MAX_FRAME_BYTES
+            RESOURCE_READ_MAX_FRAME_BYTES
         );
         // Tight budget smaller than 4x wire_len must still fail with FrameTooLarge, not MemoryExhausted.
         let tiny_budget = ByteBudget::new(1024);
@@ -1483,6 +1497,100 @@ mod tests {
             panic!("expected completed payload");
         };
         assert!(result.is_empty());
+        drop(msg);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn resources_list_and_templates_clear_sdk_items_while_preserving_cursor() {
+        let budget = ByteBudget::new(1 << 20);
+        let ingress = Ingress::default();
+        let _capture = ingress.capture().unwrap();
+
+        let list_req: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "resources/list",
+            "params": {}
+        }))
+        .unwrap();
+        ingress.track(&list_req);
+        let list_raw = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "result": {
+                "resources": [{"uri": "file:///a.txt", "name": "a"}],
+                "nextCursor": "cur-2",
+                "_meta": {"extra": "drop-me"}
+            }
+        }))
+        .unwrap();
+        let ObserveOutcome::Captured(msg) = ingress
+            .observe_bytes(&list_raw, 1 << 20, &budget, false)
+            .unwrap()
+        else {
+            panic!("expected captured resources/list");
+        };
+        let ServerJsonRpcMessage::Response(resp) = &**msg else {
+            panic!("expected response");
+        };
+        let ServerResult::ListResourcesResult(res) = &resp.result else {
+            panic!("expected ListResourcesResult");
+        };
+        assert!(res.resources.is_empty());
+        assert!(res.meta.is_none());
+        assert_eq!(res.next_cursor.as_deref(), Some("cur-2"));
+        let (method, val, lease) = ingress.take().unwrap();
+        assert_eq!(method, "resources/list");
+        let val = val.unwrap();
+        assert_eq!(val["result"]["resources"][0]["uri"], "file:///a.txt");
+        assert_eq!(val["result"]["_meta"]["extra"], "drop-me");
+        drop(val);
+        drop(lease);
+        drop(msg);
+
+        let tmpl_req: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "resources/templates/list",
+            "params": {}
+        }))
+        .unwrap();
+        ingress.track(&tmpl_req);
+        let tmpl_raw = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "result": {
+                "resourceTemplates": [{"uriTemplate": "file:///{path}", "name": "files"}],
+                "nextCursor": "tcur-2",
+                "_meta": {"extra": "drop-me"}
+            }
+        }))
+        .unwrap();
+        let ObserveOutcome::Captured(msg) = ingress
+            .observe_bytes(&tmpl_raw, 1 << 20, &budget, false)
+            .unwrap()
+        else {
+            panic!("expected captured resources/templates/list");
+        };
+        let ServerJsonRpcMessage::Response(resp) = &**msg else {
+            panic!("expected response");
+        };
+        let ServerResult::ListResourceTemplatesResult(res) = &resp.result else {
+            panic!("expected ListResourceTemplatesResult");
+        };
+        assert!(res.resource_templates.is_empty());
+        assert!(res.meta.is_none());
+        assert_eq!(res.next_cursor.as_deref(), Some("tcur-2"));
+        let (method, val, lease) = ingress.take().unwrap();
+        assert_eq!(method, "resources/templates/list");
+        let val = val.unwrap();
+        assert_eq!(
+            val["result"]["resourceTemplates"][0]["uriTemplate"],
+            "file:///{path}"
+        );
+        drop(val);
+        drop(lease);
         drop(msg);
         assert_eq!(budget.used(), 0);
     }

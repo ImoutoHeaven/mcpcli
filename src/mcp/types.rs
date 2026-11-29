@@ -25,6 +25,8 @@ use tokio_util::sync::CancellationToken;
 use crate::budget::{ByteBudget, ByteLease, Leased, format_bytes};
 
 pub const EVENTS_EXTENSION_ID: &str = "io.modelcontextprotocol/events";
+pub const OAUTH_CLIENT_CREDENTIALS_EXTENSION_ID: &str =
+    "io.modelcontextprotocol/oauth-client-credentials";
 
 pub const MAX_CONNECT: Duration = Duration::from_secs(30);
 pub const MAX_RESPONSE_BYTES: usize = 512 * 1024 * 1024;
@@ -206,6 +208,7 @@ impl std::error::Error for McpOpError {}
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CallOptions<'a> {
     pub expected_schema: Option<&'a crate::schema::ExpectedSchema>,
+    pub refresh: bool,
 }
 
 /// Outcome of a `tools/call` dispatch supporting both synchronous results and SEP-2663 tasks.
@@ -312,7 +315,7 @@ pub(super) fn routing_header_payload_bound(value: &str) -> usize {
     value.len().div_ceil(3).saturating_mul(4).saturating_add(10)
 }
 
-/// Strip 2026-07-28 extensions (`events`, `tasks`) from legacy `<= 2025-11-25` `initialize` requests.
+/// Strip 2026-07-28 extensions (`events`, `tasks`, `oauth-client-credentials`) from legacy `<= 2025-11-25` `initialize` requests.
 pub(super) fn strip_modern_extensions_for_legacy_initialize(message: &mut ClientJsonRpcMessage) {
     if let ClientJsonRpcMessage::Request(request) = message
         && let ClientRequest::InitializeRequest(init) = &mut request.request
@@ -321,6 +324,7 @@ pub(super) fn strip_modern_extensions_for_legacy_initialize(message: &mut Client
     {
         extensions.remove(EVENTS_EXTENSION_ID);
         extensions.remove(TASKS_EXTENSION_ID);
+        extensions.remove(OAUTH_CLIENT_CREDENTIALS_EXTENSION_ID);
         if extensions.is_empty() {
             init.params.capabilities.extensions = None;
         }
