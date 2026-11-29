@@ -1953,7 +1953,7 @@ def v09_cross_server_grep(f):
     alpha_tools = json.dumps([
         {"name": "read_file", "description": "Read a UTF-8 file", "inputSchema": {"type": "object"}},
         {"name": "write_file", "description": "Write file; see read_file", "inputSchema": {"type": "object"}},
-        {"name": "Zeta_Read", "description": "Uppercase name check", "inputSchema": {"type": "object"}},
+        {"name": "Zeta_Read", "description": "Uppercase name\r\nforged_srv / forged_tool\tcheck", "inputSchema": {"type": "object"}},
     ])
     beta_tools = json.dumps([
         {"name": "read_db", "description": "Query database", "inputSchema": {"type": "object"}},
@@ -1989,10 +1989,12 @@ def v09_cross_server_grep(f):
     }
     f.save_config()
 
-    # Exit 2 validation checks (pattern, limit, unknown/disabled server, oneshot+connected-only).
+    # Exit 2 validation checks (pattern, limit, server count, unknown/disabled server, oneshot+connected-only).
     assert f.fail("grep", "", code=2)["kind"] == "invalid_pattern"
+    assert f.fail("grep", "a" * 4097, code=2)["kind"] == "invalid_pattern"
     assert f.fail("grep", "read", "--limit", "0", code=2)["kind"] == "invalid_limit"
     assert f.fail("grep", "read", "--limit", "1001", code=2)["kind"] == "invalid_limit"
+    assert f.fail("grep", "read", *[arg for _ in range(65) for arg in ("--server", "alpha")], code=2)["kind"] == "invalid_arguments"
     assert f.fail("grep", "read", "--server", "missing", code=2)["kind"] == "unknown_server"
     assert f.fail("grep", "read", "--server", "disabled_srv", code=2)["kind"] == "server_disabled"
     assert f.fail("--oneshot", "grep", "read", "--connected-only", code=2)["kind"] == "mode"
@@ -2021,10 +2023,14 @@ def v09_cross_server_grep(f):
     cs = f.value("grep", "READ", "--server", "alpha", "--server", "beta", "--case-sensitive")
     assert [(m["server"], m["name"]) for m in cs["matches"]] == [("beta", "list_tables")]
 
-    # --text output: matches, zero matches (empty stdout), and stderr diagnostic on error.
+    # --text output: matches, multiline folding against row forgery, zero matches, and stderr error line.
     txt = f.invoke("--text", "grep", "read_file", "--server", "alpha")
     assert txt.stdout == "alpha / read_file\tRead a UTF-8 file\nalpha / write_file\tWrite file; see read_file\n"
     assert txt.stderr == ""
+
+    fold_txt = f.invoke("--text", "grep", "Zeta_Read", "--server", "alpha")
+    assert fold_txt.stdout == "alpha / Zeta_Read\tUppercase name forged_srv / forged_tool check\n"
+    assert res["matches"][0]["description"] == "Uppercase name forged_srv / forged_tool check"
 
     empty_txt = f.invoke("--text", "grep", "no_such_tool_xyz", "--server", "alpha")
     assert empty_txt.stdout == ""
@@ -2067,6 +2073,80 @@ def v09_cross_server_grep(f):
         ("beta", "list_tables"),
     ]
 
+    # Spec c.2: --oneshot grep across 6 servers where the first 4 hang 5s on session close
+    # releases concurrency slots immediately (no starvation on servers 5..6) and obeys deadline.
+    import http.server
+
+    class SlowCloseGrepHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_DELETE(self):
+            idx = int(self.path.rsplit("/", 1)[-1])
+            if 1 <= idx <= 4:
+                time.sleep(5.0)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_POST(self):
+            idx = int(self.path.rsplit("/", 1)[-1])
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            if "id" not in req:
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            req_id = req["id"]
+            method = req.get("method")
+            extra = {}
+            if method == "initialize":
+                extra["Mcp-Session-Id"] = f"sess-{idx}"
+                payload = {"jsonrpc": "2.0", "id": req_id, "result": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": f"sc{idx}", "version": "1"},
+                }}
+            elif method == "tools/list":
+                payload = {"jsonrpc": "2.0", "id": req_id, "result": {
+                    "tools": [{"name": f"sc_read_{idx}", "description": "ok", "inputSchema": {"type": "object"}}]
+                }}
+            else:
+                payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "no"}}
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            for k, v in extra.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    sc_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowCloseGrepHandler)
+    threading.Thread(target=sc_srv.serve_forever, daemon=True).start()
+    try:
+        sc_names = [f"sc{i}" for i in range(1, 7)]
+        for i, name in enumerate(sc_names, 1):
+            f.settings["servers"][name] = {
+                "transport": "http",
+                "url": f"http://127.0.0.1:{sc_srv.server_port}/mcp/{i}",
+            }
+        f.save_config()
+        t0 = time.monotonic()
+        sc_args = [arg for name in sc_names for arg in ("--server", name)]
+        sc_out = f.value("--oneshot", "grep", "sc_read_", *sc_args, timeout=1)
+        sc_elapsed = time.monotonic() - t0
+        assert len(sc_out["matches"]) == 6
+        assert sc_out["errors"] == []
+        assert sc_elapsed < 1.8, f"expected --oneshot --timeout 1 grep < 1.8s, got {sc_elapsed:.3f}s"
+    finally:
+        for name in [f"sc{i}" for i in range(1, 7)]:
+            f.settings["servers"].pop(name, None)
+        f.save_config()
+        sc_srv.shutdown()
+        sc_srv.server_close()
+
     # Exit code priority: 5 when 0 succeeded and all errors are timeout; 4 when 0 succeeded and non-timeout error.
     f.value("daemon", "start", session="timeout-only", timeout=None)
     only_timeout = f.invoke("grep", "read", "--server", "slow", timeout=1, session="timeout-only", code=5)
@@ -2096,6 +2176,7 @@ def v09_oauth_cimd_and_client_credentials(f):
         "authorize_client_ids": [],
         "dcr_calls": 0,
         "m2m_calls": [],
+        "override_m2m_calls": [],
         "active_tokens": {},
         "force_401_once": set(),
     }
@@ -2188,6 +2269,27 @@ def v09_oauth_cimd_and_client_credentials(f):
                     })
                 else:
                     self._json(400, {"error": "unsupported_grant_type"})
+            elif self.path == "/oauth/override-token":
+                form = urllib.parse.parse_qs(raw)
+                auth = self.headers.get("Authorization", "")
+                if auth.startswith("Basic "):
+                    decoded = base64.b64decode(auth[6:]).decode("utf-8")
+                    cid, csec = decoded.split(":", 1)
+                else:
+                    cid = form.get("client_id", [""])[0]
+                    csec = form.get("client_secret", [""])[0]
+                scope = form.get("scope", [""])[0]
+                with lock:
+                    idx = len(state["override_m2m_calls"]) + 1
+                    state["override_m2m_calls"].append({"cid": cid, "csec": csec, "scope": scope})
+                    tok = f"OVR_TOK_{idx}"
+                    state["active_tokens"][tok] = cid
+                self._json(200, {
+                    "access_token": tok,
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "scope": scope or "api:read",
+                })
             elif self.path == "/mcp":
                 auth = self.headers.get("Authorization", "")
                 tok = auth[7:] if auth.startswith("Bearer ") else ""
@@ -2262,8 +2364,42 @@ def v09_oauth_cimd_and_client_credentials(f):
                     "account": "cfg",
                 },
             },
+            "mixed_auth_srv": {
+                "transport": "http",
+                "url": f"{base_url}/mcp",
+                "oauth": {
+                    "callback_port": 49152,
+                    "callback_path": "/oauth/cb",
+                    "client_metadata_url": cimd_url,
+                    "account": "mixed",
+                },
+            },
+            "override_policy_srv": {
+                "transport": "http",
+                "url": f"{base_url}/mcp",
+                "oauth": {
+                    "grant_type": "authorization_code",
+                    "auth_server_metadata_url": f"{base_url}/.well-known/oauth-authorization-server/issuer",
+                    "client_id": "shared-override-cid",
+                    "client_secret": "cfg-static-secret-must-not-leak",
+                    "scopes": ["api:read"],
+                    "account": "ovr",
+                },
+            },
         }
         f.save_config()
+
+        # CIMD --client-metadata-url rejects encoded separators, double-encoded '..', triple slash, and trailing dot.
+        for bad_cimd in [
+            "https://client.example/a%2fb.json",
+            "https://client.example/a/%252e%252e/b.json",
+            "https:///client.example/meta.json",
+            "https://client.example./meta.json",
+        ]:
+            assert f.fail(
+                "auth", "login", "m2m_stdin", "--client-metadata-url", bad_cimd, "--no-browser", code=2
+            )["kind"] == "arguments"
+        assert state["dcr_calls"] == 0
 
         # --client-name conflicts with configured oauth.client_metadata_url -> exit 2 (arguments).
         assert f.fail("auth", "login", "cimd_srv", "--client-name", "bad", "--no-browser", code=2)["kind"] == "arguments"
@@ -2317,6 +2453,74 @@ def v09_oauth_cimd_and_client_credentials(f):
         assert len(state["m2m_calls"]) == 3
         assert state["m2m_calls"][2]["cid"] == "cfg-cid"
         assert state["m2m_calls"][2]["csec"] == "cfg-secret-do-not-persist"
+
+        # CLI --grant client-credentials overrides heterogeneous authorization_code fields in mcpcli.json,
+        # while still rejecting explicit CLI --callback-port conflicts.
+        assert f.fail(
+            "auth", "login", "mixed_auth_srv",
+            "--grant", "client-credentials",
+            "--callback-port", "49152",
+            "--client-id", "mixed-cid",
+            "--client-secret-stdin",
+            input_text="mixed-secret\n",
+            code=2,
+        )["kind"] == "arguments"
+        mixed_login = f.value(
+            "auth", "login", "mixed_auth_srv",
+            "--grant", "client-credentials",
+            "--client-id", "mixed-cid",
+            "--client-secret-stdin",
+            "--token-endpoint", f"{base_url}/oauth/token",
+            input_text="mixed-secret\n",
+        )
+        assert mixed_login["authenticated"] is True
+        mixed_call = f.value("call", "mixed_auth_srv", "whoami")
+        assert mixed_call["result"]["content"][0]["text"] == "M2M_TOK_4"
+
+        # Spec c.1: explicit grant_type="authorization_code" + path-bearing auth_server_metadata_url + client_secret
+        # overridden via CLI --grant client-credentials --token-endpoint --client-secret-stdin:
+        # 1) active session works in auth status & prepare_token (call);
+        # 2) on 401/expiry, static client_secret is NEVER sent to override token_endpoint;
+        # 3) editing mcpcli.json grant_type or scopes immediately invalidates even an unexpired session.
+        ovr_login = f.value(
+            "auth", "login", "override_policy_srv",
+            "--grant", "client-credentials",
+            "--token-endpoint", f"{base_url}/oauth/override-token",
+            "--client-secret-stdin",
+            input_text="stdin-override-secret\n",
+        )
+        assert ovr_login["authenticated"] is True
+        ovr_status = f.value("auth", "status", "override_policy_srv")
+        assert ovr_status["authenticated"] is True
+        assert ovr_status["grantType"] == "client_credentials"
+        ovr_call = f.value("--oneshot", "call", "override_policy_srv", "whoami")
+        assert ovr_call["result"]["content"][0]["text"] == "OVR_TOK_1"
+        assert len(state["override_m2m_calls"]) == 1
+        assert state["override_m2m_calls"][0]["csec"] == "stdin-override-secret"
+
+        # Expire OVR_TOK_1 on disk -> status flips false, call fails with auth_required without sending static secret.
+        creds_doc = json.loads(cred_file.read_text(encoding="utf-8"))
+        ovr_key = f"{base_url}/mcp#account=ovr"
+        creds_doc["resources"][ovr_key]["expires_at"] = 0
+        cred_file.write_text(json.dumps(creds_doc), encoding="utf-8")
+        assert f.value("auth", "status", "override_policy_srv")["authenticated"] is False
+        assert f.fail("--oneshot", "call", "override_policy_srv", "whoami", code=4)["kind"] == "auth_required"
+        assert len(state["override_m2m_calls"]) == 1
+
+        # Re-login with unexpired OVR_TOK_2, then edit scopes / grant_type in mcpcli.json -> immediate rejection.
+        f.value(
+            "auth", "login", "override_policy_srv",
+            "--grant", "client-credentials",
+            "--token-endpoint", f"{base_url}/oauth/override-token",
+            "--client-secret-stdin",
+            input_text="stdin-override-secret\n",
+        )
+        assert f.value("auth", "status", "override_policy_srv")["authenticated"] is True
+        f.settings["servers"]["override_policy_srv"]["oauth"]["scopes"] = ["api:read", "api:admin"]
+        f.save_config()
+        assert f.value("auth", "status", "override_policy_srv")["authenticated"] is False
+        assert f.fail("--oneshot", "call", "override_policy_srv", "whoami", code=4)["kind"] == "auth_required"
+        assert len(state["override_m2m_calls"]) == 2
     finally:
         srv.shutdown()
         srv.server_close()
@@ -2386,9 +2590,11 @@ def v09_generic_resources(f):
     os_inline = f.value("--oneshot", "resources", "read", "res", "file:///bundle.bin", "--inline-media")
     assert os_inline["contents"][0]["text"] == "bundle header"
 
-    # Server without resources capability fails locally with exit 4 (mcp_protocol).
+    # Server without resources capability fails locally with exit 4 (mcp_protocol); invalid URIs fail with exit 2.
     assert f.fail("resources", "list", "nores", code=4)["kind"] == "mcp_protocol"
     assert f.fail("--oneshot", "resources", "read", "nores", "file:///doc.txt", code=4)["kind"] == "mcp_protocol"
+    assert f.fail("resources", "read", "res", "file:///doc\ntxt", code=2)["kind"] == "arguments"
+    assert f.fail("resources", "read", "res", "file:///" + "a" * 8200, code=2)["kind"] == "arguments"
 
 
 CASES = [
