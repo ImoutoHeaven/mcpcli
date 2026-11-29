@@ -1625,6 +1625,10 @@ def v07_call_dual_clock_progress_and_force_reset(f):
     err_upper = f.fail("call", "state", "echo", "--max-timeout", "86401", timeout=1, code=2)
     assert err_upper["kind"] == "invalid_timeout"
 
+    # Warm the daemon, connection, and catalog before testing call deadlines.
+    f.value("tools", "state")
+    assert not f.events("call")
+
     # Unbounded default (no --max-timeout): progresses every 0.3s for ~2.1s under --timeout 1.
     for extra in ([], ["--oneshot"]):
         res = f.value(
