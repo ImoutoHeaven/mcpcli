@@ -19,15 +19,6 @@ pub enum OAuthGrantType {
     ClientCredentials,
 }
 
-impl OAuthGrantType {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::AuthorizationCode => "authorization_code",
-            Self::ClientCredentials => "client_credentials",
-        }
-    }
-}
-
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OAuthConfig {
@@ -728,36 +719,96 @@ pub fn validate_client_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate a CIMD URL: check the raw path before `Url::parse` normalization to reject
-/// root-only paths and `.` / `..` segments, then apply standard OAuth endpoint URL checks.
+fn decode_percent_once(input: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == b'%' {
+            if i + 2 >= input.len() {
+                bail!("invalid percent-encoding in client_metadata_url");
+            }
+            let hi = (input[i + 1] as char).to_digit(16).ok_or_else(|| {
+                anyhow::anyhow!("invalid percent-encoding in client_metadata_url")
+            })?;
+            let lo = (input[i + 2] as char).to_digit(16).ok_or_else(|| {
+                anyhow::anyhow!("invalid percent-encoding in client_metadata_url")
+            })?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(input[i]);
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn contains_encoded_separator(bytes: &[u8]) -> bool {
+    bytes.windows(3).any(|w| {
+        w[0] == b'%'
+            && ((w[1] == b'2' && w[2].eq_ignore_ascii_case(&b'f'))
+                || (w[1] == b'5' && w[2].eq_ignore_ascii_case(&b'c')))
+    })
+}
+
+/// Validate a CIMD URL before and after `Url::parse` so path traversal, encoded separators,
+/// empty segments, and trailing-dot hosts cannot diverge across parsers.
 pub fn validate_client_metadata_url(raw: &str, allow_loopback: bool) -> Result<reqwest::Url> {
-    if raw.trim() != raw || raw.chars().any(char::is_control) || raw.contains('\\') {
+    if raw.is_empty()
+        || !raw
+            .bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && b != b'\\')
+    {
         bail!("invalid client_metadata_url URL");
     }
     let Some((_, rest)) = raw.split_once("://") else {
         bail!("invalid client_metadata_url URL");
     };
+    if rest.starts_with('/') {
+        bail!("invalid client_metadata_url URL");
+    }
     let before_qf = rest.split(['?', '#']).next().unwrap_or(rest);
     let Some(slash) = before_qf.find('/') else {
         bail!("client_metadata_url must include a non-root path");
     };
-    let raw_path = &before_qf[slash..];
-    if !raw_path.split('/').any(|seg| !seg.is_empty()) {
+    if slash == 0 {
+        bail!("invalid client_metadata_url URL");
+    }
+    let raw_segments = &before_qf[slash + 1..];
+    if raw_segments.is_empty() {
         bail!("client_metadata_url must include a non-root path");
     }
-    for seg in raw_path.split('/') {
-        if seg == "."
-            || seg == ".."
-            || seg.eq_ignore_ascii_case("%2e")
-            || seg.eq_ignore_ascii_case("%2e%2e")
-            || seg.eq_ignore_ascii_case(".%2e")
-            || seg.eq_ignore_ascii_case("%2e.")
-        {
-            bail!("client_metadata_url path must not contain '.' or '..' segments");
+    for seg in raw_segments.split('/') {
+        let mut cur = seg.as_bytes().to_vec();
+        for depth in 0..=8 {
+            if cur.is_empty()
+                || cur == b"."
+                || cur == b".."
+                || cur.contains(&b'/')
+                || cur.contains(&b'\\')
+                || cur.iter().any(|&b| b < 0x20 || b == 0x7f)
+                || contains_encoded_separator(&cur)
+            {
+                bail!("client_metadata_url path contains an invalid segment");
+            }
+            let next = decode_percent_once(&cur)?;
+            if next == cur {
+                break;
+            }
+            if depth == 8 {
+                bail!("excessive percent-encoding in client_metadata_url");
+            }
+            cur = next;
         }
     }
     let url =
         crate::oauth_url::validate_oauth_endpoint_url(raw, "client_metadata_url", allow_loopback)?;
+    let Some(host) = url.host_str() else {
+        bail!("invalid client_metadata_url URL");
+    };
+    if host.ends_with('.') {
+        bail!("client_metadata_url host must not end with '.'");
+    }
     if url.path() == "/" {
         bail!("client_metadata_url must include a non-root path");
     }
@@ -838,9 +889,10 @@ fn validate_oauth_config(
         }
         validate_client_name(cname).with_context(|| format!("server {name}: invalid oauth"))?;
     }
-    if let Some(ref cimd_url) = oauth.client_metadata_url {
-        validate_client_metadata_url(cimd_url, allow_loopback)
+    if let Some(ref mut cimd_url) = oauth.client_metadata_url {
+        let validated = validate_client_metadata_url(cimd_url, allow_loopback)
             .with_context(|| format!("server {name}: invalid oauth.client_metadata_url"))?;
+        *cimd_url = validated.to_string();
     }
     if let Some(port) = oauth.callback_port
         && port == 0
@@ -1408,10 +1460,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mcpcli.json");
 
-        // Valid CIMD config on remote HTTPS server.
+        // Valid CIMD config on remote HTTPS server normalizes host and default port.
         std::fs::write(
             &path,
-            r#"{"servers":{"h":{"transport":"http","url":"https://mcp.example.com/mcp","oauth":{"client_metadata_url":"https://client.example.com/oauth/client.json"}}}}"#,
+            r#"{"servers":{"h":{"transport":"http","url":"https://mcp.example.com/mcp","oauth":{"client_metadata_url":"HTTPS://Client.Example.COM:443/oauth/client.json"}}}}"#,
         )
         .unwrap();
         let loaded_cimd = LoadedConfig::load(&path).unwrap();
@@ -1463,18 +1515,35 @@ mod tests {
             "https://client.example.com",
             "https://client.example.com/",
             "https://client.example.com//",
+            "https:///client.example.com/client.json",
+            "https://client.example.com.",
+            "https://client.example.com./client.json",
+            "https://client.example.com.:443/client.json",
+            "https://client.example.com/a//client.json",
+            "https://client.example.com/a/",
             "https://client.example.com/.",
             "https://client.example.com/..",
             "https://client.example.com/./client.json",
             "https://client.example.com/a/../client.json",
             "https://client.example.com/a/.",
             "https://client.example.com/a/%2e%2e/client.json",
+            "https://client.example.com/a/%252e%252e/client.json",
             "https://client.example.com/a/%2E/client.json",
+            "https://client.example.com/a%2fb.json",
+            "https://client.example.com/a%2Fb.json",
+            "https://client.example.com/a%252fb.json",
+            "https://client.example.com/a%5cb.json",
+            "https://client.example.com/a%5Cb.json",
+            "https://client.example.com/a%255cb.json",
+            "https://client.example.com/a%zzb.json",
             "https://client.example.com/a\\..\\client.json",
             "https://client.example.com/a/.\t./client.json",
+            "https://client.example.com/client file.json",
+            "https://client.example.com/日本語.json",
             " https://client.example.com/client.json",
             "http://127.0.0.1:9000/client.json",
             "https://169.254.169.254/client.json",
+            "https://[64:ff9b::127.0.0.1]/client.json",
             "https://user:pass@client.example.com/client.json",
             "https://client.example.com/client.json#frag",
         ] {

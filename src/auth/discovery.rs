@@ -243,25 +243,57 @@ pub(super) async fn ensure_resolved_host_allowed(
     let Some(host) = url.host_str() else {
         bail!("invalid {label} URL");
     };
-    if parse_url_host_ip(host).is_some() {
+    if let Some(ip) = parse_url_host_ip(host) {
+        if is_disallowed_remote_oauth_ip(ip) {
+            bail!(
+                "{label} resolved to a loopback, private, or metadata address for non-loopback MCP servers"
+            );
+        }
         return Ok(());
     }
     let port = url.port_or_known_default().unwrap_or(443);
-    if let Ok(Ok(addrs)) = timeout(
+    let addrs: Vec<SocketAddr> = timeout(
         Duration::from_secs(3),
         tokio::net::lookup_host((host, port)),
     )
     .await
-    {
-        for addr in addrs {
-            if is_disallowed_remote_oauth_ip(addr.ip()) {
-                bail!(
-                    "{label} resolved to a loopback, private, or metadata address for non-loopback MCP servers"
-                );
-            }
+    .map_err(|_| anyhow::anyhow!("timed out resolving {label} host"))?
+    .map_err(|e| anyhow::anyhow!("cannot resolve {label} host: {e}"))?
+    .collect();
+    if addrs.is_empty() {
+        bail!("{label} resolved to no addresses");
+    }
+    for addr in addrs {
+        if is_disallowed_remote_oauth_ip(addr.ip()) {
+            bail!(
+                "{label} resolved to a loopback, private, or metadata address for non-loopback MCP servers"
+            );
         }
     }
     Ok(())
+}
+
+pub(super) fn validate_issuer_url(
+    raw: &str,
+    allow_loopback: bool,
+) -> Result<(reqwest::Url, String)> {
+    if raw.is_empty()
+        || raw.trim() != raw
+        || raw.chars().any(char::is_control)
+        || raw.contains(['?', '#'])
+    {
+        bail!(
+            "authorization server issuer must not include query, fragment, or control characters"
+        );
+    }
+    let issuer_url =
+        validate_oauth_endpoint_url(raw, "authorization server issuer", allow_loopback)?;
+    if issuer_url.query().is_some() || issuer_url.fragment().is_some() {
+        bail!("authorization server issuer must not include query or fragment");
+    }
+    let canonical = canonical_resource_url(raw)
+        .map_err(|e| anyhow::anyhow!("invalid authorization server issuer: {e}"))?;
+    Ok((issuer_url, canonical))
 }
 
 #[derive(Deserialize)]
@@ -428,13 +460,25 @@ pub(super) async fn discover_protected_resource(
         let json = read_bounded_json(resp)
             .await
             .map_err(|e| Failure::new(4, "mcp_protocol", format!("{e:#}")))?;
-        let meta: ProtectedResourceMetadata = serde_json::from_value(json).map_err(|_| {
+        let mut meta: ProtectedResourceMetadata = serde_json::from_value(json).map_err(|_| {
             Failure::new(
                 4,
                 "mcp_protocol",
                 "invalid OAuth protected resource metadata document",
             )
         })?;
+        if meta.resource.is_empty()
+            || meta.resource.trim() != meta.resource
+            || meta.resource.chars().any(char::is_control)
+            || meta.resource.contains('#')
+        {
+            return Err(Failure::new(
+                4,
+                "mcp_protocol",
+                "invalid protected resource identifier: resource must not contain fragment or control characters",
+            )
+            .into());
+        }
         let discovered_canonical = canonical_resource_url(&meta.resource).map_err(|e| {
             Failure::new(
                 4,
@@ -462,6 +506,7 @@ pub(super) async fn discover_protected_resource(
             )
             .into());
         }
+        meta.resource = discovered_canonical;
         return Ok(meta);
     }
     let detail = match last_status {
@@ -525,26 +570,30 @@ pub(super) async fn discover_authorization_server(
                 "invalid OAuth authorization server metadata document",
             )
         })?;
-        if let Some(ref meta_issuer) = meta.issuer {
-            let discovered_issuer = canonical_resource_url(meta_issuer).map_err(|e| {
+        let raw_issuer = meta
+            .issuer
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
                 Failure::new(
                     4,
                     "mcp_protocol",
-                    format!("invalid authorization server issuer: {e}"),
+                    "authorization server metadata document is missing issuer",
                 )
             })?;
-            if discovered_issuer != canonical_issuer {
-                return Err(Failure::new(
-                    4,
-                    "mcp_protocol",
-                    format!(
-                        "authorization server issuer mismatch: expected {}, got {}",
-                        safe_text(canonical_issuer),
-                        safe_text(&discovered_issuer)
-                    ),
-                )
-                .into());
-            }
+        let (_, discovered_issuer) = validate_issuer_url(raw_issuer, allow_loopback)
+            .map_err(|e| Failure::new(4, "mcp_protocol", e.to_string()))?;
+        if discovered_issuer != canonical_issuer {
+            return Err(Failure::new(
+                4,
+                "mcp_protocol",
+                format!(
+                    "authorization server issuer mismatch: expected {}, got {}",
+                    safe_text(canonical_issuer),
+                    safe_text(&discovered_issuer)
+                ),
+            )
+            .into());
         }
         validate_authorization_server_endpoints(&meta, allow_loopback, grant_type)?;
         return Ok(meta);
@@ -664,8 +713,7 @@ pub(super) async fn fetch_explicit_authorization_server_metadata(
     let raw_issuer = meta
         .issuer
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| {
             Failure::new(
                 4,
@@ -673,18 +721,10 @@ pub(super) async fn fetch_explicit_authorization_server_metadata(
                 "authorization server metadata document is missing issuer",
             )
         })?;
-    let issuer_url =
-        validate_oauth_endpoint_url(raw_issuer, "authorization server issuer", allow_loopback)
-            .map_err(|e| Failure::new(4, "mcp_protocol", e.to_string()))?;
-    validate_metadata_url_for_issuer(metadata_url, &issuer_url)
+    let (_, canonical_issuer) = validate_issuer_url(raw_issuer, allow_loopback)
         .map_err(|e| Failure::new(4, "mcp_protocol", e.to_string()))?;
-    let canonical_issuer = canonical_resource_url(raw_issuer).map_err(|e| {
-        Failure::new(
-            4,
-            "mcp_protocol",
-            format!("invalid authorization server issuer: {e}"),
-        )
-    })?;
+    validate_metadata_url_for_issuer(metadata_url.as_str(), raw_issuer, allow_loopback)
+        .map_err(|e| Failure::new(4, "mcp_protocol", e.to_string()))?;
     validate_authorization_server_endpoints(&meta, allow_loopback, grant_type)?;
     Ok((meta, canonical_issuer))
 }
@@ -799,18 +839,13 @@ pub(super) async fn discover_as_metadata(
             BearerChallenge::default(),
         ));
     }
-    let connect_cap = deadline
-        .saturating_duration_since(Instant::now())
-        .min(Duration::from_secs(15));
-    let probe_client = build_oauth_http_client(server_url.as_str(), true, connect_cap)
-        .map_err(|e| Failure::new(4, "mcp_transport", e.to_string()))?;
     let probe_budget = deadline
         .saturating_duration_since(Instant::now())
         .min(Duration::from_secs(10));
     if probe_budget.is_zero() {
         return Err(Failure::new(5, "timeout", "OAuth login timed out").into());
     }
-    let challenge = probe_mcp_server_challenge(&probe_client, server_url, probe_budget).await?;
+    let challenge = probe_mcp_server_challenge(oauth_client, server_url, probe_budget).await?;
     let prm_urls =
         protected_resource_metadata_urls(server_url, challenge.resource_metadata.as_deref())
             .map_err(|e| Failure::new(4, "mcp_protocol", e.to_string()))?;
@@ -818,10 +853,7 @@ pub(super) async fn discover_as_metadata(
         discover_protected_resource(oauth_client, &prm_urls, canonical_server_resource, deadline)
             .await?;
     let issuer_raw = &prm.authorization_servers[0];
-    let issuer_url =
-        validate_oauth_endpoint_url(issuer_raw, "authorization server issuer", allow_loopback)
-            .map_err(|e| Failure::new(4, "mcp_protocol", e.to_string()))?;
-    let canonical_issuer = canonical_resource_url(issuer_raw)
+    let (issuer_url, canonical_issuer) = validate_issuer_url(issuer_raw, allow_loopback)
         .map_err(|e| Failure::new(4, "mcp_protocol", e.to_string()))?;
     let asm = discover_authorization_server(
         oauth_client,

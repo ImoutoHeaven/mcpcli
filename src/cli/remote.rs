@@ -1107,37 +1107,19 @@ pub(super) async fn run_online(
                 if remaining.is_zero() {
                     return Err(Failure::new(5, "timeout", "OAuth login timed out").into());
                 }
-                let configured_scopes = oauth.as_ref().map_or(&[][..], |o| o.scopes.as_slice());
                 let (value, text) = auth::login(auth::LoginOptions {
                     server_name: server,
                     server_url: url,
+                    configured_oauth: oauth.as_ref(),
                     scopes,
-                    configured_scopes,
                     grant_type,
-                    configured_grant_type,
                     client_id: client_id.as_deref(),
-                    configured_client_id: oauth.as_ref().and_then(|o| o.client_id.as_deref()),
-                    client_secret: oauth.as_ref().and_then(|o| o.client_secret.as_deref()),
                     cli_client_secret: cli_client_secret.as_deref(),
                     client_metadata_url: client_metadata_url.as_deref(),
-                    configured_client_metadata_url: oauth
-                        .as_ref()
-                        .and_then(|o| o.client_metadata_url.as_deref()),
                     client_name: client_name.as_deref(),
-                    configured_client_name: oauth.as_ref().and_then(|o| o.client_name.as_deref()),
-                    callback_port: (*callback_port)
-                        .or_else(|| oauth.as_ref().and_then(|o| o.callback_port)),
-                    callback_path: callback_path
-                        .as_deref()
-                        .or_else(|| oauth.as_ref().and_then(|o| o.callback_path.as_deref())),
-                    auth_server_metadata_url: oauth
-                        .as_ref()
-                        .and_then(|o| o.auth_server_metadata_url.as_deref()),
+                    callback_port: *callback_port,
+                    callback_path: callback_path.as_deref(),
                     token_endpoint: token_endpoint.as_deref(),
-                    configured_token_endpoint: oauth
-                        .as_ref()
-                        .and_then(|o| o.token_endpoint.as_deref()),
-                    account: oauth.as_ref().and_then(|o| o.account.as_deref()),
                     no_browser: *no_browser,
                     budget: remaining,
                 })

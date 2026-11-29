@@ -1,10 +1,16 @@
-use crate::{platform, runtime::Lock};
+use super::challenge::canonical_resource_url;
+use crate::{
+    config::{OAuthConfig, OAuthGrantType},
+    oauth_url::{validate_metadata_url_for_issuer, validate_oauth_endpoint_url},
+    platform,
+    runtime::Lock,
+};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -19,7 +25,33 @@ fn store_version() -> u32 {
     1
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+fn normalized_scopes(items: &[String]) -> BTreeSet<&str> {
+    items
+        .iter()
+        .flat_map(|s| s.split_whitespace())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub(crate) fn oauth_policy_digest(cfg: Option<&OAuthConfig>) -> String {
+    fn trim_nonempty(raw: Option<&str>) -> Option<&str> {
+        raw.map(str::trim).filter(|s| !s.is_empty())
+    }
+    let scopes: Vec<&str> = cfg
+        .map(|c| normalized_scopes(&c.scopes).into_iter().collect())
+        .unwrap_or_default();
+    let payload = serde_json::json!([
+        cfg.and_then(|c| c.grant_type),
+        trim_nonempty(cfg.and_then(|c| c.client_id.as_deref())),
+        trim_nonempty(cfg.and_then(|c| c.client_metadata_url.as_deref())),
+        trim_nonempty(cfg.and_then(|c| c.token_endpoint.as_deref())),
+        trim_nonempty(cfg.and_then(|c| c.auth_server_metadata_url.as_deref())),
+        scopes,
+    ]);
+    platform::digest(&serde_json::to_vec(&payload).expect("OAuth policy tuple is JSON-safe"))
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct StoredCredential {
     pub resource: String,
     pub issuer: String,
@@ -31,6 +63,8 @@ pub struct StoredCredential {
     pub token_endpoint_auth_method: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_policy_digest: Option<String>,
     pub access_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
@@ -38,6 +72,199 @@ pub struct StoredCredential {
     pub expires_at: Option<u64>,
     #[serde(default)]
     pub scopes: Vec<String>,
+}
+
+impl std::fmt::Debug for StoredCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredCredential")
+            .field("resource", &self.resource)
+            .field("issuer", &self.issuer)
+            .field("token_endpoint", &self.token_endpoint)
+            .field("revocation_endpoint", &self.revocation_endpoint)
+            .field("client_id", &self.client_id)
+            .field(
+                "token_endpoint_auth_method",
+                &self.token_endpoint_auth_method,
+            )
+            .field("grant_type", &self.grant_type)
+            .field("oauth_policy_digest", &self.oauth_policy_digest)
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_at", &self.expires_at)
+            .field("scopes", &self.scopes)
+            .finish()
+    }
+}
+
+impl StoredCredential {
+    pub(super) fn parsed_grant_type(&self) -> Option<OAuthGrantType> {
+        match self.grant_type.as_deref() {
+            None | Some("authorization_code") => Some(OAuthGrantType::AuthorizationCode),
+            Some("client_credentials") => Some(OAuthGrantType::ClientCredentials),
+            Some(_) => None,
+        }
+    }
+
+    fn has_valid_endpoints(&self, resource_url: &str, allow_loopback: bool) -> bool {
+        self.parsed_grant_type().is_some()
+            && validate_oauth_endpoint_url(&self.resource, "resource", allow_loopback).is_ok()
+            && canonical_resource_url(&self.resource).ok().as_deref() == Some(resource_url)
+            && validate_oauth_endpoint_url(&self.token_endpoint, "token_endpoint", allow_loopback)
+                .is_ok()
+    }
+
+    pub(super) fn allows_session(
+        &self,
+        cfg: Option<&OAuthConfig>,
+        resource_url: &str,
+        allow_loopback: bool,
+    ) -> bool {
+        if !self.has_valid_endpoints(resource_url, allow_loopback) {
+            return false;
+        }
+        match self.oauth_policy_digest {
+            Some(ref saved) => saved == &oauth_policy_digest(cfg),
+            None => self.matches_oauth_policy(cfg, resource_url, allow_loopback),
+        }
+    }
+
+    pub(super) fn matches_oauth_policy(
+        &self,
+        cfg: Option<&OAuthConfig>,
+        resource_url: &str,
+        allow_loopback: bool,
+    ) -> bool {
+        let Some(cred_grant) = self.parsed_grant_type() else {
+            return false;
+        };
+        if !self.has_valid_endpoints(resource_url, allow_loopback) {
+            return false;
+        }
+        if let Some(ref saved) = self.oauth_policy_digest
+            && saved != &oauth_policy_digest(cfg)
+        {
+            return false;
+        }
+        let Some(cfg) = cfg else {
+            return true;
+        };
+        if let Some(cfg_grant) = cfg.grant_type
+            && cred_grant != cfg_grant
+        {
+            return false;
+        }
+        if let Some(ref cfg_te) = cfg.token_endpoint
+            && cfg_te.trim() != self.token_endpoint
+        {
+            return false;
+        }
+        if let Some(ref cfg_meta) = cfg.auth_server_metadata_url
+            && validate_metadata_url_for_issuer(cfg_meta.trim(), &self.issuer, allow_loopback)
+                .is_err()
+        {
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn resolvable_client_secret<'a>(
+        &self,
+        cfg: Option<&'a OAuthConfig>,
+        resource_url: &str,
+        allow_loopback: bool,
+    ) -> Option<&'a str> {
+        let cfg = cfg?;
+        if cfg.client_metadata_url.is_some() {
+            return None;
+        }
+        if cfg.client_id.as_deref() != Some(self.client_id.as_str()) {
+            return None;
+        }
+        let secret = cfg
+            .client_secret
+            .as_deref()
+            .filter(|s| !s.is_empty() && !s.contains('\0'))?;
+        if !self.matches_oauth_policy(Some(cfg), resource_url, allow_loopback) {
+            return None;
+        }
+        Some(secret)
+    }
+
+    pub(super) fn m2m_scopes_match(&self, configured_scopes: &[String]) -> bool {
+        let cfg_set = normalized_scopes(configured_scopes);
+        cfg_set.is_empty() || cfg_set == normalized_scopes(&self.scopes)
+    }
+}
+
+pub(super) fn csprng_fill(buf: &mut [u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut urandom = std::fs::File::open("/dev/urandom")?;
+        urandom.read_exact(buf)
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                algorithm: *mut core::ffi::c_void,
+                buffer: *mut u8,
+                len: u32,
+                flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        // SAFETY: `buf` points to valid writable storage of `buf.len()` bytes.
+        let status = unsafe {
+            BCryptGenRandom(
+                core::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "BCryptGenRandom failed with NTSTATUS {status:#x}"
+            )))
+        }
+    }
+}
+
+fn validate_explicit_parent_dir(parent: &Path) -> Result<PathBuf> {
+    let meta = std::fs::symlink_metadata(parent)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        bail!("MCPCLI_CREDENTIALS parent must be a real directory");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != platform::uid() || meta.mode() & 0o022 != 0 {
+            bail!("MCPCLI_CREDENTIALS parent directory has unsafe ownership or permissions");
+        }
+        let canon_parent = parent.canonicalize()?;
+        let canon_meta = std::fs::symlink_metadata(&canon_parent)?;
+        if !canon_meta.is_dir()
+            || canon_meta.uid() != platform::uid()
+            || canon_meta.mode() & 0o022 != 0
+        {
+            bail!("MCPCLI_CREDENTIALS parent directory has unsafe ownership or permissions");
+        }
+        Ok(canon_parent)
+    }
+    #[cfg(windows)]
+    {
+        let canon_parent = parent.canonicalize()?;
+        platform::private_dir(&canon_parent)
+            .context("MCPCLI_CREDENTIALS parent directory has unsafe ownership or permissions")?;
+        Ok(canon_parent)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -79,12 +306,12 @@ pub(super) fn resolve_store_location_readonly() -> Result<Option<PathBuf>> {
         }
         let parent = abs
             .parent()
-            .context("MCPCLI_CREDENTIALS must include a parent directory")?
-            .canonicalize()?;
+            .context("MCPCLI_CREDENTIALS must include a parent directory")?;
+        let canon_parent = validate_explicit_parent_dir(parent)?;
         let name = abs
             .file_name()
             .context("MCPCLI_CREDENTIALS must name a file")?;
-        return Ok(Some(parent.join(name)));
+        return Ok(Some(canon_parent.join(name)));
     }
     if let Some(rt) = non_empty_env("MCPCLI_RUNTIME_DIR") {
         let root = PathBuf::from(rt);
@@ -216,20 +443,7 @@ fn prepare_store_location_writable() -> Result<StoreLocation> {
                 explicit_override: true,
             });
         }
-        let meta = std::fs::symlink_metadata(parent)?;
-        if !meta.is_dir() || meta.file_type().is_symlink() {
-            bail!("MCPCLI_CREDENTIALS parent must be a real directory");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if meta.uid() != platform::uid()
-                || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
-            {
-                bail!("MCPCLI_CREDENTIALS parent directory has unsafe ownership or permissions");
-            }
-        }
-        let canon_parent = parent.canonicalize()?;
+        let canon_parent = validate_explicit_parent_dir(parent)?;
         return Ok(StoreLocation {
             file_path: canon_parent.join(file_name),
             explicit_override: true,
@@ -350,8 +564,13 @@ pub(super) async fn mutate_store<R>(
         bail!("OAuth credentials store exceeds the 1 MiB limit");
     }
     let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.tmp-{}-{seq}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp_path);
+    let mut rand_bytes = [0u8; 8];
+    csprng_fill(&mut rand_bytes).context("CSPRNG failure while creating credentials temp file")?;
+    let rand_hex: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp_path = parent.join(format!(
+        ".{file_name}.tmp-{}-{seq}-{rand_hex}",
+        std::process::id()
+    ));
     let mut tmp = platform::new_private_file(&tmp_path)?;
     let write_res = (|| -> Result<()> {
         tmp.write_all(&encoded)?;

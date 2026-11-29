@@ -43,12 +43,10 @@ pub fn is_disallowed_remote_oauth_ip(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_non_public_ipv4(v4);
             }
-            let seg0 = v6.segments()[0];
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00
-                || (seg0 & 0xffc0) == 0xfe80
+            let segs = v6.segments();
+            (segs[0] & 0xe000) != 0x2000
+                || (segs[0] == 0x2001 && (segs[1] < 0x0200 || segs[1] == 0x0db8))
+                || segs[0] == 0x2002
         }
     }
 }
@@ -115,11 +113,25 @@ pub fn validate_oauth_endpoint_url(
     }
 }
 
-/// Validate that `metadata_url` belongs to `issuer_url` per RFC 8414 §3.3 or OIDC Discovery 1.0.
+/// Validate that `metadata_raw` belongs to `issuer_raw` per RFC 8414 §3.3 or OIDC Discovery 1.0.
 pub fn validate_metadata_url_for_issuer(
-    metadata_url: &reqwest::Url,
-    issuer_url: &reqwest::Url,
+    metadata_raw: &str,
+    issuer_raw: &str,
+    allow_loopback: bool,
 ) -> Result<()> {
+    if issuer_raw.is_empty()
+        || issuer_raw.trim() != issuer_raw
+        || issuer_raw.chars().any(char::is_control)
+        || issuer_raw.contains(['?', '#'])
+    {
+        bail!(
+            "authorization server issuer must not include query, fragment, or control characters"
+        );
+    }
+    let metadata_url =
+        validate_oauth_endpoint_url(metadata_raw, "auth_server_metadata_url", allow_loopback)?;
+    let issuer_url =
+        validate_oauth_endpoint_url(issuer_raw, "authorization server issuer", allow_loopback)?;
     if issuer_url.query().is_some() || issuer_url.fragment().is_some() {
         bail!("authorization server issuer must not include query or fragment");
     }
@@ -206,15 +218,36 @@ mod tests {
             "192.168.1.1",
             "169.254.169.254",
             "100.64.0.1",
+            "::",
             "::1",
+            "::7f00:1",
             "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:0:127.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::10.0.0.1",
+            "100::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:1ff::1",
+            "2001:db8::1",
+            "2002:7f00:1::1",
+            "fc00::1",
             "fd00::1",
             "fe80::1",
+            "fec0::1",
+            "ff02::1",
         ] {
             let ip: IpAddr = blocked.parse().unwrap();
             assert!(is_disallowed_remote_oauth_ip(ip), "{blocked}");
         }
-        for allowed in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
+        for allowed in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "::ffff:1.1.1.1",
+            "2001:4860:4860::8888",
+            "2606:4700:4700::1111",
+        ] {
             let ip: IpAddr = allowed.parse().unwrap();
             assert!(!is_disallowed_remote_oauth_ip(ip), "{allowed}");
         }
@@ -288,13 +321,20 @@ mod tests {
             ),
         ];
         for (meta, issuer) in valid_cases {
-            let meta_url = reqwest::Url::parse(meta).unwrap();
-            let issuer_url = reqwest::Url::parse(issuer).unwrap();
+            let allow_loopback = meta.starts_with("http://127.0.0.1");
             assert!(
-                validate_metadata_url_for_issuer(&meta_url, &issuer_url).is_ok(),
+                validate_metadata_url_for_issuer(meta, issuer, allow_loopback).is_ok(),
                 "expected ok for meta={meta} issuer={issuer}"
             );
         }
+        assert!(
+            validate_metadata_url_for_issuer(
+                "http://127.0.0.1:8080/realm/.well-known/openid-configuration",
+                "http://127.0.0.1:8080/realm/",
+                false,
+            )
+            .is_err()
+        );
 
         let invalid_cases = [
             // Cross-origin host, scheme, or port
@@ -327,17 +367,23 @@ mod tests {
                 "https://auth.example.com/custom/metadata.json",
                 "https://auth.example.com",
             ),
-            // Query in issuer
+            // Query or fragment in issuer
             (
                 "https://auth.example.com/.well-known/openid-configuration",
                 "https://auth.example.com?foo=bar",
             ),
+            (
+                "https://auth.example.com/.well-known/openid-configuration",
+                "https://auth.example.com?",
+            ),
+            (
+                "https://auth.example.com/.well-known/openid-configuration",
+                "https://auth.example.com#frag",
+            ),
         ];
         for (meta, issuer) in invalid_cases {
-            let meta_url = reqwest::Url::parse(meta).unwrap();
-            let issuer_url = reqwest::Url::parse(issuer).unwrap();
             assert!(
-                validate_metadata_url_for_issuer(&meta_url, &issuer_url).is_err(),
+                validate_metadata_url_for_issuer(meta, issuer, true).is_err(),
                 "expected err for meta={meta} issuer={issuer}"
             );
         }

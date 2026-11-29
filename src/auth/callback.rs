@@ -5,7 +5,7 @@ use std::{io, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
-    time::timeout,
+    time::{Instant, timeout},
 };
 
 pub(super) fn validate_callback_params(
@@ -92,16 +92,7 @@ pub(super) fn parse_pasted_callback(
             .map_err(|_| {
                 Failure::new(4, "mcp_protocol", "invalid OAuth callback query on stdin")
             })?;
-        if synthetic.query_pairs().any(|(k, _)| k == "state") {
-            return validate_callback_params(&synthetic, expected_state, canonical_issuer);
-        }
-        if let Some((_, code)) = synthetic
-            .query_pairs()
-            .find(|(k, v)| k == "code" && !v.is_empty())
-        {
-            return Ok(code.into_owned());
-        }
-        return Err(Failure::new(4, "mcp_protocol", "OAuth callback query is missing code").into());
+        return validate_callback_params(&synthetic, expected_state, canonical_issuer);
     }
     Ok(trimmed.to_owned())
 }
@@ -121,15 +112,35 @@ pub(super) async fn accept_loopback_callback(
     callback_path: &str,
     expected_state: &str,
     canonical_issuer: &str,
+    deadline: Instant,
 ) -> Result<String> {
     let callback_url = reqwest::Url::parse(&format!("http://127.0.0.1{callback_path}"))?;
     loop {
-        let (mut socket, _) = listener
-            .accept()
-            .await
-            .map_err(|e| Failure::new(1, "runtime", format!("loopback accept failed: {e}")))?;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(Failure::new(5, "timeout", "timed out waiting for OAuth callback").into());
+        }
+        let (mut socket, _) = match timeout(rem, listener.accept()).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                return Err(
+                    Failure::new(1, "runtime", format!("loopback accept failed: {e}")).into(),
+                );
+            }
+            Err(_) => {
+                return Err(
+                    Failure::new(5, "timeout", "timed out waiting for OAuth callback").into(),
+                );
+            }
+        };
+        let read_budget = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(2));
+        if read_budget.is_zero() {
+            return Err(Failure::new(5, "timeout", "timed out waiting for OAuth callback").into());
+        }
         let mut buf = Vec::with_capacity(1024);
-        let read_header = timeout(Duration::from_secs(5), async {
+        let read_header = timeout(read_budget, async {
             let mut chunk = [0u8; 1024];
             loop {
                 if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n")
@@ -148,6 +159,9 @@ pub(super) async fn accept_loopback_callback(
         })
         .await;
         if !matches!(read_header, Ok(Ok(true))) {
+            if buf.len() >= 16 * 1024 {
+                write_loopback_http(&mut socket, "400 Bad Request", "Bad Request\n").await;
+            }
             continue;
         }
         let header_text = String::from_utf8_lossy(&buf);
@@ -155,8 +169,17 @@ pub(super) async fn accept_loopback_callback(
         let mut parts = first_line.split_whitespace();
         let method = parts.next().unwrap_or("");
         let target = parts.next().unwrap_or("");
-        if method != "GET" || !target.starts_with('/') {
+        if !target.starts_with('/') {
             write_loopback_http(&mut socket, "400 Bad Request", "Bad Request\n").await;
+            continue;
+        }
+        if method != "GET" {
+            write_loopback_http(
+                &mut socket,
+                "405 Method Not Allowed",
+                "Method Not Allowed\n",
+            )
+            .await;
             continue;
         }
         let Ok(parsed) = reqwest::Url::parse(&format!("http://127.0.0.1{target}")) else {
@@ -165,6 +188,22 @@ pub(super) async fn accept_loopback_callback(
         };
         if parsed.path() != callback_url.path() {
             write_loopback_http(&mut socket, "404 Not Found", "Not Found\n").await;
+            continue;
+        }
+        let mut got_state = None;
+        let mut has_code_or_error = false;
+        for (k, v) in parsed.query_pairs() {
+            match k.as_ref() {
+                "state" if got_state.is_none() => got_state = Some(v.into_owned()),
+                "code" | "error" if !v.is_empty() => has_code_or_error = true,
+                _ => {}
+            }
+        }
+        let state_matches = got_state
+            .as_deref()
+            .is_some_and(|s| constant_time_eq(s.as_bytes(), expected_state.as_bytes()));
+        if !state_matches || !has_code_or_error {
+            write_loopback_http(&mut socket, "400 Bad Request", "Bad Request\n").await;
             continue;
         }
         match validate_callback_params(&parsed, expected_state, canonical_issuer) {

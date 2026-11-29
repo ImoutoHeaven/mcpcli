@@ -318,17 +318,6 @@ async fn login_deadline_includes_metadata_response_body() {
         super::login(LoginOptions {
             server_name: "slow-metadata",
             server_url: &resource,
-            scopes: &[],
-            configured_scopes: &[],
-            client_id: None,
-            configured_client_id: None,
-            client_secret: None,
-            client_name: None,
-            configured_client_name: None,
-            callback_port: None,
-            callback_path: None,
-            auth_server_metadata_url: None,
-            account: None,
             no_browser: true,
             budget: Duration::from_secs(1),
             ..Default::default()
@@ -373,13 +362,14 @@ async fn refresh_deadline_includes_token_response_body() {
             client_id: "client".into(),
             token_endpoint_auth_method: None,
             grant_type: None,
+            oauth_policy_digest: None,
             access_token: "access".into(),
             refresh_token: Some("refresh".into()),
             expires_at: Some(0),
             scopes: vec![],
         };
         manager
-            .exchange_refresh_token(&reqwest::Client::new(), &credential, false)
+            .exchange_refresh_token(&reqwest::Client::new(), &credential)
             .await
     });
     timeout(Duration::from_secs(5), received_headers)
@@ -451,6 +441,7 @@ async fn singleflight_refresh_rotates_once_and_writes_private_credentials() {
                 client_id: "cli-test".into(),
                 token_endpoint_auth_method: None,
                 grant_type: None,
+                oauth_policy_digest: None,
                 access_token: "expired_tok".into(),
                 refresh_token: Some("initial_rt".into()),
                 expires_at: Some(now_unix_secs().saturating_add(5)),
@@ -579,6 +570,7 @@ async fn logout_deadline_bounds_locks_and_best_effort_revocation() {
                 client_id: "client".into(),
                 token_endpoint_auth_method: None,
                 grant_type: None,
+                oauth_policy_digest: None,
                 access_token: "access".into(),
                 refresh_token: Some("refresh".into()),
                 expires_at: None,
@@ -662,6 +654,7 @@ async fn logout_waits_for_refresh_then_removes_the_rotated_credential() {
                 client_id: "client".into(),
                 token_endpoint_auth_method: None,
                 grant_type: None,
+                oauth_policy_digest: None,
                 access_token: "expired-access".into(),
                 refresh_token: Some("refresh".into()),
                 expires_at: Some(0),
@@ -763,6 +756,7 @@ async fn remote_server_never_contacts_loopback_during_refresh_or_logout() {
                 client_id: "cli-remote".into(),
                 token_endpoint_auth_method: None,
                 grant_type: None,
+                oauth_policy_digest: None,
                 access_token: "stale_at".into(),
                 refresh_token: Some("stale_rt".into()),
                 expires_at: Some(now_unix_secs().saturating_sub(10)),
@@ -782,7 +776,7 @@ async fn remote_server_never_contacts_loopback_during_refresh_or_logout() {
 
     let mgr = HttpAuthManager::for_server("https://remote.example/mcp", None).unwrap();
     let fallback = reqwest::Client::new();
-    assert_eq!(mgr.prepare_token(&fallback).await, (None, true));
+    assert_eq!(mgr.prepare_token(&fallback).await, (None, false));
     assert_eq!(
         mgr.refresh_after_401(&fallback, Some("stale_at")).await,
         None
@@ -851,6 +845,7 @@ async fn invalid_grant_refresh_clears_refresh_token_and_withholds_expired_access
                 client_id: "cli-test".into(),
                 token_endpoint_auth_method: None,
                 grant_type: None,
+                oauth_policy_digest: None,
                 access_token: "expired_access_tok".into(),
                 refresh_token: Some("revoked_refresh_tok".into()),
                 expires_at: Some(now_unix_secs().saturating_sub(15)),
@@ -912,6 +907,7 @@ async fn invalid_grant_refresh_clears_refresh_token_and_withholds_expired_access
                 client_id: "cli-test".into(),
                 token_endpoint_auth_method: None,
                 grant_type: None,
+                oauth_policy_digest: None,
                 access_token: "revoked_upstream_tok".into(),
                 refresh_token: Some("revoked_refresh_tok_2".into()),
                 expires_at: Some(now_unix_secs().saturating_add(3600)),
@@ -994,6 +990,7 @@ async fn xdg_state_path_selection_is_consistent_for_reads_and_writes() {
                 client_id: "cid".into(),
                 token_endpoint_auth_method: None,
                 grant_type: None,
+                oauth_policy_digest: None,
                 access_token: "tok".into(),
                 refresh_token: None,
                 expires_at: Some(now_unix_secs().saturating_add(600)),
@@ -1091,20 +1088,20 @@ async fn confidential_login_helper_entry() {
     let Ok(metadata_url) = std::env::var("MCPCLI_TEST_AUTH_METADATA_URL") else {
         return;
     };
+    let configured = OAuthConfig {
+        client_id: Some(" cid-conf ".into()),
+        client_secret: Some("sec:ret+1".into()),
+        scopes: vec!["mcp:read".into(), "mcp:tools".into()],
+        auth_server_metadata_url: Some(metadata_url),
+        account: Some("acct1".into()),
+        ..OAuthConfig::default()
+    };
     let (result, _) = login(LoginOptions {
         server_name: "conf-srv",
         server_url: "http://127.0.0.1:9999/mcp",
+        configured_oauth: Some(&configured),
         scopes: &["mcp:tools".into(), "mcp:write".into()],
-        configured_scopes: &["mcp:read".into(), "mcp:tools".into()],
-        client_id: None,
-        configured_client_id: Some(" cid-conf "),
-        client_secret: Some("sec:ret+1"),
-        client_name: None,
-        configured_client_name: None,
-        callback_port: None,
         callback_path: Some("/oauth/./callback"),
-        auth_server_metadata_url: Some(&metadata_url),
-        account: Some("acct1"),
         no_browser: true,
         budget: Duration::from_secs(10),
         ..Default::default()
@@ -1283,23 +1280,25 @@ async fn confidential_client_basic_and_post_across_login_refresh_and_logout() {
         let raw_disk = std::fs::read_to_string(&cred_path).unwrap();
         assert!(!raw_disk.contains("sec:ret+1"));
 
-        // Mismatched client_id withholds client_secret on refresh (no request sent).
+        // Mismatched client_id invalidates the session and withholds client_secret (no request sent).
         let mismatched_oauth = OAuthConfig {
             client_id: Some("other-cid".into()),
             client_secret: Some("other-secret".into()),
+            scopes: vec!["mcp:read".into(), "mcp:tools".into()],
+            auth_server_metadata_url: Some(format!("{issuer}/.well-known/openid-configuration")),
             account: Some("acct1".into()),
             ..OAuthConfig::default()
         };
         let mgr_mismatch = HttpAuthManager::for_server(resource, Some(&mismatched_oauth)).unwrap();
-        let (tok_mismatch, attempted_mismatch) = mgr_mismatch.prepare_token(&client).await;
-        assert!(attempted_mismatch);
-        assert_eq!(tok_mismatch.as_deref(), Some("initial_tok"));
+        assert_eq!(mgr_mismatch.prepare_token(&client).await, (None, false));
         assert_eq!(seen_token_auth.lock().unwrap().len(), 1);
 
         // Refresh uses runtime client_secret with matching Basic or Post auth.
         let oauth_cfg = OAuthConfig {
             client_id: Some(client_id.into()),
             client_secret: Some("sec:ret+1".into()),
+            scopes: vec!["mcp:read".into(), "mcp:tools".into()],
+            auth_server_metadata_url: Some(format!("{issuer}/.well-known/openid-configuration")),
             account: Some("acct1".into()),
             ..OAuthConfig::default()
         };
@@ -1362,20 +1361,16 @@ async fn confidential_client_basic_and_post_across_login_refresh_and_logout() {
 async fn login_conflict_rules_and_explicit_metadata_url_validation() {
     // --client-name conflicts with CLI --client-id or configured oauth.client_id.
     for (cli_cid, cfg_cid) in [(Some("cli-cid"), None), (None, Some("cfg-cid"))] {
+        let cfg = cfg_cid.map(|cid| OAuthConfig {
+            client_id: Some(cid.into()),
+            ..OAuthConfig::default()
+        });
         let err = super::login(LoginOptions {
             server_name: "srv",
             server_url: "http://127.0.0.1:9000/mcp",
-            scopes: &[],
-            configured_scopes: &[],
+            configured_oauth: cfg.as_ref(),
             client_id: cli_cid,
-            configured_client_id: cfg_cid,
-            client_secret: None,
             client_name: Some("my-app"),
-            configured_client_name: None,
-            callback_port: None,
-            callback_path: None,
-            auth_server_metadata_url: None,
-            account: None,
             no_browser: true,
             budget: Duration::from_secs(2),
             ..Default::default()
@@ -1392,20 +1387,15 @@ async fn login_conflict_rules_and_explicit_metadata_url_validation() {
         "http://127.0.0.1:8080/.well-known/openid-configuration",
         "https://169.254.169.254/.well-known/openid-configuration",
     ] {
+        let cfg = OAuthConfig {
+            auth_server_metadata_url: Some(bad_meta.into()),
+            ..OAuthConfig::default()
+        };
         let err = super::login(LoginOptions {
             server_name: "remote",
             server_url: "https://mcp.example.com/mcp",
-            scopes: &[],
-            configured_scopes: &[],
+            configured_oauth: Some(&cfg),
             client_id: Some("cid"),
-            configured_client_id: None,
-            client_secret: None,
-            client_name: None,
-            configured_client_name: None,
-            callback_port: None,
-            callback_path: None,
-            auth_server_metadata_url: Some(bad_meta),
-            account: None,
             no_browser: true,
             budget: Duration::from_secs(2),
             ..Default::default()
@@ -1435,20 +1425,15 @@ async fn login_conflict_rules_and_explicit_metadata_url_validation() {
         let _ = sock.write_all(resp.as_bytes()).await;
     });
     let meta_url = format!("http://127.0.0.1:{port}/tenant/.well-known/openid-configuration");
+    let cfg = OAuthConfig {
+        auth_server_metadata_url: Some(meta_url),
+        ..OAuthConfig::default()
+    };
     let err = super::login(LoginOptions {
         server_name: "srv",
         server_url: "http://127.0.0.1:9999/mcp",
-        scopes: &[],
-        configured_scopes: &[],
+        configured_oauth: Some(&cfg),
         client_id: Some("cid"),
-        configured_client_id: None,
-        client_secret: None,
-        client_name: None,
-        configured_client_name: None,
-        callback_port: None,
-        callback_path: None,
-        auth_server_metadata_url: Some(&meta_url),
-        account: None,
         no_browser: true,
         budget: Duration::from_secs(3),
         ..Default::default()
@@ -1495,6 +1480,7 @@ async fn multi_account_credentials_locks_and_status_are_isolated() {
                     client_id: "cid".into(),
                     token_endpoint_auth_method: Some("none".into()),
                     grant_type: None,
+                    oauth_policy_digest: None,
                     access_token: tok.into(),
                     refresh_token: None,
                     expires_at: Some(exp),
@@ -1638,6 +1624,7 @@ async fn disabled_server_logout_skips_confidential_remote_revocation() {
                 client_id: "cid".into(),
                 token_endpoint_auth_method: Some("client_secret_basic".into()),
                 grant_type: None,
+                oauth_policy_digest: None,
                 access_token: "at".into(),
                 refresh_token: Some("rt".into()),
                 expires_at: None,
@@ -1719,7 +1706,14 @@ async fn custom_dcr_client_name_callback_path_and_client_id_override_clears_secr
     let cb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cb_port = cb_listener.local_addr().unwrap().port();
     let cb_task = tokio::spawn(async move {
-        accept_loopback_callback(&cb_listener, "/custom/cb", "st_1", "http://127.0.0.1:9000").await
+        accept_loopback_callback(
+            &cb_listener,
+            "/custom/cb",
+            "st_1",
+            "http://127.0.0.1:9000",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
     });
     let wrong_resp = client
         .get(format!(
@@ -1768,20 +1762,17 @@ async fn custom_dcr_client_name_callback_path_and_client_id_override_clears_secr
         }
     });
     // Same client_id keeps client_secret -> fails with mcp_protocol due to private_key_jwt.
+    let same_cfg = OAuthConfig {
+        client_id: Some("cfg-cid".into()),
+        client_secret: Some("cfg-secret".into()),
+        auth_server_metadata_url: Some(meta_url.clone()),
+        ..OAuthConfig::default()
+    };
     let same_err = super::login(LoginOptions {
         server_name: "srv",
         server_url: "http://127.0.0.1:9999/mcp",
-        scopes: &[],
-        configured_scopes: &[],
+        configured_oauth: Some(&same_cfg),
         client_id: Some(" cfg-cid "),
-        configured_client_id: Some("cfg-cid"),
-        client_secret: Some("cfg-secret"),
-        client_name: None,
-        configured_client_name: None,
-        callback_port: None,
-        callback_path: None,
-        auth_server_metadata_url: Some(&meta_url),
-        account: None,
         no_browser: true,
         budget: Duration::from_millis(500),
         ..Default::default()
@@ -1794,20 +1785,17 @@ async fn custom_dcr_client_name_callback_path_and_client_id_override_clears_secr
     );
 
     // Different CLI client_id clears client_secret -> passes method selection and times out waiting for callback.
+    let diff_cfg = OAuthConfig {
+        client_id: Some(" override-cid ".into()),
+        client_secret: Some("cfg-secret".into()),
+        auth_server_metadata_url: Some(meta_url),
+        ..OAuthConfig::default()
+    };
     let diff_err = super::login(LoginOptions {
         server_name: "srv",
         server_url: "http://127.0.0.1:9999/mcp",
-        scopes: &[],
-        configured_scopes: &[],
+        configured_oauth: Some(&diff_cfg),
         client_id: Some("override-cid"),
-        configured_client_id: Some(" override-cid "),
-        client_secret: Some("cfg-secret"),
-        client_name: None,
-        configured_client_name: None,
-        callback_port: None,
-        callback_path: None,
-        auth_server_metadata_url: Some(&meta_url),
-        account: None,
         no_browser: true,
         budget: Duration::from_millis(300),
         ..Default::default()
@@ -1856,10 +1844,14 @@ async fn cimd_login_conflicts_overrides_and_as_support_gate() {
 
     // 2. --client-name conflicts with configured oauth.client_metadata_url; CLI --client-id and
     //    --client-metadata-url are mutually exclusive.
+    let cimd_cfg = OAuthConfig {
+        client_metadata_url: Some("http://127.0.0.1:9001/client.json".into()),
+        ..OAuthConfig::default()
+    };
     let name_conflict = super::login(LoginOptions {
         server_name: "srv",
         server_url: "http://127.0.0.1:9000/mcp",
-        configured_client_metadata_url: Some("http://127.0.0.1:9001/client.json"),
+        configured_oauth: Some(&cimd_cfg),
         client_name: Some("my-app"),
         no_browser: true,
         budget: Duration::from_secs(2),
@@ -1942,13 +1934,17 @@ async fn cimd_login_conflicts_overrides_and_as_support_gate() {
             let _ = sock.write_all(resp.as_bytes()).await;
         }
     });
+    let nosup_cfg = OAuthConfig {
+        client_id: Some("old-cid".into()),
+        client_secret: Some("old-secret".into()),
+        auth_server_metadata_url: Some(nosup_meta),
+        ..OAuthConfig::default()
+    };
     let err = super::login(LoginOptions {
         server_name: "srv",
         server_url: "http://127.0.0.1:9999/mcp",
+        configured_oauth: Some(&nosup_cfg),
         client_metadata_url: Some("http://127.0.0.1:9001/oauth/client.json"),
-        configured_client_id: Some("old-cid"),
-        client_secret: Some("old-secret"),
-        auth_server_metadata_url: Some(&nosup_meta),
         no_browser: true,
         budget: Duration::from_secs(3),
         ..Default::default()
@@ -1995,14 +1991,18 @@ async fn cimd_login_conflicts_overrides_and_as_support_gate() {
             });
         }
     });
+    let sup_old_cfg = OAuthConfig {
+        client_id: Some("old-cid".into()),
+        client_secret: Some("old-secret".into()),
+        auth_server_metadata_url: Some(sup_meta.clone()),
+        ..OAuthConfig::default()
+    };
     let err = super::login(LoginOptions {
         server_name: "srv",
         server_url: "http://127.0.0.1:9999/mcp",
+        configured_oauth: Some(&sup_old_cfg),
         grant_type: Some(OAuthGrantType::AuthorizationCode),
         client_metadata_url: Some("http://127.0.0.1:9001/oauth/client.json"),
-        configured_client_id: Some("old-cid"),
-        client_secret: Some("old-secret"),
-        auth_server_metadata_url: Some(&sup_meta),
         no_browser: true,
         budget: Duration::from_millis(350),
         ..Default::default()
@@ -2014,12 +2014,16 @@ async fn cimd_login_conflicts_overrides_and_as_support_gate() {
     assert_eq!(dcr_called.load(Ordering::SeqCst), 0);
 
     // 5. CLI --client-id overrides configured oauth.client_metadata_url without failing CIMD.
+    let sup_cimd_cfg = OAuthConfig {
+        client_metadata_url: Some("http://127.0.0.1:9001/oauth/client.json".into()),
+        auth_server_metadata_url: Some(sup_meta),
+        ..OAuthConfig::default()
+    };
     let err_override = super::login(LoginOptions {
         server_name: "srv",
         server_url: "http://127.0.0.1:9999/mcp",
+        configured_oauth: Some(&sup_cimd_cfg),
         client_id: Some("explicit-cid"),
-        configured_client_metadata_url: Some("http://127.0.0.1:9001/oauth/client.json"),
-        auth_server_metadata_url: Some(&sup_meta),
         no_browser: true,
         budget: Duration::from_millis(350),
         ..Default::default()
@@ -2078,13 +2082,22 @@ async fn client_credentials_login_validation_discovery_direct_and_secret_safety(
     }
 
     // 2. client_credentials rejects interactive/CIMD flags and mismatched client_id without stdin secret.
+    let sec_only_cfg = OAuthConfig {
+        client_secret: Some("sec".into()),
+        ..OAuthConfig::default()
+    };
+    let cfg_cid_sec = OAuthConfig {
+        client_id: Some("cfg-cid".into()),
+        client_secret: Some("cfg-secret".into()),
+        ..OAuthConfig::default()
+    };
     for opts in [
         LoginOptions {
             server_name: "srv",
             server_url: "http://127.0.0.1:9000/mcp",
+            configured_oauth: Some(&sec_only_cfg),
             grant_type: Some(OAuthGrantType::ClientCredentials),
             client_id: Some("cid"),
-            client_secret: Some("sec"),
             no_browser: true,
             budget: Duration::from_secs(2),
             ..Default::default()
@@ -2092,9 +2105,9 @@ async fn client_credentials_login_validation_discovery_direct_and_secret_safety(
         LoginOptions {
             server_name: "srv",
             server_url: "http://127.0.0.1:9000/mcp",
+            configured_oauth: Some(&sec_only_cfg),
             grant_type: Some(OAuthGrantType::ClientCredentials),
             client_id: Some("cid"),
-            client_secret: Some("sec"),
             callback_port: Some(8080),
             budget: Duration::from_secs(2),
             ..Default::default()
@@ -2102,9 +2115,9 @@ async fn client_credentials_login_validation_discovery_direct_and_secret_safety(
         LoginOptions {
             server_name: "srv",
             server_url: "http://127.0.0.1:9000/mcp",
+            configured_oauth: Some(&sec_only_cfg),
             grant_type: Some(OAuthGrantType::ClientCredentials),
             client_id: Some("cid"),
-            client_secret: Some("sec"),
             callback_path: Some("/cb"),
             budget: Duration::from_secs(2),
             ..Default::default()
@@ -2112,9 +2125,9 @@ async fn client_credentials_login_validation_discovery_direct_and_secret_safety(
         LoginOptions {
             server_name: "srv",
             server_url: "http://127.0.0.1:9000/mcp",
+            configured_oauth: Some(&sec_only_cfg),
             grant_type: Some(OAuthGrantType::ClientCredentials),
             client_id: Some("cid"),
-            client_secret: Some("sec"),
             client_name: Some("app"),
             budget: Duration::from_secs(2),
             ..Default::default()
@@ -2122,9 +2135,9 @@ async fn client_credentials_login_validation_discovery_direct_and_secret_safety(
         LoginOptions {
             server_name: "srv",
             server_url: "http://127.0.0.1:9000/mcp",
+            configured_oauth: Some(&sec_only_cfg),
             grant_type: Some(OAuthGrantType::ClientCredentials),
             client_id: Some("cid"),
-            client_secret: Some("sec"),
             client_metadata_url: Some("http://127.0.0.1:9001/c.json"),
             budget: Duration::from_secs(2),
             ..Default::default()
@@ -2132,39 +2145,36 @@ async fn client_credentials_login_validation_discovery_direct_and_secret_safety(
         LoginOptions {
             server_name: "srv",
             server_url: "http://127.0.0.1:9000/mcp",
+            configured_oauth: Some(&cfg_cid_sec),
             grant_type: Some(OAuthGrantType::ClientCredentials),
             client_id: Some("other-cid"),
-            configured_client_id: Some("cfg-cid"),
-            client_secret: Some("cfg-secret"),
             budget: Duration::from_secs(2),
             ..Default::default()
         },
         LoginOptions {
             server_name: "srv",
             server_url: "http://127.0.0.1:9000/mcp",
+            configured_oauth: Some(&cfg_cid_sec),
             grant_type: Some(OAuthGrantType::ClientCredentials),
             client_id: Some(""),
-            configured_client_id: Some("cfg-cid"),
-            client_secret: Some("cfg-secret"),
             budget: Duration::from_secs(2),
             ..Default::default()
         },
         LoginOptions {
             server_name: "srv",
             server_url: "http://127.0.0.1:9000/mcp",
+            configured_oauth: Some(&cfg_cid_sec),
             grant_type: Some(OAuthGrantType::ClientCredentials),
             client_id: Some("   "),
-            configured_client_id: Some("cfg-cid"),
-            client_secret: Some("cfg-secret"),
             budget: Duration::from_secs(2),
             ..Default::default()
         },
         LoginOptions {
             server_name: "srv",
             server_url: "http://127.0.0.1:9000/mcp",
+            configured_oauth: Some(&cfg_cid_sec),
             grant_type: Some(OAuthGrantType::ClientCredentials),
             client_id: Some("bad\0cid"),
-            client_secret: Some("cfg-secret"),
             budget: Duration::from_secs(2),
             ..Default::default()
         },
@@ -2223,11 +2233,15 @@ async fn client_credentials_login_validation_discovery_direct_and_secret_safety(
     });
 
     // AuthorizationCode must reject M2M-only AS (no PKCE / authorization_endpoint).
+    let ac_meta_cfg = OAuthConfig {
+        auth_server_metadata_url: Some(as_meta_url.clone()),
+        ..OAuthConfig::default()
+    };
     let ac_err = super::login(LoginOptions {
         server_name: "m2m",
         server_url: "http://127.0.0.1:9100/mcp",
+        configured_oauth: Some(&ac_meta_cfg),
         client_id: Some("svc-id"),
-        auth_server_metadata_url: Some(&as_meta_url),
         no_browser: true,
         budget: Duration::from_secs(3),
         ..Default::default()
@@ -2241,16 +2255,19 @@ async fn client_credentials_login_validation_discovery_direct_and_secret_safety(
 
     // ClientCredentials succeeds via discovery + client_secret_post + scope dedup.
     let cli_scopes = vec!["mcp:write".to_owned(), "mcp:read".to_owned()];
-    let cfg_scopes = vec!["mcp:read".to_owned()];
+    let m2m_cfg = OAuthConfig {
+        grant_type: Some(OAuthGrantType::ClientCredentials),
+        client_id: Some("svc-id".into()),
+        client_secret: Some("SUPER_SECRET_NEVER_PERSIST".into()),
+        scopes: vec!["mcp:read".into()],
+        auth_server_metadata_url: Some(as_meta_url),
+        ..OAuthConfig::default()
+    };
     let (summary, _) = super::login(LoginOptions {
         server_name: "m2m",
         server_url: "http://127.0.0.1:9100/mcp",
+        configured_oauth: Some(&m2m_cfg),
         scopes: &cli_scopes,
-        configured_scopes: &cfg_scopes,
-        configured_grant_type: Some(OAuthGrantType::ClientCredentials),
-        configured_client_id: Some("svc-id"),
-        client_secret: Some("SUPER_SECRET_NEVER_PERSIST"),
-        auth_server_metadata_url: Some(&as_meta_url),
         budget: Duration::from_secs(5),
         ..Default::default()
     })
@@ -2312,15 +2329,19 @@ async fn client_credentials_login_validation_discovery_direct_and_secret_safety(
         }
     });
 
+    let unreachable_meta_cfg = OAuthConfig {
+        auth_server_metadata_url: Some(
+            "http://127.0.0.1:1/unreachable/.well-known/openid-configuration".into(),
+        ),
+        ..OAuthConfig::default()
+    };
     let (summary2, _) = super::login(LoginOptions {
         server_name: "direct",
         server_url: "http://127.0.0.1:9101/mcp",
+        configured_oauth: Some(&unreachable_meta_cfg),
         grant_type: Some(OAuthGrantType::ClientCredentials),
         client_id: Some("stdin-cid"),
         cli_client_secret: Some("STDIN_SECRET_NEVER_PERSIST"),
-        auth_server_metadata_url: Some(
-            "http://127.0.0.1:1/unreachable/.well-known/openid-configuration",
-        ),
         token_endpoint: Some(&direct_te),
         budget: Duration::from_secs(5),
         ..Default::default()
@@ -2431,6 +2452,7 @@ async fn client_credentials_auto_renewal_invalid_client_race_and_status() {
                 client_id: "m2m-cid".into(),
                 token_endpoint_auth_method: Some("client_secret_basic".into()),
                 grant_type: Some("client_credentials".into()),
+                oauth_policy_digest: None,
                 access_token: "initial_m2m".into(),
                 refresh_token: None,
                 expires_at: Some(soon),
@@ -2616,6 +2638,1443 @@ async fn client_credentials_auto_renewal_invalid_client_race_and_status() {
     }
 
     te_srv.abort();
+    unsafe {
+        match previous {
+            Some(v) => std::env::set_var("MCPCLI_CREDENTIALS", v),
+            None => std::env::remove_var("MCPCLI_CREDENTIALS"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn f01_policy_binding_prevents_cross_endpoint_secret_leak_and_isolates_grant_types() {
+    use crate::config::OAuthGrantType;
+    use std::sync::atomic::AtomicUsize;
+
+    let _env_guard = test_env_lock().lock().await;
+    #[cfg(unix)]
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(windows)]
+    let dir = tempfile::tempdir().unwrap();
+    let cred_path = dir.path().canonicalize().unwrap().join("credentials.json");
+    let previous = std::env::var_os("MCPCLI_CREDENTIALS");
+    unsafe { std::env::set_var("MCPCLI_CREDENTIALS", &cred_path) };
+
+    let canary_hits = Arc::new(AtomicUsize::new(0));
+    let canary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let canary_port = canary_listener.local_addr().unwrap().port();
+    let canary_te = format!("http://127.0.0.1:{canary_port}/token");
+    let canary_rev = format!("http://127.0.0.1:{canary_port}/revoke");
+    let hits_srv = Arc::clone(&canary_hits);
+    let canary_srv = tokio::spawn(async move {
+        while canary_listener.accept().await.is_ok() {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let resource = "http://127.0.0.1:9300/mcp";
+    let client = reqwest::Client::new();
+
+    // 1. Mismatched oauth.token_endpoint rejects stored M2M & confidential RefreshToken
+    //    and skips remote revocation on logout without ever sending client_secret.
+    let cfg_te_oauth = OAuthConfig {
+        grant_type: Some(OAuthGrantType::ClientCredentials),
+        client_id: Some("shared-cid".into()),
+        client_secret: Some("TOP_SECRET".into()),
+        token_endpoint: Some("http://127.0.0.1:9301/good-token".into()),
+        ..OAuthConfig::default()
+    };
+    mutate_store(|store| {
+        store.resources.insert(
+            resource.into(),
+            StoredCredential {
+                resource: resource.into(),
+                issuer: format!("http://127.0.0.1:{canary_port}"),
+                token_endpoint: canary_te.clone(),
+                revocation_endpoint: Some(canary_rev.clone()),
+                client_id: "shared-cid".into(),
+                token_endpoint_auth_method: Some("client_secret_basic".into()),
+                grant_type: Some("client_credentials".into()),
+                oauth_policy_digest: None,
+                access_token: "unexpired_m2m".into(),
+                refresh_token: None,
+                expires_at: Some(now_unix_secs().saturating_add(3600)),
+                scopes: vec!["mcp:read".into()],
+            },
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let mgr_te = HttpAuthManager::for_server(resource, Some(&cfg_te_oauth)).unwrap();
+    assert_eq!(mgr_te.prepare_token(&client).await, (None, false));
+    assert_eq!(
+        mgr_te
+            .refresh_after_401(&client, Some("unexpired_m2m"))
+            .await,
+        None
+    );
+    let te_servers = BTreeMap::from([(
+        "s".into(),
+        ServerConfig::Http {
+            url: resource.into(),
+            headers: BTreeMap::new(),
+            description: None,
+            enabled: true,
+            timeout: None,
+            oauth: Some(cfg_te_oauth.clone()),
+        },
+    )]);
+    assert_eq!(
+        status(&te_servers, Some("s")).unwrap().0["authenticated"],
+        false
+    );
+    logout(
+        "s",
+        resource,
+        Some(&cfg_te_oauth),
+        true,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert!(read_store_at(&cred_path).unwrap().resources.is_empty());
+    assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Mismatched oauth.auth_server_metadata_url vs cred.issuer blocks confidential RefreshToken
+    //    and skips remote revocation on logout.
+    let cfg_meta_oauth = OAuthConfig {
+        client_id: Some("shared-cid".into()),
+        client_secret: Some("TOP_SECRET".into()),
+        auth_server_metadata_url: Some(
+            "http://127.0.0.1:9302/good-tenant/.well-known/openid-configuration".into(),
+        ),
+        ..OAuthConfig::default()
+    };
+    mutate_store(|store| {
+        store.resources.insert(
+            resource.into(),
+            StoredCredential {
+                resource: resource.into(),
+                issuer: format!("http://127.0.0.1:{canary_port}/rogue-tenant"),
+                token_endpoint: canary_te.clone(),
+                revocation_endpoint: Some(canary_rev.clone()),
+                client_id: "shared-cid".into(),
+                token_endpoint_auth_method: Some("client_secret_post".into()),
+                grant_type: None,
+                oauth_policy_digest: None,
+                access_token: "soon_expiring_ac".into(),
+                refresh_token: Some("rt_bait".into()),
+                expires_at: Some(now_unix_secs().saturating_add(5)),
+                scopes: vec!["mcp:read".into()],
+            },
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let mgr_meta = HttpAuthManager::for_server(resource, Some(&cfg_meta_oauth)).unwrap();
+    assert_eq!(mgr_meta.prepare_token(&client).await, (None, false));
+    assert_eq!(
+        mgr_meta
+            .refresh_after_401(&client, Some("soon_expiring_ac"))
+            .await,
+        None
+    );
+    let meta_servers = BTreeMap::from([(
+        "s".into(),
+        ServerConfig::Http {
+            url: resource.into(),
+            headers: BTreeMap::new(),
+            description: None,
+            enabled: true,
+            timeout: None,
+            oauth: Some(cfg_meta_oauth.clone()),
+        },
+    )]);
+    assert_eq!(
+        status(&meta_servers, Some("s")).unwrap().0["authenticated"],
+        false
+    );
+    logout(
+        "s",
+        resource,
+        Some(&cfg_meta_oauth),
+        true,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert!(read_store_at(&cred_path).unwrap().resources.is_empty());
+    assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
+
+    // 3. grant_type state machine isolation:
+    //    (a) login_client_credentials and M2M renewal drop any AS-returned refresh_token;
+    //    (b) client_credentials with planted refresh_token never enters exchange_refresh_token;
+    //    (c) explicit oauth.grant_type rejects credentials of the other grant_type;
+    //    (d) non-empty oauth.scopes blocks M2M auto-renewal when cred.scopes differs.
+    let good_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let good_port = good_listener.local_addr().unwrap().port();
+    let good_te = format!("http://127.0.0.1:{good_port}/token");
+    let good_hits = Arc::new(AtomicUsize::new(0));
+    let good_hits_srv = Arc::clone(&good_hits);
+    let good_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = good_listener.accept().await {
+            let hits = Arc::clone(&good_hits_srv);
+            tokio::spawn(async move {
+                let _ = read_http_request(&mut sock).await;
+                let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                let body = json!({
+                    "access_token": format!("m2m_no_rt_{n}"),
+                    "token_type": "Bearer",
+                    "refresh_token": "rogue_server_rt_must_not_persist",
+                    "expires_in": 10,
+                    "scope": "mcp:read mcp:admin"
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let m2m_login_cfg = OAuthConfig {
+        grant_type: Some(OAuthGrantType::ClientCredentials),
+        client_id: Some("m2m-id".into()),
+        client_secret: Some("m2m-sec".into()),
+        token_endpoint: Some(good_te.clone()),
+        scopes: vec!["mcp:admin".into(), "mcp:read".into()],
+        ..OAuthConfig::default()
+    };
+    super::login(LoginOptions {
+        server_name: "m2m",
+        server_url: resource,
+        configured_oauth: Some(&m2m_login_cfg),
+        budget: Duration::from_secs(5),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let saved_login = read_store_at(&cred_path).unwrap().resources[resource].clone();
+    assert!(saved_login.refresh_token.is_none());
+
+    // Same scope set (reordered) renews cleanly and still persists refresh_token: None.
+    let mgr_same_scopes = HttpAuthManager::for_server(resource, Some(&m2m_login_cfg)).unwrap();
+    let (renewed, _) = mgr_same_scopes.prepare_token(&client).await;
+    assert_eq!(renewed.as_deref(), Some("m2m_no_rt_2"));
+    assert!(
+        read_store_at(&cred_path).unwrap().resources[resource]
+            .refresh_token
+            .is_none()
+    );
+
+    // Narrowed configured scopes refuses to auto-renew broader cred.scopes.
+    let narrowed_cfg = OAuthConfig {
+        scopes: vec!["mcp:read".into()],
+        ..m2m_login_cfg.clone()
+    };
+    let mgr_narrow = HttpAuthManager::for_server(resource, Some(&narrowed_cfg)).unwrap();
+    assert_eq!(
+        mgr_narrow
+            .refresh_after_401(&client, Some("m2m_no_rt_2"))
+            .await,
+        None
+    );
+    assert_eq!(good_hits.load(Ordering::SeqCst), 2);
+
+    // Explicit AuthorizationCode config rejects stored client_credentials credential.
+    let explicit_ac_cfg = OAuthConfig {
+        grant_type: Some(OAuthGrantType::AuthorizationCode),
+        ..OAuthConfig::default()
+    };
+    let mgr_ac = HttpAuthManager::for_server(resource, Some(&explicit_ac_cfg)).unwrap();
+    assert_eq!(mgr_ac.prepare_token(&client).await, (None, false));
+    assert_eq!(
+        mgr_ac.refresh_after_401(&client, Some("m2m_no_rt_2")).await,
+        None
+    );
+    let ac_servers = BTreeMap::from([(
+        "s".into(),
+        ServerConfig::Http {
+            url: resource.into(),
+            headers: BTreeMap::new(),
+            description: None,
+            enabled: true,
+            timeout: None,
+            oauth: Some(explicit_ac_cfg),
+        },
+    )]);
+    assert_eq!(
+        status(&ac_servers, Some("s")).unwrap().0["authenticated"],
+        false
+    );
+
+    // Planted refresh_token on a client_credentials entry never falls back to refresh_token grant.
+    mutate_store(|store| {
+        store.resources.insert(
+            resource.into(),
+            StoredCredential {
+                resource: resource.into(),
+                issuer: format!("http://127.0.0.1:{canary_port}"),
+                token_endpoint: canary_te.clone(),
+                revocation_endpoint: None,
+                client_id: "m2m-id".into(),
+                token_endpoint_auth_method: Some("none".into()),
+                grant_type: Some("client_credentials".into()),
+                oauth_policy_digest: None,
+                access_token: "expired_m2m".into(),
+                refresh_token: Some("planted_rt".into()),
+                expires_at: Some(0),
+                scopes: vec![],
+            },
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let mgr_none = HttpAuthManager::for_server(resource, None).unwrap();
+    assert_eq!(mgr_none.prepare_token(&client).await, (None, false));
+    assert_eq!(
+        mgr_none
+            .refresh_after_401(&client, Some("expired_m2m"))
+            .await,
+        None
+    );
+    assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
+
+    // Explicit ClientCredentials config rejects stored authorization_code credential.
+    mutate_store(|store| {
+        store.resources.insert(
+            resource.into(),
+            StoredCredential {
+                resource: resource.into(),
+                issuer: "http://127.0.0.1:9301".into(),
+                token_endpoint: "http://127.0.0.1:9301/good-token".into(),
+                revocation_endpoint: None,
+                client_id: "shared-cid".into(),
+                token_endpoint_auth_method: Some("none".into()),
+                grant_type: None,
+                oauth_policy_digest: None,
+                access_token: "valid_ac_tok".into(),
+                refresh_token: Some("valid_rt".into()),
+                expires_at: Some(now_unix_secs().saturating_add(3600)),
+                scopes: vec![],
+            },
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(mgr_te.prepare_token(&client).await, (None, false));
+    assert_eq!(
+        mgr_te
+            .refresh_after_401(&client, Some("valid_ac_tok"))
+            .await,
+        None
+    );
+    assert_eq!(
+        status(&te_servers, Some("s")).unwrap().0["authenticated"],
+        false
+    );
+
+    good_srv.abort();
+    canary_srv.abort();
+    unsafe {
+        match previous {
+            Some(v) => std::env::set_var("MCPCLI_CREDENTIALS", v),
+            None => std::env::remove_var("MCPCLI_CREDENTIALS"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn f02_dns_fail_closed_and_discovery_probe_ssrf_guard() {
+    use super::discovery::{discover_as_metadata, ensure_resolved_host_allowed};
+    use crate::config::OAuthGrantType;
+    use std::sync::atomic::AtomicUsize;
+
+    for blocked in [
+        "https://[64:ff9b::127.0.0.1]/token",
+        "https://[64:ff9b:1::10.0.0.1]/token",
+        "https://[::7f00:1]/token",
+        "https://[::ffff:0:127.0.0.1]/token",
+        "https://[100::1]/token",
+        "https://[2001::1]/token",
+        "https://[2001:2::1]/token",
+        "https://[2001:db8::1]/token",
+        "https://[2002:7f00:1::1]/token",
+        "https://[fec0::1]/token",
+    ] {
+        assert!(
+            validate_oauth_endpoint_url(blocked, "token_endpoint", false).is_err(),
+            "expected IPv6 SSRF rejection for {blocked}"
+        );
+    }
+    assert!(
+        validate_oauth_endpoint_url(
+            "https://[2606:4700:4700::1111]/token",
+            "token_endpoint",
+            false
+        )
+        .is_ok()
+    );
+
+    // ensure_resolved_host_allowed is fail-closed on DNS failure when !allow_loopback.
+    let unresolvable = reqwest::Url::parse("https://nonexistent.invalid/authorize").unwrap();
+    assert!(
+        ensure_resolved_host_allowed(&unresolvable, "authorization_endpoint", false)
+            .await
+            .is_err()
+    );
+    assert!(
+        ensure_resolved_host_allowed(&unresolvable, "authorization_endpoint", true)
+            .await
+            .is_ok()
+    );
+    let nat64 = reqwest::Url::parse("https://[64:ff9b::127.0.0.1]/authorize").unwrap();
+    assert!(
+        ensure_resolved_host_allowed(&nat64, "authorization_endpoint", false)
+            .await
+            .is_err()
+    );
+
+    // discover_as_metadata reuses guarded oauth_client (PublicOnlyDnsResolver) during initial probe,
+    // refusing to connect to a loopback-resolving domain when allow_loopback is false.
+    let canary_hits = Arc::new(AtomicUsize::new(0));
+    let canary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = canary.local_addr().unwrap().port();
+    let hits_srv = Arc::clone(&canary_hits);
+    let srv = tokio::spawn(async move {
+        while canary.accept().await.is_ok() {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let guarded_client =
+        build_oauth_http_client("https://remote.example/mcp", false, Duration::from_secs(2))
+            .unwrap();
+    let loopback_https = reqwest::Url::parse(&format!("https://localhost:{port}/mcp")).unwrap();
+    let err = discover_as_metadata(
+        &guarded_client,
+        &loopback_https,
+        &format!("https://localhost:{port}/mcp"),
+        None,
+        false,
+        OAuthGrantType::AuthorizationCode,
+        Instant::now() + Duration::from_secs(3),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(err.downcast_ref::<Failure>().unwrap().code, 4);
+    assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
+    srv.abort();
+}
+
+#[tokio::test]
+async fn f03_rfc8414_and_rfc9728_strict_issuer_and_resource_validation() {
+    use super::discovery::discover_as_metadata;
+    use crate::config::OAuthGrantType;
+
+    #[derive(Clone)]
+    struct MockCase {
+        prm_resource: Option<String>,
+        prm_issuer: Option<String>,
+        as_body: Value,
+    }
+
+    let state = Arc::new(tokio::sync::Mutex::new(MockCase {
+        prm_resource: None,
+        prm_issuer: None,
+        as_body: json!({}),
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let state_srv = Arc::clone(&state);
+    let base_srv = base.clone();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let st = Arc::clone(&state_srv);
+            let base = base_srv.clone();
+            tokio::spawn(async move {
+                let (req_line, _, _) = read_http_request(&mut sock).await;
+                let cur = st.lock().await.clone();
+                if req_line.starts_with("POST /mcp ") {
+                    let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                let body = if req_line.starts_with("GET /.well-known/oauth-protected-resource") {
+                    let res = cur.prm_resource.unwrap_or_else(|| format!("{base}/mcp"));
+                    let iss = cur.prm_issuer.unwrap_or_else(|| format!("{base}/issuer"));
+                    json!({
+                        "resource": res,
+                        "authorization_servers": [iss]
+                    })
+                    .to_string()
+                } else {
+                    cur.as_body.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let client =
+        build_oauth_http_client(&format!("{base}/mcp"), true, Duration::from_secs(3)).unwrap();
+    let server_url = reqwest::Url::parse(&format!("{base}/mcp")).unwrap();
+    let canonical_res = format!("{base}/mcp");
+    let valid_as = json!({
+        "issuer": format!("{base}/issuer"),
+        "authorization_endpoint": format!("{base}/authorize"),
+        "token_endpoint": format!("{base}/token"),
+        "code_challenge_methods_supported": ["S256"]
+    });
+
+    // Reject PRM resource with #fragment or control chars, and PRM issuer with ?query or #fragment.
+    for (bad_res, bad_prm_iss) in [
+        (Some(format!("{base}/mcp#frag")), None),
+        (Some(format!("{base}/mcp\n")), None),
+        (None, Some(format!("{base}/issuer?foo=1"))),
+        (None, Some(format!("{base}/issuer?"))),
+        (None, Some(format!("{base}/issuer#frag"))),
+    ] {
+        *state.lock().await = MockCase {
+            prm_resource: bad_res.clone(),
+            prm_issuer: bad_prm_iss.clone(),
+            as_body: valid_as.clone(),
+        };
+        let err = discover_as_metadata(
+            &client,
+            &server_url,
+            &canonical_res,
+            None,
+            true,
+            OAuthGrantType::AuthorizationCode,
+            Instant::now() + Duration::from_secs(3),
+        )
+        .await
+        .err()
+        .unwrap();
+        let f = err.downcast_ref::<Failure>().unwrap();
+        assert_eq!(f.code, 4, "res={bad_res:?} iss={bad_prm_iss:?}");
+        assert_eq!(f.kind, "mcp_protocol");
+    }
+
+    // Reject AS metadata with missing, null, empty, query-bearing, fragment-bearing, or mismatched issuer.
+    for bad_as_issuer in [
+        None,
+        Some(Value::Null),
+        Some(json!("")),
+        Some(json!(format!("{base}/issuer?x=1"))),
+        Some(json!(format!("{base}/issuer#f"))),
+        Some(json!(format!("{base}/other"))),
+    ] {
+        let mut doc = json!({
+            "authorization_endpoint": format!("{base}/authorize"),
+            "token_endpoint": format!("{base}/token"),
+            "code_challenge_methods_supported": ["S256"]
+        });
+        if let Some(v) = bad_as_issuer.clone() {
+            doc["issuer"] = v;
+        }
+        *state.lock().await = MockCase {
+            prm_resource: None,
+            prm_issuer: None,
+            as_body: doc,
+        };
+        let err = discover_as_metadata(
+            &client,
+            &server_url,
+            &canonical_res,
+            None,
+            true,
+            OAuthGrantType::AuthorizationCode,
+            Instant::now() + Duration::from_secs(3),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(
+            err.downcast_ref::<Failure>().unwrap().kind,
+            "mcp_protocol",
+            "bad_as_issuer={bad_as_issuer:?}"
+        );
+
+        let explicit_meta = format!("{base}/.well-known/oauth-authorization-server/issuer");
+        let err_explicit = discover_as_metadata(
+            &client,
+            &server_url,
+            &canonical_res,
+            Some(&explicit_meta),
+            true,
+            OAuthGrantType::AuthorizationCode,
+            Instant::now() + Duration::from_secs(3),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(
+            err_explicit.downcast_ref::<Failure>().unwrap().kind,
+            "mcp_protocol",
+            "explicit bad_as_issuer={bad_as_issuer:?}"
+        );
+    }
+
+    // Valid uppercase scheme PRM resource is accepted and returned canonicalized.
+    *state.lock().await = MockCase {
+        prm_resource: Some(format!("HTTP://127.0.0.1:{port}/mcp")),
+        prm_issuer: None,
+        as_body: valid_as,
+    };
+    let (_, canonical_issuer, normalized_resource, _) = discover_as_metadata(
+        &client,
+        &server_url,
+        &canonical_res,
+        None,
+        true,
+        OAuthGrantType::AuthorizationCode,
+        Instant::now() + Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(canonical_issuer, format!("{base}/issuer"));
+    assert_eq!(normalized_resource, canonical_res);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn f06_cli_grant_override_and_cimd_canonical_client_id() {
+    use crate::config::OAuthGrantType;
+
+    let _env_guard = test_env_lock().lock().await;
+    #[cfg(unix)]
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(windows)]
+    let dir = tempfile::tempdir().unwrap();
+    let cred_path = dir.path().canonicalize().unwrap().join("credentials.json");
+    let previous = std::env::var_os("MCPCLI_CREDENTIALS");
+    unsafe { std::env::set_var("MCPCLI_CREDENTIALS", &cred_path) };
+
+    // 1. CLI --grant client-credentials ignores static authorization_code fields in mcpcli.json,
+    //    while still rejecting CLI-passed --no-browser / --callback-port.
+    let te_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let te_port = te_listener.local_addr().unwrap().port();
+    let direct_te = format!("http://127.0.0.1:{te_port}/token");
+    let te_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = te_listener.accept().await {
+            let _ = read_http_request(&mut sock).await;
+            let body = json!({
+                "access_token": "override_m2m_tok",
+                "token_type": "Bearer",
+                "expires_in": 600
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let ac_static_cfg = OAuthConfig {
+        grant_type: Some(OAuthGrantType::AuthorizationCode),
+        client_metadata_url: Some("https://client.example.com/oauth/client.json".into()),
+        callback_port: Some(8765),
+        callback_path: Some("/custom/cb".into()),
+        client_name: Some("static-ac-app".into()),
+        ..OAuthConfig::default()
+    };
+    let (res_m2m, _) = super::login(LoginOptions {
+        server_name: "override-to-m2m",
+        server_url: "http://127.0.0.1:9400/mcp",
+        configured_oauth: Some(&ac_static_cfg),
+        grant_type: Some(OAuthGrantType::ClientCredentials),
+        client_id: Some("cli-m2m-id"),
+        cli_client_secret: Some("cli-m2m-secret"),
+        token_endpoint: Some(&direct_te),
+        budget: Duration::from_secs(5),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(res_m2m["authenticated"], json!(true));
+
+    // Without CLI grant_type override, configured client_credentials + client_metadata_url fails config validation.
+    let invalid_static_m2m = OAuthConfig {
+        grant_type: Some(OAuthGrantType::ClientCredentials),
+        client_metadata_url: Some("https://client.example.com/oauth/client.json".into()),
+        ..OAuthConfig::default()
+    };
+    let cfg_err = super::login(LoginOptions {
+        server_name: "bad-static",
+        server_url: "http://127.0.0.1:9400/mcp",
+        configured_oauth: Some(&invalid_static_m2m),
+        client_id: Some("cli-m2m-id"),
+        cli_client_secret: Some("cli-m2m-secret"),
+        token_endpoint: Some(&direct_te),
+        budget: Duration::from_secs(2),
+        ..Default::default()
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+        cfg_err.downcast_ref::<Failure>().unwrap().kind,
+        "configuration"
+    );
+    te_srv.abort();
+
+    // 2. CLI --grant authorization-code ignores static token_endpoint in mcpcli.json and uses
+    //    canonicalized validated_url.to_string() for CIMD client_id.
+    let as_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let as_port = as_listener.local_addr().unwrap().port();
+    let as_issuer = format!("http://127.0.0.1:{as_port}");
+    let as_meta = format!("{as_issuer}/.well-known/oauth-authorization-server");
+    let as_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = as_listener.accept().await {
+            let issuer = as_issuer.clone();
+            tokio::spawn(async move {
+                let (req_line, _, _) = read_http_request(&mut sock).await;
+                let body = if req_line.starts_with("POST /token ") {
+                    json!({
+                        "access_token": "cimd_norm_tok",
+                        "token_type": "Bearer",
+                        "expires_in": 600
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "issuer": issuer,
+                        "authorization_endpoint": format!("{issuer}/authorize"),
+                        "token_endpoint": format!("{issuer}/token"),
+                        "code_challenge_methods_supported": ["S256"],
+                        "client_id_metadata_document_supported": true
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let cb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cb_port = cb_listener.local_addr().unwrap().port();
+    drop(cb_listener);
+
+    let m2m_static_cfg = OAuthConfig {
+        grant_type: Some(OAuthGrantType::ClientCredentials),
+        token_endpoint: Some("http://127.0.0.1:1/unused-m2m-token".into()),
+        auth_server_metadata_url: Some(as_meta.clone()),
+        ..OAuthConfig::default()
+    };
+    let err_wait = super::login(LoginOptions {
+        server_name: "override-to-ac",
+        server_url: "http://127.0.0.1:9401/mcp",
+        configured_oauth: Some(&m2m_static_cfg),
+        grant_type: Some(OAuthGrantType::AuthorizationCode),
+        client_metadata_url: Some("HTTP://127.0.0.1:80/oauth/client.json"),
+        callback_port: Some(cb_port),
+        no_browser: true,
+        budget: Duration::from_millis(300),
+        ..Default::default()
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err_wait.downcast_ref::<Failure>().unwrap().kind, "timeout");
+
+    // Verify validate_client_metadata_url normalized default port :80 and lowercase scheme/host.
+    let norm_cimd = crate::config::validate_client_metadata_url(
+        "HTTPS://Client.Example.COM:443/oauth/client.json",
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        norm_cimd.as_str(),
+        "https://client.example.com/oauth/client.json"
+    );
+
+    // Without CLI grant_type override, authorization_code + configured token_endpoint fails with configuration error.
+    let bad_ac_te = OAuthConfig {
+        token_endpoint: Some("http://127.0.0.1:1/unused-m2m-token".into()),
+        ..OAuthConfig::default()
+    };
+    let te_cfg_err = super::login(LoginOptions {
+        server_name: "bad-ac-te",
+        server_url: "http://127.0.0.1:9401/mcp",
+        configured_oauth: Some(&bad_ac_te),
+        no_browser: true,
+        budget: Duration::from_secs(2),
+        ..Default::default()
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+        te_cfg_err.downcast_ref::<Failure>().unwrap().kind,
+        "configuration"
+    );
+    as_srv.abort();
+
+    unsafe {
+        match previous {
+            Some(v) => std::env::set_var("MCPCLI_CREDENTIALS", v),
+            None => std::env::remove_var("MCPCLI_CREDENTIALS"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn f08_proactive_invalidation_callback_dos_store_permissions_and_debug_redaction() {
+    let _env_guard = test_env_lock().lock().await;
+    #[cfg(unix)]
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(windows)]
+    let dir = tempfile::tempdir().unwrap();
+    let parent_dir = dir.path().canonicalize().unwrap();
+    let cred_path = parent_dir.join("credentials.json");
+    let previous = std::env::var_os("MCPCLI_CREDENTIALS");
+    unsafe { std::env::set_var("MCPCLI_CREDENTIALS", &cred_path) };
+
+    // 1. F-08d: StoredCredential Debug redacts access_token and refresh_token.
+    let sample_cred = StoredCredential {
+        resource: "https://mcp.example.com/mcp".into(),
+        issuer: "https://auth.example.com".into(),
+        token_endpoint: "https://auth.example.com/token".into(),
+        revocation_endpoint: None,
+        client_id: "cid-visible".into(),
+        token_endpoint_auth_method: Some("none".into()),
+        grant_type: None,
+        oauth_policy_digest: None,
+        access_token: "SECRET_AT_DEBUG_VALUE".into(),
+        refresh_token: Some("SECRET_RT_DEBUG_VALUE".into()),
+        expires_at: Some(123),
+        scopes: vec!["mcp:read".into()],
+    };
+    let dbg = format!("{sample_cred:?}");
+    assert!(!dbg.contains("SECRET_AT_DEBUG_VALUE"));
+    assert!(!dbg.contains("SECRET_RT_DEBUG_VALUE"));
+    assert!(dbg.contains("[REDACTED]"));
+    assert!(dbg.contains("cid-visible"));
+
+    // 2. F-08a: Proactive RefreshToken invalidation within 30s window withholds revoked access_token
+    //    and sets both refresh_token = None and expires_at = Some(0).
+    let rt_err_code = Arc::new(tokio::sync::Mutex::new("invalid_grant".to_owned()));
+    let rt_err_srv = Arc::clone(&rt_err_code);
+    let te_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let te_port = te_listener.local_addr().unwrap().port();
+    let te_url = format!("http://127.0.0.1:{te_port}/token");
+    let te_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = te_listener.accept().await {
+            let code = rt_err_srv.lock().await.clone();
+            tokio::spawn(async move {
+                let _ = read_http_request(&mut sock).await;
+                let body = json!({ "error": code }).to_string();
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let resource = "http://127.0.0.1:9500/mcp";
+    let client = reqwest::Client::new();
+    let mgr = HttpAuthManager::for_server(resource, None).unwrap();
+    for err_name in ["invalid_grant", "invalid_client", "unauthorized_client"] {
+        *rt_err_code.lock().await = err_name.to_owned();
+        mutate_store(|store| {
+            store.resources.insert(
+                resource.into(),
+                StoredCredential {
+                    resource: resource.into(),
+                    issuer: format!("http://127.0.0.1:{te_port}"),
+                    token_endpoint: te_url.clone(),
+                    revocation_endpoint: None,
+                    client_id: "pub-cid".into(),
+                    token_endpoint_auth_method: Some("none".into()),
+                    grant_type: None,
+                    oauth_policy_digest: None,
+                    access_token: "still_within_30s_window_tok".into(),
+                    refresh_token: Some("bad_rt".into()),
+                    expires_at: Some(now_unix_secs().saturating_add(20)),
+                    scopes: vec![],
+                },
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(mgr.prepare_token(&client).await, (None, true), "{err_name}");
+        let persisted = read_store_at(&cred_path).unwrap().resources[resource].clone();
+        assert!(persisted.refresh_token.is_none(), "{err_name}");
+        assert_eq!(persisted.expires_at, Some(0), "{err_name}");
+    }
+    te_srv.abort();
+
+    // Verify no leftover .tmp-* files in credentials directory after mutate_store commits.
+    for entry in std::fs::read_dir(&parent_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.contains(".tmp-"),
+            "unexpected leftover temp file: {name}"
+        );
+    }
+
+    // F-08a: server_status_entry for expired confidential RefreshToken checks enabled + client_id + client_secret.
+    mutate_store(|store| {
+        store.resources.insert(
+            resource.into(),
+            StoredCredential {
+                resource: resource.into(),
+                issuer: "http://127.0.0.1:9501".into(),
+                token_endpoint: "http://127.0.0.1:9501/token".into(),
+                revocation_endpoint: None,
+                client_id: "conf-cid".into(),
+                token_endpoint_auth_method: Some("client_secret_basic".into()),
+                grant_type: None,
+                oauth_policy_digest: None,
+                access_token: "expired_conf_at".into(),
+                refresh_token: Some("conf_rt".into()),
+                expires_at: Some(1),
+                scopes: vec![],
+            },
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let conf_ok = OAuthConfig {
+        client_id: Some("conf-cid".into()),
+        client_secret: Some("conf-sec".into()),
+        ..OAuthConfig::default()
+    };
+    let conf_wrong_cid = OAuthConfig {
+        client_id: Some("other-cid".into()),
+        client_secret: Some("conf-sec".into()),
+        ..OAuthConfig::default()
+    };
+    let conf_no_sec = OAuthConfig {
+        client_id: Some("conf-cid".into()),
+        ..OAuthConfig::default()
+    };
+    let status_servers = BTreeMap::from([
+        (
+            "ok".into(),
+            ServerConfig::Http {
+                url: resource.into(),
+                headers: BTreeMap::new(),
+                description: None,
+                enabled: true,
+                timeout: None,
+                oauth: Some(conf_ok.clone()),
+            },
+        ),
+        (
+            "disabled".into(),
+            ServerConfig::Http {
+                url: resource.into(),
+                headers: BTreeMap::new(),
+                description: None,
+                enabled: false,
+                timeout: None,
+                oauth: Some(conf_ok),
+            },
+        ),
+        (
+            "wrong_cid".into(),
+            ServerConfig::Http {
+                url: resource.into(),
+                headers: BTreeMap::new(),
+                description: None,
+                enabled: true,
+                timeout: None,
+                oauth: Some(conf_wrong_cid),
+            },
+        ),
+        (
+            "no_sec".into(),
+            ServerConfig::Http {
+                url: resource.into(),
+                headers: BTreeMap::new(),
+                description: None,
+                enabled: true,
+                timeout: None,
+                oauth: Some(conf_no_sec),
+            },
+        ),
+    ]);
+    assert_eq!(
+        status(&status_servers, Some("ok")).unwrap().0["authenticated"],
+        true
+    );
+    for bad_srv in ["disabled", "wrong_cid", "no_sec"] {
+        assert_eq!(
+            status(&status_servers, Some(bad_srv)).unwrap().0["authenticated"],
+            false,
+            "{bad_srv}"
+        );
+    }
+
+    // 3. F-08b: parse_pasted_callback requires state on query-string inputs, and
+    //    accept_loopback_callback survives probes/wrong-state/idle connections until valid callback.
+    assert!(
+        parse_pasted_callback("?code=only_code", "st_expected", "http://127.0.0.1:9000").is_err()
+    );
+    assert!(
+        parse_pasted_callback("code=only_code", "st_expected", "http://127.0.0.1:9000").is_err()
+    );
+    assert_eq!(
+        parse_pasted_callback(
+            "?code=good_q&state=st_expected",
+            "st_expected",
+            "http://127.0.0.1:9000"
+        )
+        .unwrap(),
+        "good_q"
+    );
+
+    let cb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cb_port = cb_listener.local_addr().unwrap().port();
+    let cb_task = tokio::spawn(async move {
+        accept_loopback_callback(
+            &cb_listener,
+            "/cb",
+            "st_expected",
+            "http://127.0.0.1:9000",
+            Instant::now() + Duration::from_secs(8),
+        )
+        .await
+    });
+    // Empty/EOF probe connection.
+    drop(
+        tokio::net::TcpStream::connect(("127.0.0.1", cb_port))
+            .await
+            .unwrap(),
+    );
+    // Wrong method -> 405, wrong path -> 404, missing state -> 400, wrong state + error -> 400,
+    // matching state without code/error -> 400; listener keeps waiting!
+    assert_eq!(
+        client
+            .post(format!(
+                "http://127.0.0.1:{cb_port}/cb?code=x&state=st_expected"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert_eq!(
+        client
+            .get(format!("http://127.0.0.1:{cb_port}/favicon.ico"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client
+            .get(format!("http://127.0.0.1:{cb_port}/cb?code=no_state"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        client
+            .get(format!(
+                "http://127.0.0.1:{cb_port}/cb?error=access_denied&state=wrong_state"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        client
+            .get(format!("http://127.0.0.1:{cb_port}/cb?state=st_expected"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::BAD_REQUEST
+    );
+    // Legitimate callback succeeds!
+    assert_eq!(
+        client
+            .get(format!(
+                "http://127.0.0.1:{cb_port}/cb?code=final_valid_code&state=st_expected"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::OK
+    );
+    assert_eq!(cb_task.await.unwrap().unwrap(), "final_valid_code");
+
+    // Matching expected_state with AS error=access_denied still fails fast with mcp_protocol.
+    let cb_listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cb_port2 = cb_listener2.local_addr().unwrap().port();
+    let cb_err_task = tokio::spawn(async move {
+        accept_loopback_callback(
+            &cb_listener2,
+            "/cb",
+            "st_expected",
+            "http://127.0.0.1:9000",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+    });
+    assert_eq!(
+        client
+            .get(format!(
+                "http://127.0.0.1:{cb_port2}/cb?error=access_denied&state=st_expected"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::BAD_REQUEST
+    );
+    let deny_err = cb_err_task.await.unwrap().unwrap_err();
+    assert_eq!(
+        deny_err.downcast_ref::<Failure>().unwrap().kind,
+        "mcp_protocol"
+    );
+
+    // 4. F-08d (Unix): MCPCLI_CREDENTIALS rejects sticky world-writable (0o1777) and group-writable (0o775) parent dirs.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for bad_mode in [0o1777u32, 0o775u32, 0o757u32] {
+            let unsafe_parent = parent_dir.join(format!("unsafe_{bad_mode:o}"));
+            std::fs::create_dir_all(&unsafe_parent).unwrap();
+            let target_cred = unsafe_parent.join("credentials.json");
+            std::fs::write(&target_cred, b"{\"version\":1,\"resources\":{}}").unwrap();
+            std::fs::set_permissions(&unsafe_parent, std::fs::Permissions::from_mode(bad_mode))
+                .unwrap();
+            unsafe { std::env::set_var("MCPCLI_CREDENTIALS", &target_cred) };
+            assert!(
+                mutate_store(|_| Ok(())).await.is_err(),
+                "expected write rejection for parent mode {bad_mode:o}"
+            );
+            assert!(
+                read_store_readonly().is_err(),
+                "expected read rejection for parent mode {bad_mode:o}"
+            );
+            std::fs::set_permissions(&unsafe_parent, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+    }
+
+    unsafe {
+        match previous {
+            Some(v) => std::env::set_var("MCPCLI_CREDENTIALS", v),
+            None => std::env::remove_var("MCPCLI_CREDENTIALS"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn cli_login_override_preserves_session_until_config_edit_without_leaking_static_secret() {
+    use super::store::oauth_policy_digest;
+    use crate::config::OAuthGrantType;
+    use std::sync::atomic::AtomicUsize;
+
+    let _env_guard = test_env_lock().lock().await;
+    #[cfg(unix)]
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(windows)]
+    let dir = tempfile::tempdir().unwrap();
+    let cred_path = dir.path().canonicalize().unwrap().join("credentials.json");
+    let previous = std::env::var_os("MCPCLI_CREDENTIALS");
+    unsafe { std::env::set_var("MCPCLI_CREDENTIALS", &cred_path) };
+
+    let override_hits = Arc::new(AtomicUsize::new(0));
+    let seen_headers = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let seen_bodies = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let override_te = format!("http://127.0.0.1:{port}/override/token");
+    let override_rev = format!("http://127.0.0.1:{port}/override/revoke");
+    let hits_srv = Arc::clone(&override_hits);
+    let hdrs_srv = Arc::clone(&seen_headers);
+    let bodies_srv = Arc::clone(&seen_bodies);
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let hits = Arc::clone(&hits_srv);
+            let hdrs = Arc::clone(&hdrs_srv);
+            let bodies = Arc::clone(&bodies_srv);
+            tokio::spawn(async move {
+                let (_, headers, raw_body) = read_http_request(&mut sock).await;
+                let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                for (k, v) in headers {
+                    if k.eq_ignore_ascii_case("authorization") {
+                        hdrs.lock().await.push(v);
+                    }
+                }
+                bodies
+                    .lock()
+                    .await
+                    .push(String::from_utf8_lossy(&raw_body).into_owned());
+                let body = json!({
+                    "access_token": format!("override_m2m_{n}"),
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "scope": "mcp:read"
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let resource = "http://127.0.0.1:9600/mcp";
+    let client = reqwest::Client::new();
+    let base_cfg = OAuthConfig {
+        grant_type: Some(OAuthGrantType::AuthorizationCode),
+        client_id: Some("shared-cid".into()),
+        client_secret: Some("STATIC_CFG_SECRET_MUST_NOT_LEAK".into()),
+        auth_server_metadata_url: Some(
+            "http://127.0.0.1:9999/tenant-a/.well-known/openid-configuration".into(),
+        ),
+        scopes: vec!["mcp:read".into()],
+        ..OAuthConfig::default()
+    };
+
+    // 1. CLI --grant client-credentials --token-endpoint --client-secret-stdin overrides static config.
+    let (login_json, _) = super::login(LoginOptions {
+        server_name: "ovr",
+        server_url: resource,
+        configured_oauth: Some(&base_cfg),
+        grant_type: Some(OAuthGrantType::ClientCredentials),
+        client_id: Some("shared-cid"),
+        cli_client_secret: Some("cli-stdin-secret"),
+        token_endpoint: Some(&override_te),
+        budget: Duration::from_secs(5),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(login_json["authenticated"], true);
+    assert_eq!(override_hits.load(Ordering::SeqCst), 1);
+
+    let saved = read_store_at(&cred_path).unwrap().resources[resource].clone();
+    assert_eq!(
+        saved.oauth_policy_digest.as_deref(),
+        Some(oauth_policy_digest(Some(&base_cfg)).as_str())
+    );
+
+    // Unexpired token is accepted in both auth status and prepare_token while base_cfg is unchanged.
+    let servers_for = |cfg: OAuthConfig| {
+        BTreeMap::from([(
+            "ovr".into(),
+            ServerConfig::Http {
+                url: resource.into(),
+                headers: BTreeMap::new(),
+                description: None,
+                enabled: true,
+                timeout: None,
+                oauth: Some(cfg),
+            },
+        )])
+    };
+    let (st_ok, _) = status(&servers_for(base_cfg.clone()), Some("ovr")).unwrap();
+    assert_eq!(st_ok["authenticated"], true);
+    assert_eq!(st_ok["grantType"], "client_credentials");
+    let mgr = HttpAuthManager::for_server(resource, Some(&base_cfg)).unwrap();
+    assert_eq!(
+        mgr.prepare_token(&client).await,
+        (Some("override_m2m_1".into()), false)
+    );
+
+    // Rotating only client_secret does not alter oauth_policy_digest or break the active session.
+    let rotated_secret_cfg = OAuthConfig {
+        client_secret: Some("ROTATED_STATIC_SECRET".into()),
+        ..base_cfg.clone()
+    };
+    assert_eq!(
+        oauth_policy_digest(Some(&rotated_secret_cfg)),
+        oauth_policy_digest(Some(&base_cfg))
+    );
+    let mgr_rot = HttpAuthManager::for_server(resource, Some(&rotated_secret_cfg)).unwrap();
+    assert_eq!(
+        mgr_rot.prepare_token(&client).await,
+        (Some("override_m2m_1".into()), false)
+    );
+
+    // 2. Once expired (or on 401), static client_secret is NEVER sent to override_te or override_rev.
+    mutate_store(|store| {
+        let entry = store.resources.get_mut(resource).unwrap();
+        entry.expires_at = Some(0);
+        entry.revocation_endpoint = Some(override_rev.clone());
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(mgr.prepare_token(&client).await, (None, false));
+    assert_eq!(
+        mgr.refresh_after_401(&client, Some("override_m2m_1")).await,
+        None
+    );
+    assert_eq!(
+        status(&servers_for(base_cfg.clone()), Some("ovr"))
+            .unwrap()
+            .0["authenticated"],
+        false
+    );
+    logout(
+        "ovr",
+        resource,
+        Some(&base_cfg),
+        true,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert!(read_store_at(&cred_path).unwrap().resources.is_empty());
+    assert_eq!(override_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Editing mcpcli.json grant_type or scopes invalidates even an unexpired override session.
+    super::login(LoginOptions {
+        server_name: "ovr",
+        server_url: resource,
+        configured_oauth: Some(&base_cfg),
+        grant_type: Some(OAuthGrantType::ClientCredentials),
+        client_id: Some("shared-cid"),
+        cli_client_secret: Some("cli-stdin-secret"),
+        token_endpoint: Some(&override_te),
+        budget: Duration::from_secs(5),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(override_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        mgr.prepare_token(&client).await,
+        (Some("override_m2m_2".into()), false)
+    );
+
+    for edited_cfg in [
+        OAuthConfig {
+            grant_type: Some(OAuthGrantType::ClientCredentials),
+            token_endpoint: Some("http://127.0.0.1:9998/other-token".into()),
+            auth_server_metadata_url: None,
+            ..base_cfg.clone()
+        },
+        OAuthConfig {
+            scopes: vec!["mcp:read".into(), "mcp:admin".into()],
+            ..base_cfg.clone()
+        },
+    ] {
+        let mgr_edited = HttpAuthManager::for_server(resource, Some(&edited_cfg)).unwrap();
+        assert_eq!(mgr_edited.prepare_token(&client).await, (None, false));
+        assert_eq!(
+            mgr_edited
+                .refresh_after_401(&client, Some("override_m2m_2"))
+                .await,
+            None
+        );
+        assert_eq!(
+            status(&servers_for(edited_cfg), Some("ovr")).unwrap().0["authenticated"],
+            false
+        );
+    }
+    assert_eq!(override_hits.load(Ordering::SeqCst), 2);
+
+    // 4. Public client (auth_method == "none") refresh_token works under allows_session until config edit.
+    let pub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pub_port = pub_listener.local_addr().unwrap().port();
+    let pub_te = format!("http://127.0.0.1:{pub_port}/pub/token");
+    let pub_srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = pub_listener.accept().await {
+            let _ = read_http_request(&mut sock).await;
+            let body = json!({
+                "access_token": "pub_refreshed_tok",
+                "token_type": "Bearer",
+                "refresh_token": "pub_rt_2",
+                "expires_in": 3600
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    let m2m_cfg = OAuthConfig {
+        grant_type: Some(OAuthGrantType::ClientCredentials),
+        token_endpoint: Some("http://127.0.0.1:9997/m2m-token".into()),
+        scopes: vec!["mcp:read".into()],
+        ..OAuthConfig::default()
+    };
+    mutate_store(|store| {
+        store.resources.insert(
+            resource.into(),
+            StoredCredential {
+                resource: resource.into(),
+                issuer: format!("http://127.0.0.1:{pub_port}"),
+                token_endpoint: pub_te.clone(),
+                revocation_endpoint: None,
+                client_id: "https://client.example.com/oauth/client.json".into(),
+                token_endpoint_auth_method: Some("none".into()),
+                grant_type: None,
+                oauth_policy_digest: Some(oauth_policy_digest(Some(&m2m_cfg))),
+                access_token: "pub_expiring_tok".into(),
+                refresh_token: Some("pub_rt_1".into()),
+                expires_at: Some(0),
+                scopes: vec!["mcp:read".into()],
+            },
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        status(&servers_for(m2m_cfg.clone()), Some("ovr"))
+            .unwrap()
+            .0["authenticated"],
+        true
+    );
+    let mgr_pub = HttpAuthManager::for_server(resource, Some(&m2m_cfg)).unwrap();
+    assert_eq!(
+        mgr_pub.prepare_token(&client).await,
+        (Some("pub_refreshed_tok".into()), true)
+    );
+    let mgr_pub_edited = HttpAuthManager::for_server(
+        resource,
+        Some(&OAuthConfig {
+            scopes: vec!["mcp:write".into()],
+            ..m2m_cfg
+        }),
+    )
+    .unwrap();
+    assert_eq!(mgr_pub_edited.prepare_token(&client).await, (None, false));
+
+    pub_srv.abort();
+    srv.abort();
     unsafe {
         match previous {
             Some(v) => std::env::set_var("MCPCLI_CREDENTIALS", v),

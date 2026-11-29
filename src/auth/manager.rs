@@ -10,8 +10,8 @@ use super::discovery::{
     validate_bearer_token_string,
 };
 use super::store::{
-    CredentialsStoreFile, StoredCredential, credential_lock, mutate_store, read_store_readonly,
-    resolve_store_location_readonly,
+    CredentialsStoreFile, StoredCredential, credential_lock, csprng_fill, mutate_store,
+    oauth_policy_digest, read_store_readonly, resolve_store_location_readonly,
 };
 use crate::{
     config::{
@@ -27,7 +27,8 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    io::{self, Write},
+    fmt,
+    io::Write,
     process::{Command, Stdio},
     sync::Arc,
     time::Duration,
@@ -45,6 +46,15 @@ pub(super) enum RenewalError {
     Other(anyhow::Error),
 }
 
+impl fmt::Display for RenewalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalidated => f.write_str("OAuth credential invalidated"),
+            Self::Other(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
 impl From<anyhow::Error> for RenewalError {
     fn from(err: anyhow::Error) -> Self {
         Self::Other(err)
@@ -52,13 +62,8 @@ impl From<anyhow::Error> for RenewalError {
 }
 
 enum RenewalMode<'a> {
-    ClientCredentials {
-        secret: &'a str,
-    },
-    RefreshToken {
-        token: &'a str,
-        rejected_by_resource: bool,
-    },
+    ClientCredentials { secret: &'a str },
+    RefreshToken { token: &'a str },
 }
 
 fn arg_err(msg: impl Into<String>) -> anyhow::Error {
@@ -83,44 +88,6 @@ fn parse_cli_client_id(raw: Option<&str>) -> Result<Option<&str>> {
             Ok(Some(trimmed))
         }
         None => Ok(None),
-    }
-}
-
-fn csprng_fill(buf: &mut [u8]) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        let mut urandom = std::fs::File::open("/dev/urandom")?;
-        urandom.read_exact(buf)
-    }
-    #[cfg(windows)]
-    {
-        #[link(name = "bcrypt")]
-        unsafe extern "system" {
-            fn BCryptGenRandom(
-                algorithm: *mut core::ffi::c_void,
-                buffer: *mut u8,
-                len: u32,
-                flags: u32,
-            ) -> i32;
-        }
-        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
-        // SAFETY: `buf` points to valid writable storage of `buf.len()` bytes.
-        let status = unsafe {
-            BCryptGenRandom(
-                core::ptr::null_mut(),
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!(
-                "BCryptGenRandom failed with NTSTATUS {status:#x}"
-            )))
-        }
     }
 }
 
@@ -150,10 +117,10 @@ fn pkce_s256_challenge(verifier: &str) -> String {
 }
 
 pub struct HttpAuthManager {
+    canonical_resource: String,
     storage_key: String,
     allow_loopback: bool,
-    client_id: Option<String>,
-    client_secret: Option<String>,
+    oauth_policy: Option<OAuthConfig>,
     oauth_client: Option<reqwest::Client>,
 }
 
@@ -162,11 +129,11 @@ impl HttpAuthManager {
         let parsed =
             reqwest::Url::parse(url).map_err(|_| anyhow::anyhow!("invalid resource URL"))?;
         let allow_loopback = is_loopback_literal_host(parsed.host_str());
-        let canonical = canonical_resource_url(url)?;
-        let storage_key =
-            credential_storage_key(&canonical, oauth.and_then(|o| o.account.as_deref()));
-        let client_id = oauth.and_then(|o| o.client_id.clone());
-        let client_secret = oauth.and_then(|o| o.client_secret.clone());
+        let canonical_resource = canonical_resource_url(url)?;
+        let storage_key = credential_storage_key(
+            &canonical_resource,
+            oauth.and_then(|o| o.account.as_deref()),
+        );
         let oauth_client = if allow_loopback {
             None
         } else {
@@ -177,22 +144,71 @@ impl HttpAuthManager {
             )?)
         };
         Ok(Arc::new(Self {
+            canonical_resource,
             storage_key,
             allow_loopback,
-            client_id,
-            client_secret,
+            oauth_policy: oauth.cloned(),
             oauth_client,
         }))
     }
 
+    fn effective_allow_loopback(&self, cred: &StoredCredential) -> bool {
+        self.allow_loopback
+            && reqwest::Url::parse(&cred.resource)
+                .ok()
+                .is_some_and(|u| is_loopback_literal_host(u.host_str()))
+    }
+
+    fn allows_session(&self, cred: &StoredCredential) -> bool {
+        cred.allows_session(
+            self.oauth_policy.as_ref(),
+            &self.canonical_resource,
+            self.effective_allow_loopback(cred),
+        )
+    }
+
     fn can_renew_client_credentials(&self, cred: &StoredCredential) -> bool {
-        cred.grant_type.as_deref() == Some("client_credentials")
-            && self.client_id.as_deref() == Some(cred.client_id.as_str())
-            && self.client_secret.is_some()
+        self.allows_session(cred)
+            && cred.parsed_grant_type() == Some(OAuthGrantType::ClientCredentials)
+            && cred
+                .resolvable_client_secret(
+                    self.oauth_policy.as_ref(),
+                    &self.canonical_resource,
+                    self.effective_allow_loopback(cred),
+                )
+                .is_some()
+            && self
+                .oauth_policy
+                .as_ref()
+                .is_none_or(|o| cred.m2m_scopes_match(&o.scopes))
+    }
+
+    fn can_renew_refresh_token(&self, cred: &StoredCredential) -> bool {
+        if cred.parsed_grant_type() != Some(OAuthGrantType::AuthorizationCode)
+            || cred.refresh_token.is_none()
+            || !self.allows_session(cred)
+        {
+            return false;
+        }
+        match cred.token_endpoint_auth_method.as_deref().unwrap_or("none") {
+            "none" => true,
+            "client_secret_basic" | "client_secret_post" => cred
+                .resolvable_client_secret(
+                    self.oauth_policy.as_ref(),
+                    &self.canonical_resource,
+                    self.effective_allow_loopback(cred),
+                )
+                .is_some(),
+            _ => false,
+        }
     }
 
     fn can_auto_renew(&self, cred: &StoredCredential) -> bool {
-        cred.refresh_token.is_some() || self.can_renew_client_credentials(cred)
+        match cred.parsed_grant_type() {
+            Some(OAuthGrantType::ClientCredentials) => self.can_renew_client_credentials(cred),
+            Some(OAuthGrantType::AuthorizationCode) => self.can_renew_refresh_token(cred),
+            None => false,
+        }
     }
 
     pub async fn prepare_token(&self, client: &reqwest::Client) -> (Option<String>, bool) {
@@ -202,7 +218,7 @@ impl HttpAuthManager {
         let Some(cred) = store.resources.get(&self.storage_key) else {
             return (None, false);
         };
-        if validate_bearer_token_string(&cred.access_token).is_err() {
+        if !self.allows_session(cred) || validate_bearer_token_string(&cred.access_token).is_err() {
             return (None, false);
         }
         let now = now_unix_secs();
@@ -235,6 +251,11 @@ impl HttpAuthManager {
         let Some(reloaded) = reloaded_store.resources.get(&self.storage_key) else {
             return (None, true);
         };
+        if !self.allows_session(reloaded)
+            || validate_bearer_token_string(&reloaded.access_token).is_err()
+        {
+            return (None, true);
+        }
         let now_locked = now_unix_secs();
         if !self.can_auto_renew(reloaded) {
             if reloaded.expires_at.is_some_and(|exp| exp <= now_locked) {
@@ -248,17 +269,20 @@ impl HttpAuthManager {
         if !still_expiring {
             return (Some(reloaded.access_token.clone()), true);
         }
-        if self.can_renew_client_credentials(reloaded) {
-            match self
-                .exchange_client_credentials_token(client, reloaded)
-                .await
-            {
-                Ok(fresh) => return (Some(fresh), true),
-                Err(RenewalError::Invalidated) => return (None, true),
-                Err(RenewalError::Other(_)) => {}
+        let renewal = match reloaded.parsed_grant_type() {
+            Some(OAuthGrantType::ClientCredentials) => {
+                self.exchange_client_credentials_token(client, reloaded)
+                    .await
             }
-        } else if let Ok(fresh) = self.exchange_refresh_token(client, reloaded, false).await {
-            return (Some(fresh), true);
+            Some(OAuthGrantType::AuthorizationCode) => {
+                self.exchange_refresh_token(client, reloaded).await
+            }
+            None => return (None, true),
+        };
+        match renewal {
+            Ok(fresh) => return (Some(fresh), true),
+            Err(RenewalError::Invalidated) => return (None, true),
+            Err(RenewalError::Other(_)) => {}
         }
         if reloaded
             .expires_at
@@ -285,22 +309,31 @@ impl HttpAuthManager {
         let _guard = credential_lock(&self.storage_key).await.ok()?;
         let store = read_store_readonly().ok()?;
         let cred = store.resources.get(&self.storage_key)?;
-        if validate_bearer_token_string(&cred.access_token).is_err() {
+        if !self.allows_session(cred) || validate_bearer_token_string(&cred.access_token).is_err() {
             return None;
         }
         if let Some(old) = rejected_token
             && old != cred.access_token
+            && cred.expires_at.is_none_or(|exp| exp > now_unix_secs())
         {
             return Some(cred.access_token.clone());
         }
-        if self.can_renew_client_credentials(cred) {
-            return self
-                .exchange_client_credentials_token(client, cred)
-                .await
-                .ok();
+        match cred.parsed_grant_type()? {
+            OAuthGrantType::ClientCredentials => {
+                if !self.can_renew_client_credentials(cred) {
+                    return None;
+                }
+                self.exchange_client_credentials_token(client, cred)
+                    .await
+                    .ok()
+            }
+            OAuthGrantType::AuthorizationCode => {
+                if !self.can_renew_refresh_token(cred) {
+                    return None;
+                }
+                self.exchange_refresh_token(client, cred).await.ok()
+            }
         }
-        cred.refresh_token.as_ref()?;
-        self.exchange_refresh_token(client, cred, true).await.ok()
     }
 
     async fn renew_stored_token(
@@ -309,25 +342,30 @@ impl HttpAuthManager {
         cred: &StoredCredential,
         mode: RenewalMode<'_>,
     ) -> std::result::Result<String, RenewalError> {
-        let resource_loopback = reqwest::Url::parse(&cred.resource)
-            .ok()
-            .is_some_and(|u| is_loopback_literal_host(u.host_str()));
-        let allow_loopback = self.allow_loopback && resource_loopback;
-        let endpoint =
-            validate_oauth_endpoint_url(&cred.token_endpoint, "token_endpoint", allow_loopback)?;
-        let owned_client;
-        let http_client = if allow_loopback {
-            fallback_client
-        } else if let Some(ref guarded) = self.oauth_client {
-            guarded
-        } else {
-            owned_client =
-                build_oauth_http_client(&cred.token_endpoint, false, Duration::from_secs(10))?;
-            &owned_client
-        };
+        let allow_loopback = self.effective_allow_loopback(cred);
+        if !cred.allows_session(
+            self.oauth_policy.as_ref(),
+            &self.canonical_resource,
+            allow_loopback,
+        ) {
+            return Err(anyhow::anyhow!(
+                "stored credential does not match configured OAuth policy"
+            )
+            .into());
+        }
         let scope_str = cred.scopes.join(" ");
         let (mut form_pairs, client_secret, auth_method, op_label) = match mode {
             RenewalMode::ClientCredentials { secret } => {
+                if !cred.matches_oauth_policy(
+                    self.oauth_policy.as_ref(),
+                    &self.canonical_resource,
+                    allow_loopback,
+                ) {
+                    return Err(anyhow::anyhow!(
+                        "stored M2M credential does not match configured OAuth policy"
+                    )
+                    .into());
+                }
                 let mut pairs = vec![
                     ("grant_type", "client_credentials"),
                     ("resource", cred.resource.as_str()),
@@ -346,10 +384,28 @@ impl HttpAuthManager {
                     "OAuth client_credentials renewal",
                 )
             }
-            RenewalMode::RefreshToken { token, .. } => {
-                let secret = (self.client_id.as_deref() == Some(cred.client_id.as_str()))
-                    .then_some(self.client_secret.as_deref())
-                    .flatten();
+            RenewalMode::RefreshToken { token } => {
+                if cred.parsed_grant_type() != Some(OAuthGrantType::AuthorizationCode) {
+                    return Err(anyhow::anyhow!(
+                        "refresh_token renewal requires authorization_code grant_type"
+                    )
+                    .into());
+                }
+                let method = cred.token_endpoint_auth_method.as_deref().unwrap_or("none");
+                let secret = if method == "none" {
+                    None
+                } else {
+                    Some(
+                        cred.resolvable_client_secret(
+                            self.oauth_policy.as_ref(),
+                            &self.canonical_resource,
+                            allow_loopback,
+                        )
+                        .context(
+                            "stored confidential credential does not match configured OAuth policy",
+                        )?,
+                    )
+                };
                 (
                     vec![
                         ("grant_type", "refresh_token"),
@@ -357,10 +413,22 @@ impl HttpAuthManager {
                         ("resource", cred.resource.as_str()),
                     ],
                     secret,
-                    cred.token_endpoint_auth_method.as_deref(),
+                    Some(method),
                     "OAuth token refresh",
                 )
             }
+        };
+        let endpoint =
+            validate_oauth_endpoint_url(&cred.token_endpoint, "token_endpoint", allow_loopback)?;
+        let owned_client;
+        let http_client = if allow_loopback {
+            fallback_client
+        } else if let Some(ref guarded) = self.oauth_client {
+            guarded
+        } else {
+            owned_client =
+                build_oauth_http_client(&cred.token_endpoint, false, Duration::from_secs(10))?;
+            &owned_client
         };
         let request = apply_client_auth(
             http_client
@@ -403,16 +471,14 @@ impl HttpAuthManager {
                                     if entry.access_token == expected_tok
                                         && entry.client_id == expected_cid =>
                                 {
+                                    entry.refresh_token = None;
                                     entry.expires_at = Some(0);
                                 }
-                                RenewalMode::RefreshToken {
-                                    token,
-                                    rejected_by_resource,
-                                } if entry.refresh_token.as_deref() == Some(token) => {
+                                RenewalMode::RefreshToken { token }
+                                    if entry.refresh_token.as_deref() == Some(token) =>
+                                {
                                     entry.refresh_token = None;
-                                    if rejected_by_resource {
-                                        entry.expires_at = Some(0);
-                                    }
+                                    entry.expires_at = Some(0);
                                 }
                                 _ => {}
                             }
@@ -420,9 +486,7 @@ impl HttpAuthManager {
                         Ok(())
                     })
                     .await;
-                    if m2m_inv {
-                        return Err(RenewalError::Invalidated);
-                    }
+                    return Err(RenewalError::Invalidated);
                 }
             }
             return Err(
@@ -447,9 +511,10 @@ impl HttpAuthManager {
         if let Some(scope) = parsed.scope.as_deref() {
             updated.scopes = split_scopes(scope);
         }
+        updated.oauth_policy_digest = Some(oauth_policy_digest(self.oauth_policy.as_ref()));
         if is_m2m {
             updated.grant_type = Some("client_credentials".into());
-            updated.refresh_token = parsed.refresh_token;
+            updated.refresh_token = None;
         } else if parsed.refresh_token.is_some() {
             updated.refresh_token = parsed.refresh_token;
         }
@@ -467,16 +532,19 @@ impl HttpAuthManager {
         fallback_client: &reqwest::Client,
         cred: &StoredCredential,
     ) -> std::result::Result<String, RenewalError> {
-        if self.client_id.as_deref() != Some(cred.client_id.as_str()) {
+        if !self.can_renew_client_credentials(cred) {
             return Err(anyhow::anyhow!(
-                "stored client_id does not match configured oauth.client_id"
+                "stored M2M credential does not match configured OAuth policy"
             )
             .into());
         }
-        let secret = self
-            .client_secret
-            .as_deref()
-            .context("no client_secret available for client_credentials renewal")?;
+        let secret = cred
+            .resolvable_client_secret(
+                self.oauth_policy.as_ref(),
+                &self.canonical_resource,
+                self.effective_allow_loopback(cred),
+            )
+            .context("stored M2M credential does not match configured OAuth policy")?;
         timeout(
             Duration::from_secs(15),
             self.renew_stored_token(
@@ -493,29 +561,17 @@ impl HttpAuthManager {
         &self,
         fallback_client: &reqwest::Client,
         cred: &StoredCredential,
-        rejected_by_resource: bool,
-    ) -> Result<String> {
+    ) -> std::result::Result<String, RenewalError> {
         let token = cred
             .refresh_token
             .as_deref()
             .context("no refresh_token available")?;
-        let res = timeout(
+        timeout(
             Duration::from_secs(15),
-            self.renew_stored_token(
-                fallback_client,
-                cred,
-                RenewalMode::RefreshToken {
-                    token,
-                    rejected_by_resource,
-                },
-            ),
+            self.renew_stored_token(fallback_client, cred, RenewalMode::RefreshToken { token }),
         )
         .await
-        .map_err(|_| anyhow::anyhow!("OAuth token refresh timed out"))?;
-        res.map_err(|e| match e {
-            RenewalError::Other(err) => err,
-            RenewalError::Invalidated => anyhow::anyhow!("OAuth token refresh invalidated"),
-        })
+        .map_err(|_| anyhow::anyhow!("OAuth token refresh timed out"))?
     }
 }
 
@@ -551,24 +607,16 @@ fn try_open_browser(url: &str) {
 pub struct LoginOptions<'a> {
     pub server_name: &'a str,
     pub server_url: &'a str,
+    pub configured_oauth: Option<&'a OAuthConfig>,
     pub scopes: &'a [String],
-    pub configured_scopes: &'a [String],
     pub grant_type: Option<OAuthGrantType>,
-    pub configured_grant_type: Option<OAuthGrantType>,
     pub client_id: Option<&'a str>,
-    pub configured_client_id: Option<&'a str>,
-    pub client_secret: Option<&'a str>,
     pub cli_client_secret: Option<&'a str>,
     pub client_metadata_url: Option<&'a str>,
-    pub configured_client_metadata_url: Option<&'a str>,
     pub client_name: Option<&'a str>,
-    pub configured_client_name: Option<&'a str>,
     pub callback_port: Option<u16>,
     pub callback_path: Option<&'a str>,
-    pub auth_server_metadata_url: Option<&'a str>,
     pub token_endpoint: Option<&'a str>,
-    pub configured_token_endpoint: Option<&'a str>,
-    pub account: Option<&'a str>,
     pub no_browser: bool,
     pub budget: Duration,
 }
@@ -578,24 +626,16 @@ impl Default for LoginOptions<'_> {
         Self {
             server_name: "",
             server_url: "",
+            configured_oauth: None,
             scopes: &[],
-            configured_scopes: &[],
             grant_type: None,
-            configured_grant_type: None,
             client_id: None,
-            configured_client_id: None,
-            client_secret: None,
             cli_client_secret: None,
             client_metadata_url: None,
-            configured_client_metadata_url: None,
             client_name: None,
-            configured_client_name: None,
             callback_port: None,
             callback_path: None,
-            auth_server_metadata_url: None,
             token_endpoint: None,
-            configured_token_endpoint: None,
-            account: None,
             no_browser: false,
             budget: Duration::from_secs(60),
         }
@@ -677,9 +717,10 @@ async fn login_inner(opts: LoginOptions<'_>) -> Result<(Value, String)> {
         .map_err(|e| Failure::new(2, "configuration", e.to_string()))?;
     let canonical_server_resource = canonical_resource_url(opts.server_url)
         .map_err(|e| Failure::new(2, "configuration", e.to_string()))?;
+    let configured_grant_type = opts.configured_oauth.and_then(|o| o.grant_type);
     let effective_grant = opts
         .grant_type
-        .or(opts.configured_grant_type)
+        .or(configured_grant_type)
         .unwrap_or_default();
 
     match effective_grant {
@@ -713,12 +754,18 @@ async fn login_authorization_code(
     allow_loopback: bool,
     deadline: Instant,
 ) -> Result<(Value, String)> {
+    let cfg = opts.configured_oauth;
     if opts.token_endpoint.is_some() {
         return Err(arg_err(
             "--token-endpoint is only supported for client_credentials grant",
         ));
     }
-    if opts.configured_token_endpoint.is_some() {
+    if opts.cli_client_secret.is_some() {
+        return Err(arg_err(
+            "--client-secret-stdin is only supported for client_credentials grant",
+        ));
+    }
+    if opts.grant_type.is_none() && cfg.and_then(|o| o.token_endpoint.as_deref()).is_some() {
         return Err(Failure::new(
             2,
             "configuration",
@@ -726,17 +773,17 @@ async fn login_authorization_code(
         )
         .into());
     }
-    if opts.cli_client_secret.is_some() {
-        return Err(arg_err(
-            "--client-secret-stdin is only supported for client_credentials grant",
-        ));
-    }
 
     let cli_client_id = parse_cli_client_id(opts.client_id)?;
-    let cfg_client_id = opts.configured_client_id.filter(|s| !s.trim().is_empty());
+    let cfg_client_id = cfg
+        .and_then(|o| o.client_id.as_deref())
+        .filter(|s| !s.trim().is_empty());
+    let cfg_secret = cfg
+        .and_then(|o| o.client_secret.as_deref())
+        .filter(|s| !s.is_empty());
     let cli_cimd = parse_nonempty_opt(opts.client_metadata_url, "--client-metadata-url")?;
-    let cfg_cimd = opts
-        .configured_client_metadata_url
+    let cfg_cimd = cfg
+        .and_then(|o| o.client_metadata_url.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
@@ -759,32 +806,28 @@ async fn login_authorization_code(
 
     enum AuthCodeClient<'a> {
         PreRegistered(&'a str),
-        Cimd(&'a str),
+        Cimd(String),
         Dcr,
     }
     let (client_mode, effective_client_secret) = if let Some(cid) = cli_client_id {
         let secret = if cli_client_id != cfg_client_id {
             None
         } else {
-            opts.client_secret.filter(|s| !s.is_empty())
+            cfg_secret
         };
         (AuthCodeClient::PreRegistered(cid), secret)
     } else if let Some(cimd_raw) = cli_cimd {
-        validate_client_metadata_url(cimd_raw, allow_loopback)
+        let validated = validate_client_metadata_url(cimd_raw, allow_loopback)
             .map_err(|e| Failure::new(2, "arguments", e.to_string()))?;
-        (AuthCodeClient::Cimd(cimd_raw), None)
+        (AuthCodeClient::Cimd(validated.to_string()), None)
     } else if let Some(cid) = cfg_client_id {
-        (
-            AuthCodeClient::PreRegistered(cid),
-            opts.client_secret.filter(|s| !s.is_empty()),
-        )
+        (AuthCodeClient::PreRegistered(cid), cfg_secret)
     } else if let Some(cimd_raw) = cfg_cimd {
-        validate_client_metadata_url(cimd_raw, allow_loopback)
+        let validated = validate_client_metadata_url(cimd_raw, allow_loopback)
             .map_err(|e| Failure::new(2, "configuration", e.to_string()))?;
-        (AuthCodeClient::Cimd(cimd_raw), None)
+        (AuthCodeClient::Cimd(validated.to_string()), None)
     } else {
-        let secret = opts.client_secret.filter(|s| !s.is_empty());
-        if secret.is_some() {
+        if cfg_secret.is_some() {
             return Err(
                 Failure::new(2, "configuration", "oauth.client_secret requires client_id").into(),
             );
@@ -794,14 +837,20 @@ async fn login_authorization_code(
 
     let effective_client_name = opts
         .client_name
-        .or(opts.configured_client_name)
+        .or_else(|| cfg.and_then(|o| o.client_name.as_deref()))
         .unwrap_or("mcpcli");
     validate_client_name(effective_client_name)
         .map_err(|e| Failure::new(2, "arguments", e.to_string()))?;
-    if let Some(0) = opts.callback_port {
+    let effective_callback_port = opts
+        .callback_port
+        .or_else(|| cfg.and_then(|o| o.callback_port));
+    if let Some(0) = effective_callback_port {
         return Err(Failure::new(2, "arguments", "callback_port must be 1..=65535").into());
     }
-    let callback_path = opts.callback_path.unwrap_or("/callback");
+    let callback_path = opts
+        .callback_path
+        .or_else(|| cfg.and_then(|o| o.callback_path.as_deref()))
+        .unwrap_or("/callback");
     validate_callback_path(callback_path)
         .map_err(|e| Failure::new(2, "arguments", e.to_string()))?;
 
@@ -812,7 +861,7 @@ async fn login_authorization_code(
         &oauth_client,
         &server_url,
         &canonical_server_resource,
-        opts.auth_server_metadata_url,
+        cfg.and_then(|o| o.auth_server_metadata_url.as_deref()),
         allow_loopback,
         OAuthGrantType::AuthorizationCode,
         deadline,
@@ -824,7 +873,7 @@ async fn login_authorization_code(
         asm.token_endpoint_auth_methods_supported.as_deref(),
     )?;
 
-    let bind_port = opts.callback_port.unwrap_or(0);
+    let bind_port = effective_callback_port.unwrap_or(0);
     let listener = TcpListener::bind(("127.0.0.1", bind_port))
         .await
         .map_err(|e| Failure::new(1, "runtime", format!("cannot bind loopback port: {e}")))?;
@@ -836,7 +885,7 @@ async fn login_authorization_code(
 
     let client_id = match client_mode {
         AuthCodeClient::PreRegistered(explicit) => explicit.to_owned(),
-        AuthCodeClient::Cimd(cimd_raw) => {
+        AuthCodeClient::Cimd(cimd_url) => {
             if !asm.client_id_metadata_document_supported {
                 return Err(Failure::new(
                     4,
@@ -845,7 +894,7 @@ async fn login_authorization_code(
                 )
                 .into());
             }
-            cimd_raw.to_owned()
+            cimd_url
         }
         AuthCodeClient::Dcr => {
             if let Some(ref reg_endpoint) = asm.registration_endpoint {
@@ -880,11 +929,8 @@ async fn login_authorization_code(
         .map_err(|e| Failure::new(1, "runtime", format!("CSPRNG failure: {e}")))?;
     let state = base64url_nopad(&state_bytes);
 
-    let requested_scopes = merge_scopes(
-        opts.configured_scopes,
-        opts.scopes,
-        challenge.scope.as_deref(),
-    );
+    let configured_scopes = cfg.map_or(&[][..], |o| o.scopes.as_slice());
+    let requested_scopes = merge_scopes(configured_scopes, opts.scopes, challenge.scope.as_deref());
 
     let auth_ep = asm.authorization_endpoint.as_deref().ok_or_else(|| {
         Failure::new(
@@ -934,11 +980,11 @@ async fn login_authorization_code(
     let code = timeout(wait_rem, async {
         if opts.no_browser {
             tokio::select! {
-                res = accept_loopback_callback(&listener, callback_path, &state, &canonical_issuer) => res,
+                res = accept_loopback_callback(&listener, callback_path, &state, &canonical_issuer, deadline) => res,
                 res = read_stdin_callback(&state, &canonical_issuer) => res,
             }
         } else {
-            accept_loopback_callback(&listener, callback_path, &state, &canonical_issuer).await
+            accept_loopback_callback(&listener, callback_path, &state, &canonical_issuer, deadline).await
         }
     })
     .await
@@ -981,6 +1027,7 @@ async fn login_authorization_code(
         client_id,
         token_endpoint_auth_method: Some(token_auth_method.to_owned()),
         grant_type: None,
+        oauth_policy_digest: Some(oauth_policy_digest(cfg)),
         access_token: parsed_tok.access_token,
         refresh_token: parsed_tok.refresh_token,
         expires_at,
@@ -989,7 +1036,7 @@ async fn login_authorization_code(
     commit_login_credential(
         opts.server_name,
         &canonical_server_resource,
-        opts.account,
+        cfg.and_then(|o| o.account.as_deref()),
         stored,
     )
     .await
@@ -1002,6 +1049,7 @@ async fn login_client_credentials(
     allow_loopback: bool,
     deadline: Instant,
 ) -> Result<(Value, String)> {
+    let cfg = opts.configured_oauth;
     for (present, msg) in [
         (
             opts.no_browser,
@@ -1009,11 +1057,11 @@ async fn login_client_credentials(
         ),
         (
             opts.callback_port.is_some(),
-            "callback_port is not supported for client_credentials grant",
+            "--callback-port is not supported for client_credentials grant",
         ),
         (
             opts.callback_path.is_some(),
-            "callback_path is not supported for client_credentials grant",
+            "--callback-path is not supported for client_credentials grant",
         ),
         (
             opts.client_name.is_some(),
@@ -1028,17 +1076,26 @@ async fn login_client_credentials(
             return Err(arg_err(msg));
         }
     }
-    if opts.configured_client_name.is_some() || opts.configured_client_metadata_url.is_some() {
+    if opts.grant_type.is_none()
+        && cfg.is_some_and(|o| {
+            o.callback_port.is_some()
+                || o.callback_path.is_some()
+                || o.client_name.is_some()
+                || o.client_metadata_url.is_some()
+        })
+    {
         return Err(Failure::new(
             2,
             "configuration",
-            "oauth.client_name and oauth.client_metadata_url are not allowed for client_credentials grant",
+            "oauth.callback_port, oauth.callback_path, oauth.client_name, and oauth.client_metadata_url are not allowed for client_credentials grant",
         )
         .into());
     }
 
     let cli_client_id = parse_cli_client_id(opts.client_id)?;
-    let cfg_client_id = opts.configured_client_id.filter(|s| !s.trim().is_empty());
+    let cfg_client_id = cfg
+        .and_then(|o| o.client_id.as_deref())
+        .filter(|s| !s.trim().is_empty());
     let effective_client_id = cli_client_id.or(cfg_client_id).ok_or_else(|| {
         arg_err("client_credentials grant requires client_id (via oauth.client_id or --client-id)")
     })?;
@@ -1052,7 +1109,7 @@ async fn login_client_credentials(
             "client_credentials grant requires --client-secret-stdin when overriding oauth.client_id",
         ));
     } else {
-        opts.client_secret
+        cfg.and_then(|o| o.client_secret.as_deref())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 arg_err("client_credentials grant requires client_secret (via oauth.client_secret or --client-secret-stdin)")
@@ -1060,8 +1117,8 @@ async fn login_client_credentials(
     };
 
     let cli_token_endpoint = parse_nonempty_opt(opts.token_endpoint, "--token-endpoint")?;
-    let cfg_token_endpoint = opts
-        .configured_token_endpoint
+    let cfg_token_endpoint = cfg
+        .and_then(|o| o.token_endpoint.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
@@ -1101,7 +1158,7 @@ async fn login_client_credentials(
             &oauth_client,
             &server_url,
             &canonical_server_resource,
-            opts.auth_server_metadata_url,
+            cfg.and_then(|o| o.auth_server_metadata_url.as_deref()),
             allow_loopback,
             OAuthGrantType::ClientCredentials,
             deadline,
@@ -1125,11 +1182,8 @@ async fn login_client_credentials(
         )
     };
 
-    let requested_scopes = merge_scopes(
-        opts.configured_scopes,
-        opts.scopes,
-        challenge.scope.as_deref(),
-    );
+    let configured_scopes = cfg.map_or(&[][..], |o| o.scopes.as_slice());
+    let requested_scopes = merge_scopes(configured_scopes, opts.scopes, challenge.scope.as_deref());
     let scope_joined = requested_scopes.join(" ");
     let mut form_pairs = vec![
         ("grant_type", "client_credentials"),
@@ -1165,15 +1219,16 @@ async fn login_client_credentials(
         client_id: effective_client_id.to_owned(),
         token_endpoint_auth_method: Some(token_auth_method.to_owned()),
         grant_type: Some("client_credentials".into()),
+        oauth_policy_digest: Some(oauth_policy_digest(cfg)),
         access_token: parsed_tok.access_token,
-        refresh_token: parsed_tok.refresh_token,
+        refresh_token: None,
         expires_at,
         scopes: granted_scopes,
     };
     commit_login_credential(
         opts.server_name,
         &canonical_server_resource,
-        opts.account,
+        cfg.and_then(|o| o.account.as_deref()),
         stored,
     )
     .await
@@ -1196,14 +1251,37 @@ fn server_status_entry(
         entry.insert("account".into(), json!(acct));
     }
     if let Some(cred) = store.resources.get(&storage_key) {
-        let can_renew_m2m = enabled
-            && cred.grant_type.as_deref() == Some("client_credentials")
-            && oauth.is_some_and(|o| {
-                o.client_id.as_deref() == Some(cred.client_id.as_str()) && o.client_secret.is_some()
-            });
-        let valid = cred.expires_at.is_none_or(|exp| exp > now)
-            || cred.refresh_token.is_some()
-            || can_renew_m2m;
+        let server_loopback = reqwest::Url::parse(url)
+            .ok()
+            .is_some_and(|u| is_loopback_literal_host(u.host_str()));
+        let resource_loopback = reqwest::Url::parse(&cred.resource)
+            .ok()
+            .is_some_and(|u| is_loopback_literal_host(u.host_str()));
+        let allow_loopback = server_loopback && resource_loopback;
+        let session_ok = cred.allows_session(oauth, &canonical, allow_loopback)
+            && validate_bearer_token_string(&cred.access_token).is_ok();
+        let secret_ok = enabled
+            && cred.matches_oauth_policy(oauth, &canonical, allow_loopback)
+            && cred
+                .resolvable_client_secret(oauth, &canonical, allow_loopback)
+                .is_some();
+        let can_renew = session_ok
+            && match cred.parsed_grant_type() {
+                Some(OAuthGrantType::ClientCredentials) => {
+                    secret_ok && oauth.is_none_or(|o| cred.m2m_scopes_match(&o.scopes))
+                }
+                Some(OAuthGrantType::AuthorizationCode) => {
+                    let auth_method = cred.token_endpoint_auth_method.as_deref().unwrap_or("none");
+                    cred.refresh_token.is_some()
+                        && (auth_method == "none"
+                            || (matches!(
+                                auth_method,
+                                "client_secret_basic" | "client_secret_post"
+                            ) && secret_ok))
+                }
+                None => false,
+            };
+        let valid = session_ok && (cred.expires_at.is_none_or(|exp| exp > now) || can_renew);
         let grant_type = cred.grant_type.as_deref().unwrap_or("authorization_code");
         entry.insert("authenticated".into(), json!(valid));
         entry.insert("grantType".into(), json!(grant_type));
@@ -1324,21 +1402,31 @@ pub async fn logout(
         if let Some(ref cred) = existing
             && let Some(ref rev_raw) = cred.revocation_endpoint
         {
-            let auth_method = cred.token_endpoint_auth_method.as_deref().unwrap_or("none");
-            // Disabled servers do not expand ${VAR} templates, so skip confidential-client
-            // remote revocation to avoid transmitting unexpanded literals.
-            if auth_method != "none" && !server_enabled {
-                return;
-            }
-            let client_secret = oauth.and_then(|o| {
-                (o.client_id.as_deref() == Some(cred.client_id.as_str()))
-                    .then_some(o.client_secret.as_deref())
-                    .flatten()
-            });
             let resource_loopback = reqwest::Url::parse(&cred.resource)
                 .ok()
                 .is_some_and(|u| is_loopback_literal_host(u.host_str()));
             let allow_loopback = server_loopback && resource_loopback;
+            if !cred.allows_session(oauth, &canonical, allow_loopback)
+                || !cred.matches_oauth_policy(oauth, &canonical, allow_loopback)
+            {
+                return;
+            }
+            let auth_method = cred.token_endpoint_auth_method.as_deref().unwrap_or("none");
+            let client_secret = if auth_method == "none" {
+                if cred.parsed_grant_type() == Some(OAuthGrantType::ClientCredentials) {
+                    return;
+                }
+                None
+            } else {
+                if !server_enabled {
+                    return;
+                }
+                let Some(secret) = cred.resolvable_client_secret(oauth, &canonical, allow_loopback)
+                else {
+                    return;
+                };
+                Some(secret)
+            };
             if let Ok(rev_url) =
                 validate_oauth_endpoint_url(rev_raw, "revocation_endpoint", allow_loopback)
                 && let Ok(client) =
