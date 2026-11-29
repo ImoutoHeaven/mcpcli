@@ -1201,6 +1201,16 @@ async fn tasks_max_timeout_grace_window_delivers_cancel_and_task_id() {
     let (_tmp, cfg, run_dir) = make_temp_env("grace");
     write_http_config(&cfg, &url);
 
+    // Warm the daemon, connection, and catalog before testing task cancellation grace.
+    let warm = run_cli(&cfg, &run_dir, "gr", &["tools", "srv"]);
+    assert_eq!(
+        warm.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    assert_eq!(state.tools_call_calls.load(Ordering::SeqCst), 0);
+
     let out = run_cli(
         &cfg,
         &run_dir,
@@ -1222,9 +1232,9 @@ async fn tasks_max_timeout_grace_window_delivers_cancel_and_task_id() {
         String::from_utf8_lossy(&out.stderr)
     );
     let err: Value = serde_json::from_slice(&out.stderr).unwrap();
-    assert_eq!(err["error"]["kind"], "timeout");
-    assert_eq!(err["error"]["outcome_unknown"], true);
-    assert_eq!(err["error"]["data"]["taskId"], "t-slow");
+    assert_eq!(err["error"]["kind"], "timeout", "error: {err}");
+    assert_eq!(err["error"]["outcome_unknown"], true, "error: {err}");
+    assert_eq!(err["error"]["data"]["taskId"], "t-slow", "error: {err}");
     assert!(state.tasks_cancel_calls.load(Ordering::SeqCst) >= 1);
 
     stop_daemon(&cfg, &run_dir, "gr");
