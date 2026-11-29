@@ -60,8 +60,14 @@ impl CachedToolCatalog {
 
 /// Short synchronous mutex around the latest tool catalog snapshot; never held across `.await`.
 #[derive(Debug, Default)]
+struct CacheState {
+    catalog: Option<Arc<CachedToolCatalog>>,
+    invalidated: bool,
+}
+
+#[derive(Debug, Default)]
 pub struct ToolCatalogCache {
-    inner: Mutex<Option<Arc<CachedToolCatalog>>>,
+    inner: Mutex<CacheState>,
 }
 
 impl ToolCatalogCache {
@@ -71,28 +77,46 @@ impl ToolCatalogCache {
 
     pub fn get_fresh(&self, now: Instant) -> Option<Arc<CachedToolCatalog>> {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        match guard.as_ref() {
+        match guard.catalog.as_ref() {
             Some(entry) if !entry.is_expired(now) => Some(Arc::clone(entry)),
             Some(_) => {
-                *guard = None;
+                guard.catalog = None;
                 None
             }
             None => None,
         }
     }
 
+    pub(super) fn begin_refresh(&self) {
+        *self.inner.lock().unwrap_or_else(|p| p.into_inner()) = CacheState::default();
+    }
+
     pub fn store(&self, catalog: Arc<CachedToolCatalog>) {
-        *self.inner.lock().unwrap_or_else(|p| p.into_inner()) = Some(catalog);
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).catalog = Some(catalog);
+    }
+
+    pub(super) fn store_refreshed(&self, catalog: Arc<CachedToolCatalog>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if !guard.invalidated {
+            guard.catalog = Some(catalog);
+        }
     }
 
     pub fn clear(&self) {
-        *self.inner.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.catalog = None;
+        // Public notification observers must not re-enable an invalidated refresh.
+        guard.invalidated = true;
     }
 
     pub fn evict_if_expired(&self, now: Instant) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.as_ref().is_some_and(|entry| entry.is_expired(now)) {
-            *guard = None;
+        if guard
+            .catalog
+            .as_ref()
+            .is_some_and(|entry| entry.is_expired(now))
+        {
+            guard.catalog = None;
         }
     }
 }
@@ -142,6 +166,11 @@ mod tests {
 
         cache.store(sample_catalog(&budget, t0));
         assert_eq!(budget.used(), 144);
+        cache.clear();
+        assert_eq!(budget.used(), 0);
+
+        cache.store(sample_catalog(&budget, t0));
+        assert!(cache.get_fresh(t0).is_some());
         cache.clear();
         assert_eq!(budget.used(), 0);
     }

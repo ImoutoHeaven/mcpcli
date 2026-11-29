@@ -576,19 +576,15 @@ impl McpConnection {
         if budget.is_zero() {
             return Err(failure(FailureKind::Timeout, "Tool discovery timed out"));
         }
-        // Clear stale snapshot and reset dirty flag before awaiting so a
-        // notification arriving mid-walk prevents caching the older snapshot.
-        self.tool_cache.clear();
+        let _capture = self.ingress.capture().ok_or_else(busy_capture)?;
+        self.termination.clear_transient();
+        // Only the active refresh may reset notifications, through cache publication.
+        self.tool_cache.begin_refresh();
         self.tools_changed.swap(false, Ordering::AcqRel);
         let (pages, names) = self.walk_tools(budget, call_cancel).await?;
         let catalog = Arc::new(CachedToolCatalog::new(pages, names, Instant::now()));
-        if !self.tools_changed.load(Ordering::Acquire)
-            && self.limits.budget.used() <= self.limits.budget.limit() / 2
-        {
-            self.tool_cache.store(Arc::clone(&catalog));
-            if self.tools_changed.load(Ordering::Acquire) {
-                self.tool_cache.clear();
-            }
+        if self.limits.budget.used() <= self.limits.budget.limit() / 2 {
+            self.tool_cache.store_refreshed(Arc::clone(&catalog));
         }
         Ok((catalog, false))
     }
@@ -607,8 +603,6 @@ impl McpConnection {
                 .attach_stderr_tail(self.termination.failure(false))
                 .await);
         }
-        self.termination.clear_transient();
-        let _capture = self.ingress.capture().ok_or_else(busy_capture)?;
         let listing = async {
             let mut pages_lease = self.limits.budget.empty_lease();
             let mut names_lease = self.limits.budget.empty_lease();

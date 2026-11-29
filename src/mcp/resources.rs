@@ -400,6 +400,7 @@ mod tests {
         has_resources: bool,
     ) -> (McpConnection, tokio::io::BufReader<tokio::io::DuplexStream>) {
         use super::super::{
+            catalog::ToolCatalogCache,
             connection::Handler,
             events::{EventNotificationTransport, EventRouter, EventSchemaCache},
             ingress::Ingress,
@@ -420,12 +421,13 @@ mod tests {
         let termination = Arc::new(TransportTermination::default());
         let router = EventRouter::new(budget.clone());
         let tools_changed = Arc::new(AtomicBool::new(false));
+        let tool_cache = Arc::new(ToolCatalogCache::new());
         let (client, server) = tokio::io::duplex(64 * 1024);
         let (read, write) = tokio::io::split(client);
         let service = rmcp::service::serve_directly(
             Handler {
                 tools_changed: tools_changed.clone(),
-                tool_cache: Default::default(),
+                tool_cache: tool_cache.clone(),
             },
             EventNotificationTransport::new(
                 ChildTransport::from_parts(
@@ -458,7 +460,7 @@ mod tests {
             closing: None,
             cleanup: CleanupState::default(),
             tools_changed,
-            tool_cache: Default::default(),
+            tool_cache,
             http: false,
         };
         (connection, tokio::io::BufReader::new(server))
@@ -784,6 +786,86 @@ mod tests {
         conn.close().await.unwrap();
         drop(conn);
         assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn overlapping_catalog_refresh_preserves_inflight_list_changed() {
+        use std::sync::atomic::Ordering;
+
+        for consume_notification in [false, true] {
+            let budget = crate::budget::ByteBudget::new(1 << 20);
+            let (mut conn, mut server) = test_connection(budget.clone(), 64 * 1024, true);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut first = Box::pin(conn.cached_tool_catalog(false, deadline));
+            let request = tokio::select! {
+                result = &mut first => panic!("catalog completed before its reply: {result:?}"),
+                request = read_req(&mut server) => request,
+            };
+            assert_eq!(request["method"], "tools/list");
+            write_resp(
+                &mut server,
+                json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}),
+            )
+            .await;
+            timeout(Duration::from_secs(5), async {
+                while !conn.tools_changed.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+
+            if consume_notification {
+                assert!(conn.take_tools_changed());
+            }
+            let overlapping = conn.cached_tool_catalog(true, deadline).await.unwrap_err();
+            assert!(
+                overlapping
+                    .to_string()
+                    .contains("already has an operation in progress")
+            );
+            assert_eq!(
+                conn.tools_changed.load(Ordering::Acquire),
+                !consume_notification
+            );
+            write_resp(
+                &mut server,
+                json!({
+                    "jsonrpc": "2.0", "id": request["id"],
+                    "result": {"tools": [{"name": "before", "inputSchema": {"type": "object"}}]}
+                }),
+            )
+            .await;
+            let stale = first.await.unwrap();
+            assert!(stale.names().contains("before"));
+            assert!(conn.fresh_tool_catalog().is_none());
+            drop(stale);
+
+            let mut next = Box::pin(conn.cached_tool_catalog(false, deadline));
+            let request = tokio::select! {
+                result = &mut next => panic!("catalog reused the invalidated snapshot: {result:?}"),
+                request = read_req(&mut server) => request,
+            };
+            write_resp(
+                &mut server,
+                json!({
+                    "jsonrpc": "2.0", "id": request["id"],
+                    "result": {"tools": [{"name": "after", "inputSchema": {"type": "object"}}]}
+                }),
+            )
+            .await;
+            let fresh = next.await.unwrap();
+            assert!(fresh.names().contains("after"));
+            assert!(std::sync::Arc::ptr_eq(
+                &fresh,
+                &conn.cached_tool_catalog(false, deadline).await.unwrap()
+            ));
+            drop(fresh);
+            drop(server);
+            conn.close().await.unwrap();
+            drop(conn);
+            assert_eq!(budget.used(), 0);
+        }
     }
 
     #[tokio::test]
