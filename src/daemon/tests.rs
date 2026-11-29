@@ -2248,6 +2248,9 @@ fn grep_helpers_sorting_truncation_sanitization_and_exit_codes() {
 async fn daemon_tools_and_call_refresh_and_resources_end_to_end() {
     let python = std::env::var("MCPCLI_TEST_PYTHON")
         .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
+    #[cfg(unix)]
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(windows)]
     let temp = tempfile::tempdir().unwrap();
     let count_file = temp.path().join("tools_list_count.txt");
     let script = temp.path().join("v7_server.py");
@@ -2503,6 +2506,9 @@ for line in sys.stdin:
 async fn daemon_tools_grep_concurrency_margin_cancellation_and_connected_only() {
     let python = std::env::var("MCPCLI_TEST_PYTHON")
         .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
+    #[cfg(unix)]
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(windows)]
     let temp = tempfile::tempdir().unwrap();
     let script = temp.path().join("grep_server.py");
     std::fs::write(

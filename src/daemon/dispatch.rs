@@ -1114,6 +1114,9 @@ mod tests {
     async fn execute_evicts_expired_tool_cache_on_server_state_access() {
         let python = std::env::var("MCPCLI_TEST_PYTHON")
             .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
+        #[cfg(unix)]
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(windows)]
         let temp = tempfile::tempdir().unwrap();
         let script = temp.path().join("evict_on_execute.py");
         std::fs::write(
