@@ -1228,6 +1228,326 @@ async fn daemon_uses_one_budget_for_mcp_results_and_media_wrappers() {
     server_task.abort();
 }
 
+async fn ready_client_cancellation_prevents_dispatch(sentinel: bool) {
+    #[cfg(unix)]
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(windows)]
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let config_path = root.join("mcpcli.json");
+    let log = root.join("wire.jsonl");
+    let python = std::env::var("MCPCLI_TEST_PYTHON")
+        .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec(&json!({
+            "servers": {"state": {
+                "transport": "stdio",
+                "command": python,
+                "args": [
+                    "-u", "-c", include_str!("../../tests/fixtures/cli_server.py"),
+                    "--log", log
+                ]
+            }}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let app = reload_test_app(&config_path);
+    let registry = app.registry_snapshot();
+    execute_snapshot_operation(
+        &app,
+        &registry,
+        Operation::Tools {
+            server: "state".into(),
+            refresh: false,
+        },
+    )
+    .await
+    .unwrap();
+    let call = |tool: &str| Operation::Call {
+        server: "state".into(),
+        tool: tool.into(),
+        arguments: serde_json::Map::new(),
+        inline_media: false,
+        detach: false,
+        expected_schema: None,
+        refresh: false,
+    };
+    let request = app
+        .paths
+        .request_call_with_budgets(
+            &registry.config.digest,
+            call("increment"),
+            Duration::from_secs(60),
+            Some(Duration::from_secs(60)),
+            Duration::ZERO,
+        )
+        .unwrap();
+    let mut listener =
+        crate::platform::local::Listener::bind(app.paths.socket.as_os_str()).unwrap();
+    let mut client = crate::platform::local::connect(app.paths.socket.as_os_str())
+        .await
+        .unwrap();
+    let stream = listener.accept().await.unwrap();
+    let (mut frame, _lease) =
+        ipc::encode_frame_leased(&request, ipc::REQUEST_LIMIT, &app.options.budget).unwrap();
+    if sentinel {
+        frame.push(0);
+    }
+    // Queue the complete request and cancellation before the daemon starts handling either.
+    client.write_all(&frame).await.unwrap();
+    client.flush().await.unwrap();
+    let mut client = sentinel.then_some(client);
+    let connections = Arc::new(Semaphore::new(1));
+    let permit = connections.acquire_owned().await.unwrap();
+    timeout(
+        Duration::from_secs(5),
+        handle(stream, app.clone(), false, permit),
+    )
+    .await
+    .unwrap();
+    let failure = if let Some(client) = client.as_mut() {
+        let (response, _) = ipc::read_frame_with_budget::<_, ipc::Response>(
+            client,
+            ipc::RESPONSE_LIMIT,
+            &app.options.budget,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        Some(response.error.unwrap())
+    } else {
+        None
+    };
+    let current = execute_snapshot_operation(&app, &registry, call("get"))
+        .await
+        .unwrap();
+    execute_snapshot_operation(
+        &app,
+        &registry,
+        Operation::Reset {
+            server: "state".into(),
+            force: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(current["result"]["structuredContent"]["state"], json!({}));
+    let events = std::fs::read_to_string(log).unwrap();
+    assert!(
+        !events
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .any(|event| event["event"] == "call" && event["tool"] == "increment"),
+        "{events}"
+    );
+    if let Some(failure) = failure {
+        assert_eq!(failure.kind, "cancelled");
+        assert!(!failure.outcome_unknown, "{failure:?}");
+    }
+}
+
+#[tokio::test]
+async fn dual_clock_ready_cancel_sentinel_prevents_dispatch() {
+    ready_client_cancellation_prevents_dispatch(true).await;
+}
+
+#[tokio::test]
+async fn dual_clock_ready_eof_prevents_dispatch() {
+    ready_client_cancellation_prevents_dispatch(false).await;
+}
+
+#[tokio::test]
+async fn dual_clock_ready_results_survive_cancel_sentinel() {
+    use std::future::Future;
+    use std::task::{Context, Wake, Waker};
+    use tokio::sync::Notify;
+
+    struct HandleWake(Notify);
+    impl Wake for HandleWake {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    #[cfg(unix)]
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(windows)]
+    let temp = tempfile::tempdir().unwrap();
+    let config_path = temp.path().canonicalize().unwrap().join("mcpcli.json");
+    let python = std::env::var("MCPCLI_TEST_PYTHON")
+        .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
+    let script = r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    method = req["method"]
+    out = {"jsonrpc": "2.0", "id": req["id"]}
+    if method == "server/discover":
+        out["result"] = {
+            "resultType": "complete", "supportedVersions": ["2026-07-28"],
+            "capabilities": {"tools": {}, "extensions": {"io.modelcontextprotocol/tasks": {}}},
+            "ttlMs": 60000, "cacheScope": "public",
+            "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "ready", "version": "1"}}
+        }
+    elif method == "tools/list":
+        out["result"] = {"tools": [
+            {"name": name, "inputSchema": {"type": "object"}} for name in ("success", "failure")
+        ]}
+    elif method == "tools/call":
+        if req["params"]["name"] == "failure":
+            out["error"] = {"code": -32000, "message": "known failure"}
+        else:
+            out["result"] = {"content": [{"type": "text", "text": "known result"}]}
+    elif method == "tasks/get":
+        out["result"] = {
+            "resultType": "complete", "taskId": req["params"]["taskId"], "status": "completed",
+            "createdAt": "2026-01-01T00:00:00Z", "lastUpdatedAt": "2026-01-01T00:00:01Z",
+            "result": {"content": [{"type": "text", "text": "known task result"}]}
+        }
+    else:
+        out["error"] = {"code": -32601, "message": "unsupported"}
+    print(json.dumps(out), flush=True)
+"#;
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec(&json!({
+            "servers": {"state": {"transport": "stdio", "command": python, "args": ["-u", "-c", script]}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let app = reload_test_app(&config_path);
+    let registry = app.registry_snapshot();
+    execute_snapshot_operation(
+        &app,
+        &registry,
+        Operation::Tools {
+            server: "state".into(),
+            refresh: false,
+        },
+    )
+    .await
+    .unwrap();
+    let mut listener =
+        crate::platform::local::Listener::bind(app.paths.socket.as_os_str()).unwrap();
+    let call = |tool: &str| Operation::Call {
+        server: "state".into(),
+        tool: tool.into(),
+        arguments: serde_json::Map::new(),
+        inline_media: true,
+        detach: false,
+        expected_schema: None,
+        refresh: false,
+    };
+    for (name, operation) in [
+        ("success", call("success")),
+        ("failure", call("failure")),
+        (
+            "task",
+            Operation::TasksGet {
+                server: "state".into(),
+                task_id: "ready".into(),
+                wait: true,
+                inline_media: true,
+            },
+        ),
+    ] {
+        let request = app
+            .paths
+            .request_call_with_budgets(
+                &registry.config.digest,
+                operation,
+                Duration::from_secs(60),
+                None,
+                Duration::ZERO,
+            )
+            .unwrap();
+        let mut client = crate::platform::local::connect(app.paths.socket.as_os_str())
+            .await
+            .unwrap();
+        let stream = listener.accept().await.unwrap();
+        let (frame, _lease) =
+            ipc::encode_frame_leased(&request, ipc::REQUEST_LIMIT, &app.options.budget).unwrap();
+        client.write_all(&frame).await.unwrap();
+        let connections = Arc::new(Semaphore::new(1));
+        let permit = connections.acquire_owned().await.unwrap();
+        // Cooperative yields must not be mistaken for an MCP response waking this manual poll.
+        let mut handling = Box::pin(tokio::task::unconstrained(handle(
+            stream,
+            app.clone(),
+            false,
+            permit,
+        )));
+        let wake = Arc::new(HandleWake(Notify::new()));
+        let waker = Waker::from(wake.clone());
+        timeout(Duration::from_secs(5), async {
+            loop {
+                assert!(
+                    handling
+                        .as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                if registry.servers["state"].state.try_lock().is_err() {
+                    break;
+                }
+                wake.0.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Let the MCP response wake the suspended handler before making cancellation ready too.
+        timeout(Duration::from_secs(5), wake.0.notified())
+            .await
+            .unwrap();
+        client.write_all(&[0]).await.unwrap();
+        timeout(Duration::from_secs(5), wake.0.notified())
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), handling).await.unwrap();
+        let (response, _) = ipc::read_frame_with_budget::<_, ipc::Response>(
+            &mut client,
+            ipc::RESPONSE_LIMIT,
+            &app.options.budget,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        match name {
+            "failure" => {
+                let failure = response.error.unwrap();
+                assert_eq!(failure.kind, "mcp_protocol", "{failure:?}");
+                assert!(failure.message.contains("known failure"), "{failure:?}");
+            }
+            "task" => {
+                assert!(response.error.is_none(), "{response:?}");
+                assert_eq!(response.result.unwrap()["status"], "completed");
+            }
+            _ => {
+                assert!(response.error.is_none(), "{response:?}");
+                assert_eq!(
+                    response.result.unwrap()["content"][0]["text"],
+                    "known result"
+                );
+            }
+        }
+    }
+    execute_snapshot_operation(
+        &app,
+        &registry,
+        Operation::Reset {
+            server: "state".into(),
+            force: false,
+        },
+    )
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn dual_clock_call_progress_timeout_queue_timeout_and_force_reset() {
     let (url, server_task) = start_mock_progress_http_server().await;

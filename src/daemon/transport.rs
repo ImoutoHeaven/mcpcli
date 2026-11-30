@@ -16,6 +16,7 @@ use crate::platform::{
 };
 use crate::runtime::{Lock, Paths, START_WAIT, State};
 use anyhow::{Context, Result};
+use futures_util::FutureExt;
 use serde_json::json;
 use std::io;
 use std::sync::{
@@ -567,6 +568,30 @@ pub(super) async fn handle(
                     )
                     .uncertain(dispatched.load(Ordering::Acquire)));
                 }
+                read_res = reader.read(&mut extra), if !sentinel_received => {
+                    if (dispatched.load(Ordering::Acquire) || polling_started.load(Ordering::Acquire))
+                        && let Some(result) = exec_fut.as_mut().now_or_never()
+                    {
+                        break result;
+                    }
+                    match read_res {
+                        Ok(1) => {
+                            // 1-byte cancel sentinel from client: trigger cooperative cancellation
+                            // and wait for the structured cancelled response frame.
+                            sentinel_received = true;
+                            client_cancel.cancel();
+                        }
+                        Ok(0) | Err(_) => {
+                            // Real client disconnect: best-effort cancel if we own a running task.
+                            if owns_task && polling_started.load(Ordering::Acquire) {
+                                client_cancel.cancel();
+                                let _ = timeout(Duration::from_millis(2_500), &mut exec_fut).await;
+                            }
+                            return;
+                        }
+                        Ok(_) => unreachable!(),
+                    }
+                }
                 result = &mut exec_fut => break result,
                 () = grace_notify.notified(), if !unbounded_dual_clock && !grace_granted => {
                     grace_granted = true;
@@ -592,25 +617,6 @@ pub(super) async fn handle(
                         "request deadline exceeded, including queue and connection time; cancellation is not rollback",
                     )
                     .uncertain(dispatched.load(Ordering::Acquire)));
-                }
-                read_res = reader.read(&mut extra), if !sentinel_received => {
-                    match read_res {
-                        Ok(1) => {
-                            // 1-byte cancel sentinel from client: trigger cooperative cancellation
-                            // and wait for the structured cancelled response frame.
-                            sentinel_received = true;
-                            client_cancel.cancel();
-                        }
-                        Ok(0) | Err(_) => {
-                            // Real client disconnect: best-effort cancel if we own a running task.
-                            if owns_task && polling_started.load(Ordering::Acquire) {
-                                client_cancel.cancel();
-                                let _ = timeout(Duration::from_millis(2_500), &mut exec_fut).await;
-                            }
-                            return;
-                        }
-                        Ok(_) => unreachable!(),
-                    }
                 }
             }
         };
