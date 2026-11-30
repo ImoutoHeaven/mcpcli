@@ -1286,19 +1286,39 @@ async fn ready_client_cancellation_prevents_dispatch(sentinel: bool) {
         .unwrap();
     let mut listener =
         crate::platform::local::Listener::bind(app.paths.socket.as_os_str()).unwrap();
-    let mut client = crate::platform::local::connect(app.paths.socket.as_os_str())
-        .await
-        .unwrap();
-    let stream = listener.accept().await.unwrap();
     let (mut frame, _lease) =
         ipc::encode_frame_leased(&request, ipc::REQUEST_LIMIT, &app.options.budget).unwrap();
     if sentinel {
         frame.push(0);
     }
     // Queue the complete request and cancellation before the daemon starts handling either.
-    client.write_all(&frame).await.unwrap();
-    client.flush().await.unwrap();
-    let mut client = sentinel.then_some(client);
+    let (stream, mut client) = if cfg!(windows) && !sentinel {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(0);
+        }
+        let mut client = options.open(&app.paths.socket).unwrap();
+        let stream = listener.accept().await.unwrap();
+        assert!(
+            frame.len() < 4096,
+            "request must fit the pipe's initial read buffer"
+        );
+        std::io::Write::write_all(&mut client, &frame).unwrap();
+        // A synchronous client has no pending IOCP operation that can defer HANDLE closure.
+        drop(client);
+        (stream, None)
+    } else {
+        let mut client = crate::platform::local::connect(app.paths.socket.as_os_str())
+            .await
+            .unwrap();
+        let stream = listener.accept().await.unwrap();
+        client.write_all(&frame).await.unwrap();
+        client.flush().await.unwrap();
+        (stream, sentinel.then_some(client))
+    };
     let connections = Arc::new(Semaphore::new(1));
     let permit = connections.acquire_owned().await.unwrap();
     timeout(
