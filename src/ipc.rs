@@ -55,6 +55,10 @@ impl Request {
 pub enum Operation {
     Status,
     Stop,
+    Reload {
+        #[serde(default)]
+        force: bool,
+    },
     Server {
         server: String,
     },
@@ -169,8 +173,14 @@ pub enum Operation {
     },
 }
 impl Operation {
-    pub fn management(&self) -> bool {
-        matches!(self, Self::Status | Self::Stop)
+    pub fn uses_control_socket(&self) -> bool {
+        matches!(self, Self::Status | Self::Stop | Self::Reload { .. })
+    }
+    pub fn requires_matching_build(&self) -> bool {
+        !matches!(self, Self::Status | Self::Stop)
+    }
+    pub fn requires_matching_digest(&self) -> bool {
+        !matches!(self, Self::Status | Self::Stop | Self::Reload { .. })
     }
     pub fn is_call(&self) -> bool {
         matches!(self, Self::Call { .. })
@@ -1099,5 +1109,49 @@ mod tests {
         drop(framed_resp);
         drop(enc_lease);
         assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn reload_operation_round_trip_and_predicates() {
+        for force in [false, true] {
+            let op = Operation::Reload { force };
+            let encoded = serde_json::to_vec(&op).unwrap();
+            let decoded: Operation = serde_json::from_slice(&encoded).unwrap();
+            assert!(matches!(decoded, Operation::Reload { force: f } if f == force));
+        }
+
+        let defaulted: Operation = serde_json::from_slice(br#"{"op":"reload"}"#).unwrap();
+        assert!(matches!(defaulted, Operation::Reload { force: false }));
+
+        for op in [Operation::Status, Operation::Stop] {
+            assert!(op.uses_control_socket());
+            assert!(!op.requires_matching_build());
+            assert!(!op.requires_matching_digest());
+        }
+
+        for force in [false, true] {
+            let op = Operation::Reload { force };
+            assert!(op.uses_control_socket());
+            assert!(op.requires_matching_build());
+            assert!(!op.requires_matching_digest());
+        }
+
+        for op in [
+            Operation::Server {
+                server: "srv".into(),
+            },
+            Operation::Reset {
+                server: "srv".into(),
+                force: false,
+            },
+            Operation::Tools {
+                server: "srv".into(),
+                refresh: false,
+            },
+        ] {
+            assert!(!op.uses_control_socket());
+            assert!(op.requires_matching_build());
+            assert!(op.requires_matching_digest());
+        }
     }
 }

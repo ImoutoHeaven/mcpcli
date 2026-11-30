@@ -186,7 +186,7 @@ async fn handle_events_stream(
                 error: Failure::new(
                     2,
                     "control_only",
-                    "control endpoint only accepts status and stop",
+                    "control endpoint only accepts status, stop, and reload",
                 ),
             },
         )
@@ -397,14 +397,14 @@ pub(super) async fn handle(
         return;
     }
     let mut conn_permit = Some(conn_permit);
-    if control && !request.operation.management() {
+    if control && !request.operation.uses_control_socket() {
         send(
             &mut stream,
             &app,
             Err(Failure::new(
                 2,
                 "control_only",
-                "control endpoint only accepts status and stop",
+                "control endpoint only accepts status, stop, and reload",
             )),
             false,
             None,

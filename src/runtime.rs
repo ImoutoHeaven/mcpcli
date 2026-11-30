@@ -428,7 +428,7 @@ pub async fn exchange_cancellable_with_options(
 
     // Stage 1a: connect and write the request frame under the admission deadline.
     let stage1a = async {
-        let socket = if request.operation.management() {
+        let socket = if request.operation.uses_control_socket() {
             &paths.control_socket
         } else {
             &paths.socket
@@ -752,7 +752,7 @@ pub async fn exchange_cancellable_with_options(
         .uncertain(has_side_effects && write_tracker.load(Ordering::Acquire))
         .into());
     }
-    if !request.operation.management() && response.build != paths.build {
+    if request.operation.requires_matching_build() && response.build != paths.build {
         return Err(Failure::new(
             6,
             "daemon_mismatch",

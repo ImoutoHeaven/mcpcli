@@ -130,6 +130,41 @@ impl ServerConfig {
             Self::Http { oauth, .. } => oauth.as_ref(),
         }
     }
+    pub fn connection_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Stdio {
+                    command: c1,
+                    args: a1,
+                    env: e1,
+                    cwd: w1,
+                    ..
+                },
+                Self::Stdio {
+                    command: c2,
+                    args: a2,
+                    env: e2,
+                    cwd: w2,
+                    ..
+                },
+            ) => c1 == c2 && a1 == a2 && e1 == e2 && w1 == w2,
+            (
+                Self::Http {
+                    url: u1,
+                    headers: h1,
+                    oauth: o1,
+                    ..
+                },
+                Self::Http {
+                    url: u2,
+                    headers: h2,
+                    oauth: o2,
+                    ..
+                },
+            ) => u1 == u2 && h1 == h2 && o1 == o2,
+            _ => false,
+        }
+    }
 }
 
 fn version_one() -> u32 {
@@ -1894,5 +1929,101 @@ mod tests {
             reject_duplicate_windows_env(["Path".to_owned(), "PATH".to_owned()].iter()).is_err()
         );
         assert!(reject_duplicate_windows_env(["FOO".to_owned(), "BAR".to_owned()].iter()).is_ok());
+    }
+
+    #[test]
+    fn server_config_connection_eq() {
+        let stdio = ServerConfig::Stdio {
+            command: "/usr/bin/mcp".into(),
+            args: vec!["--flag".into()],
+            env: BTreeMap::from([("A".into(), "1".into())]),
+            cwd: Some(PathBuf::from("/tmp")),
+            description: Some("orig".into()),
+            enabled: true,
+            timeout: Some(30),
+        };
+        assert!(stdio.connection_eq(&stdio));
+
+        let stdio_meta_diff = ServerConfig::Stdio {
+            command: "/usr/bin/mcp".into(),
+            args: vec!["--flag".into()],
+            env: BTreeMap::from([("A".into(), "1".into())]),
+            cwd: Some(PathBuf::from("/tmp")),
+            description: Some("updated".into()),
+            enabled: false,
+            timeout: Some(60),
+        };
+        assert!(stdio.connection_eq(&stdio_meta_diff));
+
+        let mut diff_cmd = stdio.clone();
+        if let ServerConfig::Stdio { command, .. } = &mut diff_cmd {
+            *command = "/usr/bin/other".into();
+        }
+        assert!(!stdio.connection_eq(&diff_cmd));
+
+        let mut diff_args = stdio.clone();
+        if let ServerConfig::Stdio { args, .. } = &mut diff_args {
+            args.push("--extra".into());
+        }
+        assert!(!stdio.connection_eq(&diff_args));
+
+        let mut diff_env = stdio.clone();
+        if let ServerConfig::Stdio { env, .. } = &mut diff_env {
+            env.insert("A".into(), "2".into());
+        }
+        assert!(!stdio.connection_eq(&diff_env));
+
+        let mut diff_cwd = stdio.clone();
+        if let ServerConfig::Stdio { cwd, .. } = &mut diff_cwd {
+            *cwd = Some(PathBuf::from("/var/tmp"));
+        }
+        assert!(!stdio.connection_eq(&diff_cwd));
+
+        let http = ServerConfig::Http {
+            url: "https://example.test/mcp".into(),
+            headers: BTreeMap::from([("authorization".into(), "Bearer a".into())]),
+            description: Some("orig".into()),
+            enabled: true,
+            timeout: Some(15),
+            oauth: Some(OAuthConfig {
+                client_id: Some("cid".into()),
+                ..OAuthConfig::default()
+            }),
+        };
+        assert!(http.connection_eq(&http));
+
+        let http_meta_diff = ServerConfig::Http {
+            url: "https://example.test/mcp".into(),
+            headers: BTreeMap::from([("authorization".into(), "Bearer a".into())]),
+            description: None,
+            enabled: false,
+            timeout: None,
+            oauth: Some(OAuthConfig {
+                client_id: Some("cid".into()),
+                ..OAuthConfig::default()
+            }),
+        };
+        assert!(http.connection_eq(&http_meta_diff));
+
+        let mut diff_url = http.clone();
+        if let ServerConfig::Http { url, .. } = &mut diff_url {
+            *url = "https://example.test/v2".into();
+        }
+        assert!(!http.connection_eq(&diff_url));
+
+        let mut diff_headers = http.clone();
+        if let ServerConfig::Http { headers, .. } = &mut diff_headers {
+            headers.insert("x-extra".into(), "1".into());
+        }
+        assert!(!http.connection_eq(&diff_headers));
+
+        let mut diff_oauth = http.clone();
+        if let ServerConfig::Http { oauth, .. } = &mut diff_oauth {
+            *oauth = None;
+        }
+        assert!(!http.connection_eq(&diff_oauth));
+
+        assert!(!stdio.connection_eq(&http));
+        assert!(!http.connection_eq(&stdio));
     }
 }

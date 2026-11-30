@@ -48,13 +48,18 @@ impl App {
                 "daemon protocol or namespace does not match",
             ));
         }
-        if !request.operation.management()
-            && (request.build != self.paths.build || request.digest != self.config.digest)
-        {
+        if request.operation.requires_matching_build() && request.build != self.paths.build {
             return Err(Failure::new(
                 6,
                 "daemon_mismatch",
-                "daemon configuration or binary changed; run daemon restart (this discards session state)",
+                "daemon binary changed; run daemon restart",
+            ));
+        }
+        if request.operation.requires_matching_digest() && request.digest != self.config.digest {
+            return Err(Failure::new(
+                6,
+                "daemon_mismatch",
+                "daemon configuration changed; run daemon reload or daemon restart",
             ));
         }
         if !(1..=3_600_000).contains(&request.timeout_ms) {
