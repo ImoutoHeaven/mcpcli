@@ -1435,6 +1435,9 @@ async fn daemon_reload_status_probe_detects_build_and_protocol_mismatch() {
     use mcpcli::{ipc, platform, runtime};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[cfg(unix)]
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(windows)]
     let dir = tempfile::tempdir().unwrap();
     let cfg_path = dir.path().join("mcpcli.json");
     std::fs::write(&cfg_path, r#"{"version":1,"servers":{}}"#).unwrap();
