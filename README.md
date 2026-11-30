@@ -144,6 +144,7 @@ mcpcli events stream remote github.pr --mode auto --cursor-file ./github.cursor
 mcpcli events stream remote github.pr --cursor-file ./github.cursor --exec-mode stream -- my-handler
 mcpcli daemon status
 mcpcli reset filesystem
+mcpcli daemon reload
 mcpcli daemon restart
 mcpcli daemon stop
 ~~~
@@ -239,7 +240,17 @@ when omitted), and sets the run deadline budget in milliseconds for `events stre
 
 The daemon starts on demand. `--session NAME` or `MCPCLI_SESSION` isolates client sessions,
 `--oneshot` opens a single-command connection, and `daemon run` runs in the foreground. Use
-`daemon restart` after configuration changes or binary updates that keep the same IPC version.
+`daemon reload [--force]` to reload `mcpcli.json` without disconnecting unchanged servers
+(`--force` cancels active calls on modified or removed servers and ignores unconfirmed remote HTTP
+cleanup). Use `daemon restart` after binary updates or process environment changes that keep the
+same IPC version.
+
+For systemd services, wire `systemctl reload` to `daemon reload` in `[Service]`:
+
+~~~ini
+ExecStart=/usr/local/lib/mcpcli/mcpcli --config /etc/mcpcli/mcpcli.json daemon run
+ExecReload=/usr/local/lib/mcpcli/mcpcli --config /etc/mcpcli/mcpcli.json --timeout 25 daemon reload
+~~~
 
 When upgrading from a previous IPC protocol version (for example, IPC 6 in v0.8 to IPC 7), run
 `mcpcli daemon stop` with the older binary before replacing it, selecting each active

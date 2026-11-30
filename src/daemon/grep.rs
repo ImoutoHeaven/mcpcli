@@ -1,6 +1,6 @@
 //! Cross-server tool grep matching, projection, exit-code rules, and daemon concurrency.
 use super::error::mcp_error_for_server;
-use super::state::{App, ExecuteDeadlines};
+use super::state::{App, ExecuteDeadlines, Registry};
 use crate::budget::{ByteBudget, ByteLease};
 use crate::discovery::truncate_single_line;
 use crate::ipc::Failure;
@@ -413,10 +413,11 @@ pub(super) struct ToolsGrepParams<'a> {
 impl App {
     pub(super) async fn execute_tools_grep(
         &self,
+        reg: &Registry,
         params: ToolsGrepParams<'_>,
     ) -> std::result::Result<(Value, ByteLease, Option<InflightBatch>), Failure> {
         let targets: Vec<String> = if params.servers.is_empty() {
-            self.config
+            reg.config
                 .config
                 .servers
                 .iter()
@@ -445,7 +446,7 @@ impl App {
         let grep_deadline = grep_subtask_deadline(params.deadlines.pre_dispatch);
         let needle_ref = lowered_needle.as_deref();
         let outcomes: Vec<GrepServerOutcome> = stream::iter(targets)
-            .map(|server| self.grep_one_server(server, &params, needle_ref, grep_deadline))
+            .map(|server| self.grep_one_server(reg, server, &params, needle_ref, grep_deadline))
             .buffer_unordered(MAX_GREP_CONCURRENCY)
             .collect()
             .await;
@@ -458,6 +459,7 @@ impl App {
 
     async fn grep_one_server(
         &self,
+        reg: &Registry,
         server: String,
         params: &ToolsGrepParams<'_>,
         lowered_needle: Option<&str>,
@@ -465,7 +467,7 @@ impl App {
     ) -> GrepServerOutcome {
         match timeout_at(
             grep_deadline,
-            self.grep_one_server_inner(&server, params, lowered_needle, grep_deadline),
+            self.grep_one_server_inner(reg, &server, params, lowered_needle, grep_deadline),
         )
         .await
         {
@@ -479,6 +481,7 @@ impl App {
 
     async fn grep_one_server_inner(
         &self,
+        reg: &Registry,
         server: &str,
         params: &ToolsGrepParams<'_>,
         lowered_needle: Option<&str>,
@@ -492,12 +495,13 @@ impl App {
             ..
         } = *params;
         let server_owned = server.to_owned();
-        let Some(server_state) = self.servers.get(server) else {
+        let Some(entry) = reg.servers.get(server) else {
             return GrepServerOutcome::failed(
                 server_owned,
                 Failure::new(2, "unknown_server", format!("unknown server {server:?}")),
             );
         };
+        let server_state = &entry.state;
 
         let finish_pages = |pages: &[Value]| -> GrepServerOutcome {
             match collect_matches_bounded(
@@ -621,7 +625,7 @@ impl App {
                     Failure::new(5, "timeout", "grep deadline exceeded before connecting"),
                 );
             }
-            let config = &self.config.config.servers[server];
+            let config = &reg.config.config.servers[server];
             match McpConnection::connect_with_limits(
                 config,
                 connect_budget,
@@ -663,10 +667,10 @@ impl App {
 mod tests {
     use super::*;
     use crate::config::LoadedConfig;
-    use crate::daemon::state::{CallCancelSlot, DaemonOptions, ServerState};
+    use crate::daemon::state::{DaemonOptions, Registry};
     use crate::mcp::McpLimits;
     use crate::runtime::{Paths, State};
-    use std::collections::BTreeMap;
+    use std::sync::RwLock;
     use tokio::sync::{Mutex, Semaphore};
     use tokio_util::sync::CancellationToken;
 
@@ -770,7 +774,6 @@ mod tests {
         let budget = ByteBudget::new(2 * 1024 * 1024);
         let app = App {
             paths,
-            config,
             state: State::fresh(),
             options: DaemonOptions {
                 budget: budget.clone(),
@@ -780,11 +783,8 @@ mod tests {
                 },
                 ..DaemonOptions::default()
             },
-            servers: BTreeMap::from([(
-                "slow_fail".to_owned(),
-                Arc::new(Mutex::new(ServerState::default())),
-            )]),
-            call_cancels: BTreeMap::from([("slow_fail".to_owned(), CallCancelSlot::default())]),
+            registry: RwLock::new(Arc::new(Registry::from_config(config))),
+            reload_lock: Arc::new(Mutex::new(())),
             work: Semaphore::new(4),
             event_streams: Semaphore::new(4),
             task_waiters: Arc::new(Semaphore::new(4)),
@@ -792,20 +792,24 @@ mod tests {
         };
 
         let outer = Instant::now() + Duration::from_millis(550);
+        let snap = app.registry_snapshot();
         let (val, lease, _) = app
-            .execute_tools_grep(ToolsGrepParams {
-                pattern: "read",
-                servers: &["slow_fail".to_owned()],
-                connected_only: false,
-                case_sensitive: false,
-                limit: 10,
-                refresh: false,
-                deadlines: ExecuteDeadlines {
-                    pre_dispatch: outer,
-                    call_idle: Duration::from_millis(550),
-                    call_hard: None,
+            .execute_tools_grep(
+                &snap,
+                ToolsGrepParams {
+                    pattern: "read",
+                    servers: &["slow_fail".to_owned()],
+                    connected_only: false,
+                    case_sensitive: false,
+                    limit: 10,
+                    refresh: false,
+                    deadlines: ExecuteDeadlines {
+                        pre_dispatch: outer,
+                        call_idle: Duration::from_millis(550),
+                        call_hard: None,
+                    },
                 },
-            })
+            )
             .await
             .unwrap();
         assert!(

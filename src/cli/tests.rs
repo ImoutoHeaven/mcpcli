@@ -1,6 +1,6 @@
 use super::args::{
-    AuthCommand, Cli, CliExecMode, CliOAuthGrantType, CliStreamMode, Command, EventsCommand,
-    ResourcesCommand, TopLevelHelpProbe, validate_call_max_timeout,
+    AuthCommand, Cli, CliExecMode, CliOAuthGrantType, CliStreamMode, Command, DaemonCommand,
+    EventsCommand, ResourcesCommand, TopLevelHelpProbe, validate_call_max_timeout,
 };
 use super::input::{
     MAX_CLIENT_SECRET_BYTES, arguments, read_argument_bytes, read_client_secret_line,
@@ -1387,4 +1387,44 @@ async fn oneshot_grep_and_client_secret_stdin_respect_interrupt() {
         login_err.message,
         "interrupted while reading client secret from stdin"
     );
+}
+
+#[tokio::test]
+async fn daemon_reload_cli_parsing_and_oneshot_rejection() {
+    let basic = Cli::try_parse_from(["mcpcli", "daemon", "reload"]).unwrap();
+    assert_eq!(basic.timeout, None);
+    assert!(matches!(
+        basic.command,
+        Command::Daemon {
+            command: DaemonCommand::Reload { force: false }
+        }
+    ));
+
+    let forced = Cli::try_parse_from(["mcpcli", "daemon", "reload", "--force"]).unwrap();
+    assert!(matches!(
+        forced.command,
+        Command::Daemon {
+            command: DaemonCommand::Reload { force: true }
+        }
+    ));
+
+    let timed = Cli::try_parse_from(["mcpcli", "--timeout", "25", "daemon", "reload"]).unwrap();
+    assert_eq!(timed.timeout, Some(25));
+    assert!(matches!(
+        timed.command,
+        Command::Daemon {
+            command: DaemonCommand::Reload { force: false }
+        }
+    ));
+
+    let oneshot = Cli::try_parse_from(["mcpcli", "--oneshot", "daemon", "reload"]).unwrap();
+    let uncertain = AtomicBool::new(false);
+    let err = run(&oneshot, &uncertain, None)
+        .await
+        .err()
+        .expect("expected --oneshot daemon reload rejection")
+        .downcast::<Failure>()
+        .unwrap();
+    assert_eq!(err.code, 2);
+    assert_eq!(err.kind, "mode");
 }

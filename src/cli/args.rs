@@ -562,6 +562,14 @@ pub(crate) enum DaemonCommand {
     Stop,
     /// Stop, discard all session state, and start with current config/environment.
     Restart,
+    /// Reload configuration from disk without disconnecting unchanged servers.
+    Reload {
+        #[arg(
+            long,
+            help = "Cancel active calls on modified/removed servers and ignore unconfirmed remote HTTP cleanup"
+        )]
+        force: bool,
+    },
 }
 
 pub(crate) fn usage(kind: &str, error: impl std::fmt::Display) -> anyhow::Error {

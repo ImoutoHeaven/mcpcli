@@ -7,11 +7,11 @@ use crate::mcp::{MAX_CONNECT, McpConnection, McpEventsClient, McpLimits};
 use crate::media::MediaStore;
 use crate::runtime::{Paths, State};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::sync::{Mutex, Semaphore};
-use tokio::time::Instant;
+use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, oneshot};
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 pub(super) const MAX_CONNECTIONS: usize = 32;
@@ -169,6 +169,48 @@ impl Drop for ForceResetCancellation {
     }
 }
 
+#[derive(Clone, Default)]
+pub(super) struct ServerEntry {
+    pub(super) state: Arc<Mutex<ServerState>>,
+    pub(super) cancel: CallCancelSlot,
+}
+
+pub(super) struct Registry {
+    pub(super) config: LoadedConfig,
+    pub(super) servers: BTreeMap<String, ServerEntry>,
+}
+
+impl Registry {
+    pub(super) fn from_config(config: LoadedConfig) -> Self {
+        let servers = config
+            .config
+            .servers
+            .keys()
+            .map(|name| (name.clone(), ServerEntry::default()))
+            .collect();
+        Self { config, servers }
+    }
+}
+
+pub(super) struct ReloadReady {
+    reload_guard: OwnedMutexGuard<()>,
+    force: bool,
+    force_cancels: Vec<ForceResetCancellation>,
+    displaced_guards: Vec<(String, OwnedMutexGuard<ServerState>)>,
+    new_config: LoadedConfig,
+    old_reg: Arc<Registry>,
+    added: Vec<String>,
+    removed: Vec<String>,
+    modified: Vec<String>,
+    disabled: Vec<String>,
+    unchanged: Vec<String>,
+}
+
+pub(super) enum ReloadPrepared {
+    NoOp(Value),
+    Ready(Box<ReloadReady>),
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ExecuteDeadlines {
     pub(super) pre_dispatch: Instant,
@@ -178,11 +220,10 @@ pub(super) struct ExecuteDeadlines {
 
 pub(super) struct App {
     pub(super) paths: Paths,
-    pub(super) config: LoadedConfig,
     pub(super) state: State,
     pub(super) options: DaemonOptions,
-    pub(super) servers: BTreeMap<String, Arc<Mutex<ServerState>>>,
-    pub(super) call_cancels: BTreeMap<String, CallCancelSlot>,
+    pub(super) registry: RwLock<Arc<Registry>>,
+    pub(super) reload_lock: Arc<Mutex<()>>,
     pub(super) work: Semaphore,
     pub(super) event_streams: Semaphore,
     pub(super) task_waiters: Arc<Semaphore>,
@@ -190,6 +231,15 @@ pub(super) struct App {
 }
 
 impl App {
+    pub(super) fn registry_snapshot(&self) -> Arc<Registry> {
+        Arc::clone(
+            &self
+                .registry
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
     pub(super) fn response(&self, result: std::result::Result<Value, Failure>) -> Response {
         let (result, error) = match result {
             Ok(v) => (Some(v), None),
@@ -205,11 +255,12 @@ impl App {
         }
     }
     pub(super) fn status(&self) -> Value {
-        let servers: BTreeMap<_, _> = self
+        let reg = self.registry_snapshot();
+        let servers: BTreeMap<_, _> = reg
             .servers
             .iter()
-            .map(|(name, state)| {
-                let value = if self
+            .map(|(name, entry)| {
+                let value = if reg
                     .config
                     .config
                     .servers
@@ -218,7 +269,7 @@ impl App {
                 {
                     json!({"state": "disabled", "calls": 0})
                 } else {
-                    match state.try_lock() {
+                    match entry.state.try_lock() {
                         Ok(state) => {
                             state.evict_expired_tool_cache();
                             json!({
@@ -242,7 +293,7 @@ impl App {
             .collect();
         json!({"running":true,"pid":self.state.pid,"epoch":self.state.epoch,
             "session":self.paths.session,"namespace":self.paths.namespace,"version":env!("CARGO_PKG_VERSION"),
-            "config_digest":self.config.digest,"build":self.paths.build,
+            "config_digest":reg.config.digest,"build":self.paths.build,
             "started_unix_ms":self.state.started_unix_ms,"servers":servers,
             "endpoint":self.paths.socket,"control_endpoint":self.paths.control_socket})
     }
@@ -259,13 +310,16 @@ impl App {
 
     pub(super) async fn ensure_events_client(
         &self,
+        reg: &Registry,
         server: &str,
         deadline: Instant,
-    ) -> std::result::Result<(McpEventsClient, CancellationToken), Failure> {
-        let state = self.servers.get(server).ok_or_else(|| {
+    ) -> std::result::Result<(McpEventsClient, CancellationToken, Arc<Mutex<ServerState>>), Failure>
+    {
+        let entry = reg.servers.get(server).ok_or_else(|| {
             Failure::new(2, "unknown_server", format!("unknown server {server:?}"))
         })?;
-        let mut state = state.lock().await;
+        let server_state = entry.state.clone();
+        let mut state = server_state.lock().await;
         state.evict_expired_tool_cache();
         if Instant::now() >= deadline {
             return Err(Failure::new(
@@ -293,7 +347,7 @@ impl App {
                     "request deadline exceeded before connecting",
                 ));
             }
-            let config = &self.config.config.servers[server];
+            let config = &reg.config.config.servers[server];
             state.connection = Some(
                 McpConnection::connect_with_limits(config, budget, self.options.mcp_limits.clone())
                     .await
@@ -307,20 +361,316 @@ impl App {
             .expect("connection was established")
             .events_client();
         let cancel = state.streams_cancel.child_token();
-        Ok((client, cancel))
+        drop(state);
+        Ok((client, cancel, server_state))
     }
 
-    pub(super) async fn mark_server_lost_if_closed(&self, server: &str) {
-        if let Some(server_state) = self.servers.get(server) {
-            let mut state = server_state.lock().await;
-            if state
-                .connection
-                .as_ref()
-                .is_some_and(McpConnection::is_closed)
-            {
-                state.mark_lost();
+    pub(super) async fn mark_server_lost_if_closed(server_state: &Arc<Mutex<ServerState>>) {
+        let mut state = server_state.lock().await;
+        if state
+            .connection
+            .as_ref()
+            .is_some_and(McpConnection::is_closed)
+        {
+            state.mark_lost();
+        }
+    }
+
+    pub(super) async fn reload_prepare(
+        &self,
+        force: bool,
+        phase1_deadline: Instant,
+    ) -> std::result::Result<ReloadPrepared, Failure> {
+        let reload_guard = self.reload_lock.clone().try_lock_owned().map_err(|_| {
+            Failure::new(
+                4,
+                "reload_in_progress",
+                "a daemon reload is already in progress",
+            )
+        })?;
+
+        let config_path = self.paths.config.clone();
+        let load_fut = tokio::task::spawn_blocking(move || LoadedConfig::load(&config_path));
+        let load_res = tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => {
+                return Err(Failure::new(4, "stopping", "daemon is stopping"));
+            }
+            res = timeout_at(phase1_deadline, load_fut) => res,
+        };
+        let new_config = match load_res {
+            Ok(Ok(Ok(config))) => config,
+            Ok(Ok(Err(load_err))) => {
+                return Err(Failure::new(2, "configuration", format!("{load_err:#}")));
+            }
+            Ok(Err(_)) => {
+                return Err(Failure::new(
+                    1,
+                    "internal",
+                    "configuration loader task failed",
+                ));
+            }
+            Err(_) => {
+                return Err(Failure::new(
+                    5,
+                    "timeout",
+                    "timed out loading configuration",
+                ));
+            }
+        };
+
+        let old_reg = self.registry_snapshot();
+        if new_config.digest == old_reg.config.digest {
+            let unchanged: Vec<String> = old_reg.servers.keys().cloned().collect();
+            return Ok(ReloadPrepared::NoOp(json!({
+                "reloaded": false,
+                "config_digest": old_reg.config.digest,
+                "added": [],
+                "removed": [],
+                "modified": [],
+                "disabled": [],
+                "unchanged": unchanged,
+                "cleanup_warnings": [],
+            })));
+        }
+
+        let old_servers = &old_reg.config.config.servers;
+        let new_servers = &new_config.config.servers;
+        let all_names: BTreeSet<&String> = old_servers.keys().chain(new_servers.keys()).collect();
+
+        let mut unchanged = Vec::new();
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
+        let mut disabled = Vec::new();
+        let mut modified = Vec::new();
+        let mut displaced: Vec<(String, Arc<Mutex<ServerState>>, CallCancelSlot)> = Vec::new();
+
+        for name in all_names {
+            match (old_servers.get(name), new_servers.get(name)) {
+                (Some(old), None) => {
+                    removed.push(name.clone());
+                    if old.enabled()
+                        && let Some(entry) = old_reg.servers.get(name)
+                    {
+                        displaced.push((name.clone(), entry.state.clone(), entry.cancel.clone()));
+                    }
+                }
+                (None, Some(_)) => {
+                    added.push(name.clone());
+                }
+                (Some(old), Some(new)) => match (old.enabled(), new.enabled()) {
+                    (false, false) => unchanged.push(name.clone()),
+                    (false, true) => added.push(name.clone()),
+                    (true, false) => {
+                        disabled.push(name.clone());
+                        if let Some(entry) = old_reg.servers.get(name) {
+                            displaced.push((
+                                name.clone(),
+                                entry.state.clone(),
+                                entry.cancel.clone(),
+                            ));
+                        }
+                    }
+                    (true, true) => {
+                        if old.connection_eq(new) {
+                            unchanged.push(name.clone());
+                        } else {
+                            modified.push(name.clone());
+                            if let Some(entry) = old_reg.servers.get(name) {
+                                displaced.push((
+                                    name.clone(),
+                                    entry.state.clone(),
+                                    entry.cancel.clone(),
+                                ));
+                            }
+                        }
+                    }
+                },
+                (None, None) => unreachable!(),
             }
         }
+
+        let force_cancels: Vec<ForceResetCancellation> = if force {
+            displaced
+                .iter()
+                .map(|(_, _, cancel)| ForceResetCancellation::begin(cancel))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut displaced_guards = Vec::with_capacity(displaced.len());
+        for (name, state, _) in displaced {
+            let guard = tokio::select! {
+                biased;
+                _ = self.shutdown.cancelled() => {
+                    return Err(Failure::new(4, "stopping", "daemon is stopping"));
+                }
+                res = timeout_at(phase1_deadline, state.lock_owned()) => match res {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        return Err(Failure::new(
+                            5,
+                            "timeout",
+                            "timed out waiting for active calls on modified/removed servers; use --force to cancel them",
+                        ));
+                    }
+                },
+            };
+            displaced_guards.push((name, guard));
+        }
+
+        Ok(ReloadPrepared::Ready(Box::new(ReloadReady {
+            reload_guard,
+            force,
+            force_cancels,
+            displaced_guards,
+            new_config,
+            old_reg,
+            added,
+            removed,
+            modified,
+            disabled,
+            unchanged,
+        })))
+    }
+
+    pub(super) fn spawn_reload_commit(
+        self: Arc<Self>,
+        ready: Box<ReloadReady>,
+        reload_deadline: Instant,
+    ) -> oneshot::Receiver<std::result::Result<Value, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let ReloadReady {
+                reload_guard,
+                force,
+                force_cancels,
+                displaced_guards,
+                new_config,
+                old_reg,
+                added,
+                removed,
+                modified,
+                disabled,
+                unchanged,
+            } = *ready;
+
+            let (connected, mut lazy): (Vec<_>, Vec<_>) = displaced_guards
+                .into_iter()
+                .partition(|(_, guard)| guard.connection.is_some());
+
+            enum CloseOutcome {
+                Clean,
+                Warning(String),
+                Error(String),
+            }
+
+            let close_results = futures_util::future::join_all(connected.into_iter().map(
+                |(name, mut guard)| async move {
+                    guard.mark_lost();
+                    let outcome = {
+                        let conn = guard.connection.as_mut().expect("checked connected");
+                        match timeout_at(reload_deadline, conn.close()).await {
+                            Ok(Ok(())) => {
+                                guard.connection = None;
+                                CloseOutcome::Clean
+                            }
+                            Ok(Err(err)) => {
+                                if force && conn.is_local_closed() {
+                                    guard.connection = None;
+                                    CloseOutcome::Warning(format!(
+                                        "server {name:?} reload forced after unconfirmed remote cleanup: {err}"
+                                    ))
+                                } else {
+                                    CloseOutcome::Error(format!("server {name:?}: {err}"))
+                                }
+                            }
+                            Err(_) => {
+                                if force && conn.is_local_closed() {
+                                    guard.connection = None;
+                                    CloseOutcome::Warning(format!(
+                                        "server {name:?} reload forced after cleanup timeout"
+                                    ))
+                                } else {
+                                    CloseOutcome::Error(format!(
+                                        "server {name:?}: cleanup timed out"
+                                    ))
+                                }
+                            }
+                        }
+                    };
+                    (guard, outcome)
+                },
+            ))
+            .await;
+
+            let mut connected_guards = Vec::with_capacity(close_results.len());
+            let mut cleanup_warnings = Vec::new();
+            let mut cleanup_errors = Vec::new();
+            for (guard, outcome) in close_results {
+                connected_guards.push(guard);
+                match outcome {
+                    CloseOutcome::Clean => {}
+                    CloseOutcome::Warning(w) => cleanup_warnings.push(w),
+                    CloseOutcome::Error(e) => cleanup_errors.push(e),
+                }
+            }
+
+            let result = if !cleanup_errors.is_empty() {
+                Err(Failure::new(
+                    1,
+                    "cleanup",
+                    format!(
+                        "reload cleanup failed: {}; previous configuration remains active",
+                        cleanup_errors.join("; ")
+                    ),
+                ))
+            } else {
+                for (_, guard) in &mut lazy {
+                    guard.mark_lost();
+                }
+                let unchanged_set: BTreeSet<&str> = unchanged.iter().map(String::as_str).collect();
+                let mut new_servers = BTreeMap::new();
+                for name in new_config.config.servers.keys() {
+                    let entry = if unchanged_set.contains(name.as_str()) {
+                        old_reg.servers.get(name).cloned().unwrap_or_default()
+                    } else {
+                        ServerEntry::default()
+                    };
+                    new_servers.insert(name.clone(), entry);
+                }
+                let digest = new_config.digest.clone();
+                let new_registry = Arc::new(Registry {
+                    config: new_config,
+                    servers: new_servers,
+                });
+                {
+                    let mut reg = self
+                        .registry
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *reg = new_registry;
+                }
+                Ok(json!({
+                    "reloaded": true,
+                    "config_digest": digest,
+                    "added": added,
+                    "removed": removed,
+                    "modified": modified,
+                    "disabled": disabled,
+                    "unchanged": unchanged,
+                    "cleanup_warnings": cleanup_warnings,
+                }))
+            };
+
+            drop(connected_guards);
+            drop(lazy);
+            drop(force_cancels);
+            drop(reload_guard);
+            let _ = tx.send(result);
+        });
+        rx
     }
 }
 

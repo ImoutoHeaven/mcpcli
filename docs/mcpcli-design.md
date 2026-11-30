@@ -110,9 +110,10 @@ session ID by itself cannot preserve a live client worker across processes.
 
 Connections open lazily on the first `server`, `tools`, `inspect`, `call`,
 `grep` (without `--connected-only`), `resources`, or `events` command for that
-server and stay open until `reset`, `daemon stop`, a termination signal, or
-transport failure. `--oneshot` opens a private connection for one command and
-closes it before exit.
+server and stay open until `reset`, `daemon reload` (when the server is
+removed, disabled, or has connection fields changed), `daemon stop`, a
+termination signal, or transport failure. `--oneshot` opens a private
+connection for one command and closes it before exit.
 
 Session identity combines the canonical configuration path with `--session NAME`
 or `MCPCLI_SESSION` (default `default`). Distinct session names run separate
@@ -151,7 +152,7 @@ that upstream state.
 | `skills` (`skill`) `files [--server SERVER] [--dir REL_DIR] NAME_OR_URI` | Local relative file paths, remote manifest files, or remote directory listing | Only with `--server` |
 | `skills` (`skill`) `read [--server SERVER] [--inline-media] NAME_OR_URI PATH` | Local UTF-8 resource or verified remote text/binary skill resource | Only with `--server` |
 | `reset [--force] SERVER` | Close one server connection and clear its local slot | No |
-| `daemon start|status|stop|restart|run` | Manage the daemon for the selected session | No |
+| `daemon start|status|reload [--force]|stop|restart|run` | Manage the daemon for the selected session | No |
 
 ### Tool catalog cache
 
@@ -403,13 +404,59 @@ The daemon snapshots its launch environment on startup and computes a SHA-256
 digest over the resolved configuration and expanded values, including expanded
 `oauth` values (`client_secret` included) and raw disabled-server fields.
 Changing static `mcpcli.json` OAuth settings or toggling `enabled` therefore
-triggers a config mismatch until `daemon restart`. Dynamic OAuth 2.1 tokens
-managed by `mcpcli auth` live in a separate private `credentials.json` file
-outside that digest so token acquisition, rotation, and logout never invalidate
-a running daemon. Callers whose configuration digest differs are rejected until
-`daemon restart`. Server and session names allow 1 to 64 ASCII alphanumerics,
-`_`, or `-`. Configuration files are capped at 1 MiB, 64 servers, and 64 skill
-roots.
+triggers a config mismatch until `daemon reload` or `daemon restart`. Dynamic
+OAuth 2.1 tokens managed by `mcpcli auth` live in a separate private
+`credentials.json` file outside that digest so token acquisition, rotation, and
+logout never invalidate a running daemon. Callers whose configuration digest
+differs are rejected with exit `6` until `daemon reload` or `daemon restart`.
+Server and session names allow 1 to 64 ASCII alphanumerics, `_`, or `-`.
+Configuration files are capped at 1 MiB, 64 servers, and 64 skill roots.
+
+### Configuration hot reload
+
+`mcpcli daemon reload [--force]` reloads `mcpcli.json` in the daemon's own
+launch environment without restarting the process or disconnecting unchanged
+servers. Connection equivalence (`ServerConfig::connection_eq`) compares only
+transport fields (`command`, `args`, `env`, `cwd` for `stdio`; `url`,
+`headers`, `oauth` for `http`), so metadata-only edits to `description`,
+`timeout`, `agents`, or `skills` update the active configuration and digest
+while keeping existing MCP connections open.
+
+Reload fails closed and runs in two phases under an exclusive `reload_lock` (a
+concurrent reload fails immediately with exit `4`, `reload_in_progress`):
+
+1. In Phase 1 (cancellable), the daemon loads and validates `mcpcli.json`,
+   computes the server diff (`unchanged`, `added`, `removed`, `disabled`,
+   `modified`), and acquires the `ServerState` locks for displaced servers
+   (`removed`, `disabled`, `modified`) in sorted name order. Without `--force`,
+   it waits for active calls on those servers until the Phase 1 deadline and
+   exits `5` on timeout. With `--force`, it cancels active calls on displaced
+   servers before locking. Any validation, timeout, shutdown, or
+   client-disconnect error in Phase 1 leaves the previous `Registry` untouched.
+2. In Phase 2 (non-cancellable), once all displaced locks are held, teardown
+   runs in a shielded task so client disconnect cannot interrupt it. Displaced
+   connections are marked lost and closed concurrently before the new
+   `Registry` is published. If any cleanup fails or times out (without
+   `--force`, or with `--force` when the local worker has not exited), the
+   daemon exits `1` (`cleanup`) and keeps the previous `Registry` active. With
+   `--force`, unconfirmed remote HTTP `DELETE` errors on locally closed
+   connections are reported in `cleanup_warnings` on stderr. When cleanup
+   succeeds, the daemon atomically swaps in the new `Registry`.
+
+`Operation::Reload` routes over `control_socket` with `requires_matching_build`
+enforced and `requires_matching_digest` bypassed. Binary upgrades (`build`
+mismatch) fail with exit `6` (`daemon_mismatch`) and still require
+`daemon restart` or `systemctl restart`. Because reload cannot change a running
+process's environment, edits to systemd `Environment=` or `EnvironmentFile=`
+still require `systemctl daemon-reload && systemctl restart`.
+
+Under systemd, wire `systemctl reload` via `ExecReload=` in `[Service]` so
+reloads run synchronously and report validation or cleanup errors to journald:
+
+~~~ini
+ExecStart=/usr/local/lib/mcpcli/mcpcli --config /etc/mcpcli/mcpcli.json daemon run
+ExecReload=/usr/local/lib/mcpcli/mcpcli --config /etc/mcpcli/mcpcli.json --timeout 25 daemon reload
+~~~
 
 ## 5. Runtime identity and local IPC
 
@@ -438,8 +485,9 @@ elsewhere), configuration digest, timeout budget (`timeout_ms`), optional
 `max_timeout_ms` (valid only for `uses_dual_clock()` operations: `Call` without
 `detach` and `TasksGet` with `wait: true`, `timeout_ms..=86_400_000`),
 monotonic deadline, and optional explicit deadline. Version, binary, or
-configuration mismatches fail with exit status `6`. Within the same IPC version,
-`daemon restart` clears binary or configuration mismatches.
+configuration mismatches fail with exit status `6`. Within the same IPC
+version, `daemon reload` clears configuration mismatches, while binary updates
+(`build` mismatch) still require `daemon restart`.
 
 Before upgrading from an earlier IPC protocol version (such as IPC 6 in v0.8)
 to IPC 7, use the older binary to run `daemon stop` for each active
@@ -472,7 +520,7 @@ or over-limit lengths before allocating body buffers. A bounded
 `uses_dual_clock()` response stream also permits one standalone `[0u8; 4]`
 header after the daemon enters task polling. This control marker has no JSON
 body and grants the cleanup grace described below; other zero-length headers
-are rejected. Standard operations (`status`, `stop`, `server`, `tools` with optional
+are rejected. Standard operations (`status`, `stop`, `reload`, `server`, `tools` with optional
 `refresh`, `call` with optional `detach`, `expected_schema`, and `refresh`,
 `tools_grep`, `resources_list`, `resources_templates`, `resources_read`,
 `reset`, `events_list`, `events_poll`, `skills_list`, `skills_get`,
@@ -500,7 +548,7 @@ Separate listeners prevent data traffic from starving management commands:
   request/response server operations, 24 concurrent task waiters
   (`MAX_TASK_WAITERS = 24`), and 32 concurrent `events_stream` subscriptions.
 - Control endpoint accepts up to 8 concurrent connections and rejects any
-  operation other than `status` and `stop` with `control_only`.
+  operation other than `status`, `stop`, and `reload` with `control_only`.
 
 When a `uses_dual_clock()` operation (`call` without `--detach`, or
 `tasks get --wait`) enters task polling, the daemon acquires one `task_waiters`

@@ -1,7 +1,9 @@
 //! Daemon RPC validation and operation dispatch handlers.
 use super::error::{mcp_error_for_server, mcp_op_error};
 use super::grep::{ToolsGrepParams, validate_grep_inputs};
-use super::state::{App, CallCancelRegistration, ExecuteDeadlines, ForceResetCancellation};
+use super::state::{
+    App, CallCancelRegistration, ExecuteDeadlines, ForceResetCancellation, Registry, ServerState,
+};
 use crate::budget::ByteLease;
 use crate::ipc::{self, Failure, Operation, Request};
 use crate::mcp::{
@@ -11,8 +13,9 @@ use crate::mcp::{
 };
 use crate::media::InflightBatch;
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::{Notify, OwnedSemaphorePermit};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit};
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
@@ -40,7 +43,11 @@ pub(super) struct DaemonTaskPoll<'a> {
 }
 
 impl App {
-    pub(super) fn validate(&self, request: &Request) -> std::result::Result<(), Failure> {
+    pub(super) fn validate(
+        &self,
+        reg: &Registry,
+        request: &Request,
+    ) -> std::result::Result<(), Failure> {
         if request.protocol != ipc::PROTOCOL || request.namespace != self.paths.namespace {
             return Err(Failure::new(
                 6,
@@ -55,7 +62,7 @@ impl App {
                 "daemon binary changed; run daemon restart",
             ));
         }
-        if request.operation.requires_matching_digest() && request.digest != self.config.digest {
+        if request.operation.requires_matching_digest() && request.digest != reg.config.digest {
             return Err(Failure::new(
                 6,
                 "daemon_mismatch",
@@ -103,7 +110,7 @@ impl App {
         | Operation::TasksUpdate { server, .. }
         | Operation::TasksCancel { server, .. } = &request.operation
         {
-            let Some(cfg) = self.config.config.servers.get(server) else {
+            let Some(cfg) = reg.config.config.servers.get(server) else {
                 return Err(Failure::new(
                     2,
                     "unknown_server",
@@ -127,7 +134,7 @@ impl App {
         {
             validate_grep_inputs(pattern, servers, *limit)?;
             for server in servers {
-                let Some(cfg) = self.config.config.servers.get(server) else {
+                let Some(cfg) = reg.config.config.servers.get(server) else {
                     return Err(Failure::new(
                         2,
                         "unknown_server",
@@ -341,6 +348,7 @@ impl App {
 
     pub(super) async fn poll_task_in_daemon(
         &self,
+        server_state: Arc<Mutex<ServerState>>,
         params: DaemonTaskPoll<'_>,
         conn_permit: &mut Option<OwnedSemaphorePermit>,
     ) -> std::result::Result<TaskSnapshot, Failure> {
@@ -371,7 +379,6 @@ impl App {
             notify.notify_one();
         }
 
-        let server_state = self.servers[server].clone();
         let poll_budgets = TaskPollBudgets {
             step_idle: deadlines.call_idle,
             hard_deadline: deadlines.call_hard,
@@ -487,6 +494,7 @@ impl App {
 
     pub(super) async fn execute(
         &self,
+        reg: &Registry,
         operation: &Operation,
         ctx: ExecuteContext<'_>,
         conn_permit: &mut Option<OwnedSemaphorePermit>,
@@ -503,6 +511,13 @@ impl App {
         match operation {
             Operation::Status => return Ok((self.status(), empty(), None)),
             Operation::Stop => return Ok((json!({"stopping":true}), empty(), None)),
+            Operation::Reload { .. } => {
+                return Err(Failure::new(
+                    1,
+                    "internal",
+                    "reload must be handled on the control transport path",
+                ));
+            }
             Operation::ToolsGrep {
                 pattern,
                 servers,
@@ -512,19 +527,23 @@ impl App {
                 refresh,
             } => {
                 return self
-                    .execute_tools_grep(ToolsGrepParams {
-                        pattern,
-                        servers,
-                        connected_only: *connected_only,
-                        case_sensitive: *case_sensitive,
-                        limit: *limit,
-                        refresh: *refresh,
-                        deadlines,
-                    })
+                    .execute_tools_grep(
+                        reg,
+                        ToolsGrepParams {
+                            pattern,
+                            servers,
+                            connected_only: *connected_only,
+                            case_sensitive: *case_sensitive,
+                            limit: *limit,
+                            refresh: *refresh,
+                            deadlines,
+                        },
+                    )
                     .await;
             }
             Operation::EventsList { server } => {
-                let (client, _) = self.ensure_events_client(server, deadline).await?;
+                let (client, _, server_state) =
+                    self.ensure_events_client(reg, server, deadline).await?;
                 let work = self
                     .work
                     .acquire()
@@ -541,7 +560,7 @@ impl App {
                 let result = client.list_events(budget).await;
                 drop(work);
                 if client.is_closed() {
-                    self.mark_server_lost_if_closed(server).await;
+                    App::mark_server_lost_if_closed(&server_state).await;
                 }
                 let events = result.map_err(|e| mcp_error_for_server(e, false, Some(server)))?;
                 let (events, lease) = events.into_parts();
@@ -557,7 +576,8 @@ impl App {
                 max_age_ms,
                 max_events,
             } => {
-                let (client, _) = self.ensure_events_client(server, deadline).await?;
+                let (client, _, server_state) =
+                    self.ensure_events_client(reg, server, deadline).await?;
                 let work = self
                     .work
                     .acquire()
@@ -582,7 +602,7 @@ impl App {
                 let result = client.poll_events(params, budget).await;
                 drop(work);
                 if client.is_closed() {
-                    self.mark_server_lost_if_closed(server).await;
+                    App::mark_server_lost_if_closed(&server_state).await;
                 }
                 let polled = result.map_err(|e| mcp_error_for_server(e, false, Some(server)))?;
                 let (value, lease) = polled.into_parts();
@@ -607,11 +627,11 @@ impl App {
             | Operation::TasksCancel { server, .. } => server,
             _ => unreachable!(),
         };
-        let state = self.servers.get(server).ok_or_else(|| {
+        let entry = reg.servers.get(server).ok_or_else(|| {
             Failure::new(2, "unknown_server", format!("unknown server {server:?}"))
         })?;
         let _force_reset = if matches!(operation, Operation::Reset { force: true, .. }) {
-            Some(ForceResetCancellation::begin(&self.call_cancels[server]))
+            Some(ForceResetCancellation::begin(&entry.cancel))
         } else {
             None
         };
@@ -625,7 +645,7 @@ impl App {
                         "MCP operation cancelled while queued",
                     ));
                 }
-                res = timeout_at(deadline, state.lock()) => match res {
+                res = timeout_at(deadline, entry.state.lock()) => match res {
                     Ok(guard) => guard,
                     Err(_) => {
                         return Err(Failure::new(
@@ -637,7 +657,7 @@ impl App {
                 },
             }
         } else {
-            match timeout_at(deadline, state.lock()).await {
+            match timeout_at(deadline, entry.state.lock()).await {
                 Ok(guard) => guard,
                 Err(_) => {
                     return Err(Failure::new(
@@ -654,9 +674,8 @@ impl App {
             let base_token = client_cancel
                 .map(CancellationToken::child_token)
                 .unwrap_or_default();
-            let (reg, token) =
-                CallCancelRegistration::register(&self.call_cancels[server], base_token);
-            _call_cancel_reg = Some(reg);
+            let (reg_cancel, token) = CallCancelRegistration::register(&entry.cancel, base_token);
+            _call_cancel_reg = Some(reg_cancel);
             Some(token)
         } else {
             _call_cancel_reg = None;
@@ -755,7 +774,7 @@ impl App {
                     "request deadline exceeded before connecting",
                 ));
             }
-            let config = &self.config.config.servers[server];
+            let config = &reg.config.config.servers[server];
             let connect =
                 McpConnection::connect_with_limits(config, budget, self.options.mcp_limits.clone());
             let connection = if let Some(cancel) = &call_cancel {
@@ -960,6 +979,7 @@ impl App {
                         drop(state);
                         let mut snapshot = self
                             .poll_task_in_daemon(
+                                entry.state.clone(),
                                 DaemonTaskPoll {
                                     server,
                                     initial_conn_id,
@@ -1083,6 +1103,7 @@ impl App {
                     let cancel = call_cancel.expect("task wait cancellation token registered");
                     let mut snapshot = self
                         .poll_task_in_daemon(
+                            entry.state.clone(),
                             DaemonTaskPoll {
                                 server,
                                 initial_conn_id,
@@ -1144,11 +1165,10 @@ mod tests {
     use super::*;
     use crate::budget::ByteBudget;
     use crate::config::LoadedConfig;
-    use crate::daemon::state::{DaemonOptions, ServerState};
+    use crate::daemon::state::{DaemonOptions, Registry};
     use crate::mcp::McpLimits;
     use crate::runtime::{Paths, State};
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
+    use std::sync::{Arc, RwLock};
     use std::time::Duration;
     use tokio::sync::{Mutex, Semaphore};
 
@@ -1222,24 +1242,22 @@ for line in sys.stdin:
         let cached_used = budget.used();
         assert!(cached_used > baseline + 1024);
 
+        let reg = Registry::from_config(config);
+        {
+            let mut st = reg.servers["srv"].state.lock().await;
+            st.connection = Some(conn);
+            st.conn_id = 1;
+        }
         let app = App {
             paths,
-            config,
             state: State::fresh(),
             options: DaemonOptions {
                 budget: budget.clone(),
                 mcp_limits: limits,
                 ..DaemonOptions::default()
             },
-            servers: BTreeMap::from([(
-                "srv".to_owned(),
-                Arc::new(Mutex::new(ServerState {
-                    connection: Some(conn),
-                    conn_id: 1,
-                    ..ServerState::default()
-                })),
-            )]),
-            call_cancels: BTreeMap::from([("srv".to_owned(), Default::default())]),
+            registry: RwLock::new(Arc::new(reg)),
+            reload_lock: Arc::new(Mutex::new(())),
             work: Semaphore::new(4),
             event_streams: Semaphore::new(4),
             task_waiters: Arc::new(Semaphore::new(4)),
@@ -1257,8 +1275,10 @@ for line in sys.stdin:
             call_hard: None,
         };
         let mut conn_permit = None;
+        let snap = app.registry_snapshot();
         let (_, lease, _) = app
             .execute(
+                &snap,
                 &Operation::Server {
                     server: "srv".into(),
                 },
@@ -1281,9 +1301,10 @@ for line in sys.stdin:
         );
 
         tokio::time::resume();
-        let mut guard = app.servers["srv"].lock().await;
+        let mut guard = snap.servers["srv"].state.lock().await;
         guard.connection.as_mut().unwrap().close().await.unwrap();
         drop(guard);
+        drop(snap);
         drop(app);
         assert_eq!(budget.used(), 0);
     }
@@ -1310,21 +1331,21 @@ for line in sys.stdin:
             Paths::with_root(config.path.clone(), "val-test", &temp.path().join("run")).unwrap();
         let app = App {
             paths,
-            config,
             state: State::fresh(),
             options: DaemonOptions::default(),
-            servers: BTreeMap::from([("srv".into(), Arc::new(Mutex::new(ServerState::default())))]),
-            call_cancels: BTreeMap::from([("srv".into(), Default::default())]),
+            registry: RwLock::new(Arc::new(Registry::from_config(config))),
+            reload_lock: Arc::new(Mutex::new(())),
             work: Semaphore::new(4),
             event_streams: Semaphore::new(4),
             task_waiters: Arc::new(Semaphore::new(4)),
             shutdown: CancellationToken::new(),
         };
+        let snap = app.registry_snapshot();
         let req = |operation: Operation| Request {
             protocol: ipc::PROTOCOL,
             namespace: app.paths.namespace.clone(),
             build: app.paths.build.clone(),
-            digest: app.config.digest.clone(),
+            digest: snap.config.digest.clone(),
             timeout_ms: 5_000,
             max_timeout_ms: None,
             deadline_ms: 10_000,
@@ -1335,27 +1356,33 @@ for line in sys.stdin:
         // ToolsGrep pattern > 4096B, NUL byte, and servers > 64.
         for bad_pattern in ["x".repeat(4097), "ab\0cd".to_owned()] {
             let err = app
-                .validate(&req(Operation::ToolsGrep {
-                    pattern: bad_pattern,
-                    servers: vec![],
-                    connected_only: false,
-                    case_sensitive: false,
-                    limit: 10,
-                    refresh: false,
-                }))
+                .validate(
+                    &snap,
+                    &req(Operation::ToolsGrep {
+                        pattern: bad_pattern,
+                        servers: vec![],
+                        connected_only: false,
+                        case_sensitive: false,
+                        limit: 10,
+                        refresh: false,
+                    }),
+                )
                 .unwrap_err();
             assert_eq!(err.code, 2);
             assert_eq!(err.kind, "invalid_pattern");
         }
         let err = app
-            .validate(&req(Operation::ToolsGrep {
-                pattern: "ok".into(),
-                servers: vec!["srv".into(); 65],
-                connected_only: false,
-                case_sensitive: false,
-                limit: 10,
-                refresh: false,
-            }))
+            .validate(
+                &snap,
+                &req(Operation::ToolsGrep {
+                    pattern: "ok".into(),
+                    servers: vec!["srv".into(); 65],
+                    connected_only: false,
+                    case_sensitive: false,
+                    limit: 10,
+                    refresh: false,
+                }),
+            )
             .unwrap_err();
         assert_eq!(err.code, 2);
         assert_eq!(err.kind, "invalid_arguments");
@@ -1388,15 +1415,18 @@ for line in sys.stdin:
             },
         ] {
             let err = app
-                .validate(&req(Operation::Call {
-                    server: "srv".into(),
-                    tool: "echo".into(),
-                    arguments: serde_json::Map::new(),
-                    inline_media: false,
-                    detach: false,
-                    expected_schema: Some(bad_schema),
-                    refresh: false,
-                }))
+                .validate(
+                    &snap,
+                    &req(Operation::Call {
+                        server: "srv".into(),
+                        tool: "echo".into(),
+                        arguments: serde_json::Map::new(),
+                        inline_media: false,
+                        detach: false,
+                        expected_schema: Some(bad_schema),
+                        refresh: false,
+                    }),
+                )
                 .unwrap_err();
             assert_eq!(err.code, 2);
             assert_eq!(err.kind, "schema");
@@ -1405,31 +1435,40 @@ for line in sys.stdin:
         // Skills* selector and relative path traversal checks match CLI error kinds.
         for bad_selector in ["../escape", "a//b", "a\\b", "skill://bad/OTHER.md"] {
             let err = app
-                .validate(&req(Operation::SkillsGet {
-                    server: "srv".into(),
-                    selector: bad_selector.into(),
-                }))
+                .validate(
+                    &snap,
+                    &req(Operation::SkillsGet {
+                        server: "srv".into(),
+                        selector: bad_selector.into(),
+                    }),
+                )
                 .unwrap_err();
             assert_eq!(err.code, 2);
             assert_eq!(err.kind, "invalid_skill_uri");
         }
         for bad_dir in ["../escape", "sub/../escape", "sub\\dir", "sub%2fdir"] {
             let err = app
-                .validate(&req(Operation::SkillsFiles {
-                    server: "srv".into(),
-                    selector: "demo".into(),
-                    dir: Some(bad_dir.into()),
-                }))
+                .validate(
+                    &snap,
+                    &req(Operation::SkillsFiles {
+                        server: "srv".into(),
+                        selector: "demo".into(),
+                        dir: Some(bad_dir.into()),
+                    }),
+                )
                 .unwrap_err();
             assert_eq!(err.code, 2);
             assert_eq!(err.kind, "invalid_skill_path");
         }
         assert!(
-            app.validate(&req(Operation::SkillsFiles {
-                server: "srv".into(),
-                selector: "demo".into(),
-                dir: Some(".".into()),
-            }))
+            app.validate(
+                &snap,
+                &req(Operation::SkillsFiles {
+                    server: "srv".into(),
+                    selector: "demo".into(),
+                    dir: Some(".".into()),
+                }),
+            )
             .is_ok()
         );
         for bad_path in [
@@ -1439,12 +1478,15 @@ for line in sys.stdin:
             "refs/%2e%2e/a.md",
         ] {
             let err = app
-                .validate(&req(Operation::SkillsRead {
-                    server: "srv".into(),
-                    selector: "demo".into(),
-                    path: bad_path.into(),
-                    inline_media: false,
-                }))
+                .validate(
+                    &snap,
+                    &req(Operation::SkillsRead {
+                        server: "srv".into(),
+                        selector: "demo".into(),
+                        path: bad_path.into(),
+                        inline_media: false,
+                    }),
+                )
                 .unwrap_err();
             assert_eq!(err.code, 2);
             assert_eq!(err.kind, "invalid_skill_path");

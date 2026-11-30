@@ -2,8 +2,9 @@
 use super::dispatch::{ExecuteContext, ExecutionOutcome};
 use super::error::mcp_error_for_server;
 use super::state::{
-    App, CallCancelSlot, DUAL_CLOCK_OUTER_GRACE, DaemonOptions, ExecuteDeadlines, MAX_CONNECTIONS,
-    MAX_CONTROL_CONNECTIONS, MAX_EVENT_STREAMS, MAX_IN_FLIGHT, MAX_TASK_WAITERS, ServerState,
+    App, DUAL_CLOCK_OUTER_GRACE, DaemonOptions, ExecuteDeadlines, MAX_CONNECTIONS,
+    MAX_CONTROL_CONNECTIONS, MAX_EVENT_STREAMS, MAX_IN_FLIGHT, MAX_TASK_WAITERS, Registry,
+    ReloadPrepared,
 };
 use crate::budget::{Leased, format_bytes};
 use crate::config::LoadedConfig;
@@ -18,14 +19,14 @@ use anyhow::{Context, Result};
 use serde_json::json;
 use std::io;
 use std::sync::{
-    Arc,
+    Arc, RwLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 pub(super) async fn send<W: AsyncWrite + Unpin>(
@@ -193,7 +194,8 @@ async fn handle_events_stream(
         .await;
         return;
     }
-    if let Err(error) = app.validate(&request) {
+    let registry = app.registry_snapshot();
+    if let Err(error) = app.validate(&registry, &request) {
         let _ = write_stream_frame(&mut stream, &app, StreamFrameKind::Error { error }).await;
         return;
     }
@@ -233,10 +235,10 @@ async fn handle_events_stream(
         biased;
         _ = app.shutdown.cancelled() => Err(Failure::new(4, "stopping", "daemon is stopping")),
         _ = reader.read(&mut extra) => return,
-        res = app.ensure_events_client(server, handshake_deadline) => res,
+        res = app.ensure_events_client(&registry, server, handshake_deadline) => res,
     };
-    let (client, server_cancel) = match connect_result {
-        Ok(pair) => pair,
+    let (client, server_cancel, server_state) = match connect_result {
+        Ok(triple) => triple,
         Err(error) => {
             let _ = write_stream_frame(&mut writer, &app, StreamFrameKind::Error { error }).await;
             return;
@@ -277,7 +279,7 @@ async fn handle_events_stream(
         _ = reader.read(&mut extra) => return,
         res = client.open_event_stream(params, open_budget) => {
             if client.is_closed() {
-                app.mark_server_lost_if_closed(server).await;
+                App::mark_server_lost_if_closed(&server_state).await;
             }
             res.map_err(|e| mcp_error_for_server(e, false, Some(server)))
         }
@@ -333,7 +335,7 @@ async fn handle_events_stream(
 
         let Some(leased) = next else {
             if client.is_closed() {
-                app.mark_server_lost_if_closed(&server).await;
+                App::mark_server_lost_if_closed(&server_state).await;
                 let _ = write_stream_frame(
                     &mut writer,
                     &app,
@@ -412,7 +414,8 @@ pub(super) async fn handle(
         .await;
         return;
     }
-    if let Err(error) = app.validate(&request) {
+    let registry = app.registry_snapshot();
+    if let Err(error) = app.validate(&registry, &request) {
         send(&mut stream, &app, Err(error), false, None).await;
         return;
     }
@@ -467,6 +470,52 @@ pub(super) async fn handle(
         app.shutdown.cancel();
         return;
     }
+    if let Operation::Reload { force } = request.operation {
+        let remaining = Duration::from_millis(remaining_total);
+        let margin = if remaining <= Duration::from_millis(500) {
+            remaining / 2
+        } else {
+            Duration::from_millis(250)
+        };
+        let reload_deadline = admitted + remaining.saturating_sub(margin);
+        let total_budget = reload_deadline.saturating_duration_since(Instant::now());
+        let close_reserve = (total_budget / 2).min(Duration::from_secs(9));
+        let phase1_deadline = reload_deadline
+            .checked_sub(close_reserve)
+            .unwrap_or(reload_deadline);
+
+        let mut extra = [0u8; 1];
+        let phase01 = tokio::select! {
+            biased;
+            _ = app.shutdown.cancelled() => {
+                Err(Failure::new(4, "stopping", "daemon is stopping"))
+            }
+            _ = stream.read(&mut extra) => return,
+            res = app.reload_prepare(force, phase1_deadline) => res,
+        };
+        let result = match phase01 {
+            Ok(ReloadPrepared::NoOp(value)) => Ok((value, app.options.budget.empty_lease(), None)),
+            Ok(ReloadPrepared::Ready(ready)) => {
+                let rx = app.clone().spawn_reload_commit(ready, reload_deadline);
+                tokio::select! {
+                    biased;
+                    _ = app.shutdown.cancelled() => {
+                        Err(Failure::new(4, "stopping", "daemon is stopping"))
+                    }
+                    _ = stream.read(&mut extra) => return,
+                    res = rx => match res {
+                        Ok(Ok(value)) => Ok((value, app.options.budget.empty_lease(), None)),
+                        Ok(Err(failure)) => Err(failure),
+                        Err(_) => Err(Failure::new(1, "internal", "reload commit task aborted")),
+                    },
+                }
+            }
+            Err(failure) => Err(failure),
+        };
+        let send_deadline = hard_deadline.filter(|_| result.is_ok());
+        send(&mut stream, &app, result, false, send_deadline).await;
+        return;
+    }
     let deadlines = ExecuteDeadlines {
         pre_dispatch: admitted + Duration::from_millis(remaining_admission),
         call_idle: Duration::from_millis(request.timeout_ms),
@@ -494,6 +543,7 @@ pub(super) async fn handle(
         let mut outer_sleep = outer_deadline.map(|d| Box::pin(tokio::time::sleep_until(d)));
 
         let exec_fut = app.execute(
+            &registry,
             &request.operation,
             ExecuteContext {
                 deadlines,
@@ -579,6 +629,7 @@ pub(super) async fn handle(
     let execute = timeout(
         Duration::from_millis(remaining_total),
         app.execute(
+            &registry,
             &request.operation,
             ExecuteContext {
                 deadlines,
@@ -634,25 +685,12 @@ pub async fn run_with_options(
     }
     let mut state = State::fresh();
     state.store(&paths)?;
-    let servers = config
-        .config
-        .servers
-        .keys()
-        .map(|name| (name.clone(), Arc::new(Mutex::new(ServerState::default()))))
-        .collect();
-    let call_cancels = config
-        .config
-        .servers
-        .keys()
-        .map(|name| (name.clone(), CallCancelSlot::default()))
-        .collect();
     let app = Arc::new(App {
         paths: paths.clone(),
-        config,
         state: state.clone(),
         options,
-        servers,
-        call_cancels,
+        registry: RwLock::new(Arc::new(Registry::from_config(config))),
+        reload_lock: Arc::new(Mutex::new(())),
         work: Semaphore::new(MAX_IN_FLIGHT),
         event_streams: Semaphore::new(MAX_EVENT_STREAMS),
         task_waiters: Arc::new(Semaphore::new(MAX_TASK_WAITERS)),
@@ -705,9 +743,16 @@ pub async fn run_with_options(
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
     }
+    let cleanup_deadline = Instant::now() + Duration::from_secs(10);
+    let mut cleanup_errors = Vec::new();
+    let reload_wait = timeout_at(cleanup_deadline, app.reload_lock.lock()).await;
+    if reload_wait.is_err() {
+        cleanup_errors.push("daemon reload cleanup exceeded shutdown deadline".into());
+    }
+    let reg = app.registry_snapshot();
     let cleanup =
-        futures_util::future::join_all(app.servers.iter().map(|(name, server)| async move {
-            let mut state = server.lock().await;
+        futures_util::future::join_all(reg.servers.iter().map(|(name, entry)| async move {
+            let mut state = entry.state.lock().await;
             state.streams_cancel.cancel();
             if let Some(connection) = state.connection.as_mut() {
                 connection
@@ -718,10 +763,12 @@ pub async fn run_with_options(
             state.connection = None;
             Ok::<_, String>(())
         }));
-    state.cleanup_errors = match timeout(Duration::from_secs(10), cleanup).await {
-        Ok(results) => results.into_iter().filter_map(Result::err).collect(),
-        Err(_) => vec!["daemon cleanup exceeded its deadline".into()],
-    };
+    match timeout_at(cleanup_deadline, cleanup).await {
+        Ok(results) => cleanup_errors.extend(results.into_iter().filter_map(Result::err)),
+        Err(_) => cleanup_errors.push("daemon cleanup exceeded its deadline".into()),
+    }
+    drop(reload_wait);
+    state.cleanup_errors = cleanup_errors;
     paths.remove_socket()?;
     state.clean_stop = state.cleanup_errors.is_empty();
     state.store(&paths)?;
