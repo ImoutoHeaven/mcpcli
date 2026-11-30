@@ -429,8 +429,9 @@ concurrent reload fails immediately with exit `4`, `reload_in_progress`):
    computes the server diff (`unchanged`, `added`, `removed`, `disabled`,
    `modified`), and acquires the `ServerState` locks for displaced servers
    (`removed`, `disabled`, `modified`) in sorted name order. Without `--force`,
-   it waits for active calls on those servers until the Phase 1 deadline and
-   exits `5` on timeout. With `--force`, it cancels active calls on displaced
+   it waits for active calls on those servers until the Phase 1 deadline. On
+   timeout, the CLI exits `5` and the daemon keeps the previous `Registry`
+   active. With `--force`, it cancels active calls on displaced
    servers before locking. Any validation, timeout, shutdown, or
    client-disconnect error in Phase 1 leaves the previous `Registry` untouched.
 2. In Phase 2 (non-cancellable), once all displaced locks are held, teardown
@@ -438,8 +439,8 @@ concurrent reload fails immediately with exit `4`, `reload_in_progress`):
    connections are marked lost and closed concurrently before the new
    `Registry` is published. If any cleanup fails or times out (without
    `--force`, or with `--force` when the local worker has not exited), the
-   daemon exits `1` (`cleanup`) and keeps the previous `Registry` active. With
-   `--force`, unconfirmed remote HTTP `DELETE` errors on locally closed
+   CLI exits `1` (`cleanup`) and the daemon keeps the previous `Registry`
+   active. With `--force`, unconfirmed remote HTTP `DELETE` errors on locally closed
    connections are reported in `cleanup_warnings` on stderr. When cleanup
    succeeds, the daemon atomically swaps in the new `Registry`.
 
@@ -748,15 +749,15 @@ this repository under the unmodified-upstream requirement; they require an
 upstream SDK change before an exact ownership guarantee can be made.
 
 Disconnecting a CLI client cancels its in-flight operation while keeping a
-healthy server connection open for future commands. For `uses_dual_clock()`
-operations, the daemon also keeps an unlocked per-server multi-slot
-`call_cancels` side table (`HashMap<u64, CancellationToken>`) registered upon
-acquiring `ServerState` (covering connection setup, `walk_tools`, post-dispatch
-response wait, and concurrent task polling).
-`reset --force SERVER` cancels every active `call_cancels` token before
-awaiting `ServerState`. Its cancellation remains active while the reset waits for and
-holds the slot, so calls already queued ahead of the reset are cancelled before
-dispatch and cannot block it again. Concurrent force resets retain independent
+healthy server connection open for future commands. Each `ServerEntry.cancel`
+stores a per-server `CallCancelSlot` with a mutex-protected map of active call
+tokens (`HashMap<u64, CancellationToken>`). For `Call` and waiting `TasksGet`
+operations, tokens are registered upon acquiring `ServerState` (covering connection
+setup, `walk_tools`, post-dispatch response wait, and concurrent task polling).
+`reset --force SERVER` cancels every active token in that slot before awaiting
+`ServerState`. Its cancellation remains active while the reset waits for and
+holds `ServerState`, so calls already queued ahead of the reset are cancelled
+before dispatch and cannot block it again. Concurrent force resets retain independent
 cancellation guards. Cancellation before dispatch returns `code: 4`,
 `kind: "cancelled"`, `outcome_unknown: false`; cancellation after dispatch
 sends a best-effort `notifications/cancelled` (2-second timeout) and returns

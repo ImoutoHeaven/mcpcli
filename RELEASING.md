@@ -68,8 +68,9 @@ On `refs/tags/v*` pushes, `check` enforces two invariants before building:
 | `freebsd-amd64` | `mcpcli-X.Y.Z-freebsd-amd64.tar.gz` | FreeBSD 15.1 VM (`vmactions/freebsd-vm`) on `ubuntu-24.04` | `smoke-release.py` inside FreeBSD 15.1 VM |
 
 Every `cargo build --release --locked` step enforces exact `Cargo.lock` reproducibility.
-`smoke-release.py` rejects archive path traversal, symlinks, hardlinks, FIFOs, and setuid bits
-before exercising the extracted binary against live stdio and Streamable HTTP fixtures.
+`smoke-release.py` rejects archive path traversal, symlinks, hardlinks, and FIFOs.
+It strips special permission bits from extracted tar files before exercising the
+extracted binary against live stdio and Streamable HTTP fixtures.
 
 ## 5. Verify and publish the draft GitHub Release
 

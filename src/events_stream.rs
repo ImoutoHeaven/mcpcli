@@ -227,7 +227,7 @@ impl EventTransport for DirectTransport {
     }
 }
 
-// --- Daemon IPC v4 transport ---
+// --- Daemon IPC transport ---
 
 struct DaemonChannel {
     stream: DaemonEventStream,
