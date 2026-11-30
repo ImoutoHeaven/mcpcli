@@ -668,6 +668,9 @@ impl App {
                 }
             }
         };
+        if state.retired {
+            return Err(state.session_lost(server).await);
+        }
         state.evict_expired_tool_cache();
         let _call_cancel_reg;
         let call_cancel = if operation.is_call() || operation.uses_dual_clock() {

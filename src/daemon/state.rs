@@ -49,6 +49,8 @@ pub(super) struct ServerState {
     pub(super) connection: Option<McpConnection>,
     pub(super) conn_id: u64,
     pub(super) lost: bool,
+    // A committed reload permanently removes this state from the registry.
+    pub(super) retired: bool,
     pub(super) calls: u64,
     pub(super) streams_cancel: CancellationToken,
 }
@@ -93,6 +95,7 @@ impl Default for ServerState {
             connection: None,
             conn_id: 0,
             lost: false,
+            retired: false,
             calls: 0,
             streams_cancel: CancellationToken::new(),
         }
@@ -627,7 +630,11 @@ impl App {
                     ),
                 ))
             } else {
-                for (_, guard) in &mut lazy {
+                for guard in connected_guards
+                    .iter_mut()
+                    .chain(lazy.iter_mut().map(|(_, guard)| guard))
+                {
+                    guard.retired = true;
                     guard.mark_lost();
                 }
                 let unchanged_set: BTreeSet<&str> = unchanged.iter().map(String::as_str).collect();

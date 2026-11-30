@@ -3087,6 +3087,308 @@ async fn start_controllable_http_mcp_server(
     (url, task)
 }
 
+fn reload_test_app(config_path: &std::path::Path) -> Arc<App> {
+    let config = LoadedConfig::load(config_path).unwrap();
+    let paths = Paths::with_root(
+        config.path.clone(),
+        "reload-snapshot",
+        &config_path.parent().unwrap().join("run"),
+    )
+    .unwrap();
+    Arc::new(App {
+        paths,
+        state: State::fresh(),
+        options: DaemonOptions::default(),
+        registry: RwLock::new(Arc::new(Registry::from_config(config))),
+        reload_lock: Arc::new(Mutex::new(())),
+        work: Semaphore::new(MAX_IN_FLIGHT),
+        event_streams: Semaphore::new(MAX_EVENT_STREAMS),
+        task_waiters: Arc::new(Semaphore::new(MAX_TASK_WAITERS)),
+        shutdown: CancellationToken::new(),
+    })
+}
+
+async fn execute_snapshot_operation(
+    app: &App,
+    reg: &Registry,
+    operation: Operation,
+) -> std::result::Result<Value, Failure> {
+    let dispatched = AtomicBool::new(false);
+    let polling_started = AtomicBool::new(false);
+    app.execute(
+        reg,
+        &operation,
+        ExecuteContext {
+            deadlines: ExecuteDeadlines {
+                pre_dispatch: Instant::now() + Duration::from_secs(5),
+                call_idle: Duration::from_secs(5),
+                call_hard: None,
+            },
+            dispatched: &dispatched,
+            client_cancel: None,
+            polling_started: &polling_started,
+            grace_notify: None,
+        },
+        &mut None,
+    )
+    .await
+    .map(|(value, _, _)| value)
+}
+
+#[tokio::test]
+async fn reload_displaced_snapshots_cannot_reset_or_reconnect() {
+    let (url, server_task) = start_mock_progress_http_server().await;
+    #[cfg(unix)]
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(windows)]
+    let temp = tempfile::tempdir().unwrap();
+    let config_path = temp.path().canonicalize().unwrap().join("mcpcli.json");
+    let cases = [
+        ("lazy", false, false),
+        ("lazy_force", false, true),
+        ("connected", true, false),
+        ("connected_force", true, true),
+    ];
+    let mut servers = serde_json::Map::new();
+    for name in cases.iter().map(|(name, _, _)| *name).chain(["unchanged"]) {
+        servers.insert(name.into(), json!({"transport": "http", "url": url}));
+    }
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec(&json!({"servers": servers})).unwrap(),
+    )
+    .unwrap();
+    let app = reload_test_app(&config_path);
+    let old = app.registry_snapshot();
+    for (name, connected, _) in cases {
+        if connected {
+            execute_snapshot_operation(
+                &app,
+                &old,
+                Operation::Server {
+                    server: name.into(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        servers[name]["headers"] = json!({"X-Reload-Version": "2"});
+    }
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec(&json!({"servers": servers})).unwrap(),
+    )
+    .unwrap();
+    let ReloadPrepared::Ready(ready) = app
+        .reload_prepare(false, Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap()
+    else {
+        panic!("changed connection settings must prepare a reload");
+    };
+
+    // Phase 1 owns every displaced state lock before these requests join its queue.
+    let mut resets = Vec::new();
+    let mut requests = Vec::new();
+    for (name, connected, force) in cases {
+        let mut reset = Box::pin(execute_snapshot_operation(
+            &app,
+            &old,
+            Operation::Reset {
+                server: name.into(),
+                force,
+            },
+        ));
+        assert!(futures_util::poll!(&mut reset).is_pending());
+        resets.push((name, reset));
+
+        let operation = if connected {
+            Operation::Call {
+                server: name.into(),
+                tool: "progress_ok".into(),
+                arguments: json!({"steps": 0}).as_object().unwrap().clone(),
+                inline_media: true,
+                detach: false,
+                expected_schema: None,
+                refresh: false,
+            }
+        } else {
+            Operation::Tools {
+                server: name.into(),
+                refresh: false,
+            }
+        };
+        let mut request = Box::pin(execute_snapshot_operation(&app, &old, operation));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        requests.push((name, request));
+    }
+    let result = app
+        .clone()
+        .spawn_reload_commit(ready, Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["reloaded"], true);
+
+    for (name, reset) in resets {
+        let error = reset
+            .await
+            .expect_err("a displaced snapshot must reject reset");
+        assert_eq!(error.code, 6, "{name}");
+        assert_eq!(error.kind, "session_lost", "{name}");
+    }
+    for (name, request) in requests {
+        let error = request
+            .await
+            .expect_err("a displaced snapshot must not reconnect");
+        assert_eq!(error.code, 6, "{name}");
+        assert_eq!(error.kind, "session_lost", "{name}");
+    }
+    let fresh = app.registry_snapshot();
+    for (name, connected, force) in cases {
+        let state = old.servers[name].state.lock().await;
+        assert!(state.lost);
+        assert!(state.streams_cancel.is_cancelled());
+        assert!(state.connection.is_none());
+        assert_eq!(state.conn_id, u64::from(connected));
+        assert!(!Arc::ptr_eq(
+            &old.servers[name].state,
+            &fresh.servers[name].state
+        ));
+        drop(state);
+        let reset = execute_snapshot_operation(
+            &app,
+            &fresh,
+            Operation::Reset {
+                server: name.into(),
+                force,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(reset["reset"], true);
+    }
+    assert!(Arc::ptr_eq(
+        &old.servers["unchanged"].state,
+        &fresh.servers["unchanged"].state
+    ));
+    let reset = execute_snapshot_operation(
+        &app,
+        &old,
+        Operation::Reset {
+            server: "unchanged".into(),
+            force: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reset["reset"], true);
+    for (reg, name) in [(&old, "unchanged"), (&fresh, "connected")] {
+        execute_snapshot_operation(
+            &app,
+            reg,
+            Operation::Tools {
+                server: name.into(),
+                refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+        reg.servers[name]
+            .state
+            .lock()
+            .await
+            .connection
+            .as_mut()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn reload_cleanup_abort_keeps_displaced_snapshots_resettable() {
+    let (url, server_task) = start_controllable_http_mcp_server(500, None, None, false).await;
+    #[cfg(unix)]
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(windows)]
+    let temp = tempfile::tempdir().unwrap();
+    let config_path = temp.path().canonicalize().unwrap().join("mcpcli.json");
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec(&json!({
+            "servers": {
+                "connected": {"transport": "http", "url": url},
+                "lazy": {"transport": "http", "url": url}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let app = reload_test_app(&config_path);
+    let old = app.registry_snapshot();
+    execute_snapshot_operation(
+        &app,
+        &old,
+        Operation::Server {
+            server: "connected".into(),
+        },
+    )
+    .await
+    .unwrap();
+    std::fs::write(&config_path, r#"{"servers":{}}"#).unwrap();
+    let ReloadPrepared::Ready(ready) = app
+        .reload_prepare(false, Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap()
+    else {
+        panic!("removed servers must prepare a reload");
+    };
+    let error = app
+        .clone()
+        .spawn_reload_commit(ready, Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind, "cleanup");
+    assert!(Arc::ptr_eq(&old, &app.registry_snapshot()));
+    assert!(old.servers["connected"].state.lock().await.lost);
+    assert!(!old.servers["lazy"].state.lock().await.lost);
+
+    for (name, force) in [("connected", true), ("lazy", false)] {
+        let reset = execute_snapshot_operation(
+            &app,
+            &old,
+            Operation::Reset {
+                server: name.into(),
+                force,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(reset["reset"], true);
+        assert_eq!(reset.get("cleanup_warning").is_some(), force);
+        execute_snapshot_operation(
+            &app,
+            &old,
+            Operation::Server {
+                server: name.into(),
+            },
+        )
+        .await
+        .unwrap();
+        let mut state = old.servers[name].state.lock().await;
+        assert!(!state.lost);
+        assert!(!state.streams_cancel.is_cancelled());
+        let connection = state.connection.as_mut().unwrap();
+        assert!(connection.close().await.is_err());
+        assert!(connection.is_local_closed());
+    }
+    server_task.abort();
+}
+
 #[tokio::test]
 async fn reload_preserves_unchanged_and_metadata_only_replaces_modified_and_fails_closed() {
     let python = std::env::var("MCPCLI_TEST_PYTHON")
