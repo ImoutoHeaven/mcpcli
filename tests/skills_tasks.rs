@@ -83,6 +83,7 @@ struct MockState {
     resources_read_calls: AtomicUsize,
     skills_get_calls: AtomicUsize,
     tools_call_calls: AtomicUsize,
+    tools_list_calls: AtomicUsize,
     tasks_cancel_calls: AtomicUsize,
     tasks_update_calls: AtomicUsize,
     tasks_get_calls: AtomicUsize,
@@ -100,6 +101,7 @@ impl Default for MockState {
             resources_read_calls: AtomicUsize::new(0),
             skills_get_calls: AtomicUsize::new(0),
             tools_call_calls: AtomicUsize::new(0),
+            tools_list_calls: AtomicUsize::new(0),
             tasks_cancel_calls: AtomicUsize::new(0),
             tasks_update_calls: AtomicUsize::new(0),
             tasks_get_calls: AtomicUsize::new(0),
@@ -322,6 +324,7 @@ async fn start_mock_mcp_server(state: Arc<MockState>) -> (String, tokio::task::J
                         }
                     }),
                     "tools/list" => {
+                        state.tools_list_calls.fetch_add(1, Ordering::SeqCst);
                         let delay = state.delay_tools_list_ms.load(Ordering::SeqCst);
                         if delay > 0 {
                             tokio::time::sleep(Duration::from_millis(delay as u64)).await;
@@ -1358,7 +1361,12 @@ async fn sigint_oneshot_and_daemon_tasks_and_sync_immediate_exit() {
     write_http_config(&cfg, &url);
 
     let send_sigint = |pid: u32| unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGINT);
+        assert_eq!(
+            libc::kill(pid as libc::pid_t, libc::SIGINT),
+            0,
+            "cannot send SIGINT to child {pid}: {}",
+            std::io::Error::last_os_error()
+        );
     };
 
     // 1. --oneshot call polling + SIGINT -> sends tasks/cancel, exits 130, outcome_unknown: true, taskId
@@ -1489,6 +1497,7 @@ async fn sigint_oneshot_and_daemon_tasks_and_sync_immediate_exit() {
 
     // 4. Ordinary single-shot command + SIGINT -> immediate exit 130
     state.delay_tools_list_ms.store(5_000, Ordering::SeqCst);
+    let lists_before = state.tools_list_calls.load(Ordering::SeqCst);
     let child = Command::new(bin())
         .env("MCPCLI_RUNTIME_DIR", &run_dir)
         .args(["--config"])
@@ -1498,14 +1507,52 @@ async fn sigint_oneshot_and_daemon_tasks_and_sync_immediate_exit() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let ready = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut checks = tokio::time::interval(Duration::from_millis(10));
+        loop {
+            let ready = state.tools_list_calls.load(Ordering::SeqCst) > lists_before;
+            #[cfg(target_os = "linux")]
+            let ready = ready
+                && std::fs::read_to_string(format!("/proc/{}/status", child.id()))
+                    .ok()
+                    .is_some_and(|status| {
+                        status
+                            .lines()
+                            .find_map(|line| line.strip_prefix("SigCgt:"))
+                            .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+                            .is_some_and(|mask| mask & (1u64 << (libc::SIGINT - 1)) != 0)
+                    });
+            if ready {
+                break;
+            }
+            checks.tick().await;
+        }
+    })
+    .await;
+    assert!(
+        ready.is_ok(),
+        "child {} did not reach tools/list with interruption handling ready",
+        child.id()
+    );
     let sent = Instant::now();
     send_sigint(child.id());
     let out = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
         .await
         .unwrap();
-    assert_eq!(out.status.code(), Some(130));
-    assert!(sent.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        out.status.code(),
+        Some(130),
+        "status: {:?}; stderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        sent.elapsed() < Duration::from_secs(2),
+        "SIGINT exit took {:?}; status: {:?}; stderr: {}",
+        sent.elapsed(),
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     stop_daemon(&cfg, &run_dir, "sig");
     server.abort();
