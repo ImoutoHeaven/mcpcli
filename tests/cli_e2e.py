@@ -952,6 +952,16 @@ def admission_uses_original_deadline(f):
         assert failed["kind"] == "timeout", failed
         assert time.monotonic() - started < 2.5, "admission renewed the expired request budget"
         assert not f.events("call", tool="increment"), "queued request executed after its deadline"
+        if WINDOWS:
+            import ctypes
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.GetTickCount64.argtypes = []
+            kernel.GetTickCount64.restype = ctypes.c_ulonglong
+            # A local timeout can precede expiry on the shared Windows clock.
+            # Hold admission past an upper bound on this one-second request's IPC deadline.
+            shared_deadline = kernel.GetTickCount64() + 1000
+            wait_for(lambda: kernel.GetTickCount64() >= shared_deadline,
+                     "Windows shared admission deadline did not expire", seconds=3)
     finally:
         for connection in held:
             connection.close()
