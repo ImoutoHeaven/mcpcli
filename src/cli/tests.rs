@@ -1428,3 +1428,77 @@ async fn daemon_reload_cli_parsing_and_oneshot_rejection() {
     assert_eq!(err.code, 2);
     assert_eq!(err.kind, "mode");
 }
+
+#[tokio::test]
+async fn daemon_reload_status_probe_detects_build_and_protocol_mismatch() {
+    use super::remote::reload_daemon;
+    use mcpcli::{ipc, platform, runtime};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("mcpcli.json");
+    std::fs::write(&cfg_path, r#"{"version":1,"servers":{}}"#).unwrap();
+    let root = dir.path().join("rt");
+    let paths = runtime::Paths::with_root(cfg_path, "default", &root).unwrap();
+    let _daemon_lock = runtime::Lock::try_acquire(&paths.daemon_lock())
+        .unwrap()
+        .expect("daemon lock must be free");
+    let mut listener = platform::local::Listener::bind(paths.control_socket.as_os_str()).unwrap();
+    platform::secure_endpoint(&paths.control_socket).unwrap();
+
+    for (reply_protocol, reply_build, expected_code, expected_kind) in [
+        (ipc::PROTOCOL, "old-pre-reload-build", 6, "daemon_mismatch"),
+        (
+            ipc::PROTOCOL - 1,
+            paths.build.as_str(),
+            6,
+            "daemon_mismatch",
+        ),
+        (ipc::PROTOCOL, paths.build.as_str(), 4, "daemon_transport"),
+    ] {
+        let ns = paths.namespace.clone();
+        let build = reply_build.to_owned();
+        let server = tokio::spawn(async move {
+            // 1. Accept Reload and immediately drop connection (simulates pre-reload daemon).
+            let mut conn = listener.accept().await.unwrap();
+            let mut hdr = [0u8; 4];
+            conn.read_exact(&mut hdr).await.unwrap();
+            let len = u32::from_le_bytes(hdr) as usize;
+            let mut body = vec![0u8; len];
+            conn.read_exact(&mut body).await.unwrap();
+            drop(conn);
+
+            // 2. Accept follow-up Status probe and send synthetic response.
+            let mut conn = listener.accept().await.unwrap();
+            conn.read_exact(&mut hdr).await.unwrap();
+            let len = u32::from_le_bytes(hdr) as usize;
+            let mut body = vec![0u8; len];
+            conn.read_exact(&mut body).await.unwrap();
+            let resp = ipc::Response {
+                protocol: reply_protocol,
+                namespace: ns,
+                build,
+                epoch: "mock-old".into(),
+                result: Some(json!({"running": true})),
+                error: None,
+            };
+            let payload = serde_json::to_vec(&resp).unwrap();
+            conn.write_all(&(payload.len() as u32).to_le_bytes())
+                .await
+                .unwrap();
+            conn.write_all(&payload).await.unwrap();
+            conn.flush().await.unwrap();
+            listener
+        });
+
+        let err = reload_daemon(&paths, false, Duration::from_secs(2))
+            .await
+            .err()
+            .expect("expected reload failure")
+            .downcast::<Failure>()
+            .unwrap();
+        assert_eq!(err.code, expected_code);
+        assert_eq!(err.kind, expected_kind);
+        listener = server.await.unwrap();
+    }
+}

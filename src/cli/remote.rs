@@ -17,7 +17,7 @@ use mcpcli::{
     config::{self, LoadedConfig, OAuthGrantType, ServerConfig},
     daemon,
     discovery::safe_text,
-    ipc::{self, Failure, Operation},
+    ipc::{Failure, Operation},
     mcp::{
         CallBudgets, CallOptions, CallOutcome, McpConnection, PollEventsParams,
         tasks::{TaskPollBudgets, TaskStatusKind, poll_task_to_completion},
@@ -676,28 +676,35 @@ pub(super) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<Out
         DaemonCommand::Reload { force } => {
             cli.validate_request_timeout()?;
             let budget = Duration::from_secs(cli.timeout.unwrap_or(30));
-            if !paths.running()? {
-                return Err(Failure::new(1, "daemon_not_running", "daemon is not running").into());
-            }
-            let (response, lease) = match runtime::exchange(
-                &paths,
-                &paths.request("", Operation::Reload { force: *force }, budget)?,
-            )
-            .await
+            reload_daemon(&paths, *force, budget).await
+        }
+    }
+}
+
+pub(super) async fn reload_daemon(paths: &Paths, force: bool, budget: Duration) -> Result<Output> {
+    if !paths.running()? {
+        return Err(Failure::new(1, "daemon_not_running", "daemon is not running").into());
+    }
+    let (response, lease) = match runtime::exchange(
+        paths,
+        &paths.request("", Operation::Reload { force }, budget)?,
+    )
+    .await
+    {
+        Ok(ok) => ok,
+        Err(error) => {
+            if error
+                .downcast_ref::<Failure>()
+                .is_some_and(|f| f.kind == "daemon_transport")
+                && paths.running()?
             {
-                Ok(ok) => ok,
-                Err(error) => {
-                    if error
-                        .downcast_ref::<Failure>()
-                        .is_some_and(|f| f.kind == "daemon_transport")
-                        && paths.running()?
-                        && let Ok((status, _)) = runtime::exchange(
-                            &paths,
-                            &paths.request("", Operation::Status, Duration::from_secs(2))?,
-                        )
-                        .await
-                        && (status.build != paths.build || status.protocol != ipc::PROTOCOL)
-                    {
+                match runtime::exchange(
+                    paths,
+                    &paths.request("", Operation::Status, Duration::from_secs(2))?,
+                )
+                .await
+                {
+                    Ok((status, _)) if status.build != paths.build => {
                         return Err(Failure::new(
                             6,
                             "daemon_mismatch",
@@ -705,18 +712,26 @@ pub(super) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<Out
                         )
                         .into());
                     }
-                    return Err(error);
-                }
-            };
-            let result = response.result.unwrap();
-            if let Some(warnings) = result.get("cleanup_warnings").and_then(Value::as_array) {
-                for warning in warnings.iter().filter_map(Value::as_str) {
-                    eprintln!("mcpcli: {}", safe_text(warning));
+                    Err(status_err)
+                        if status_err
+                            .downcast_ref::<Failure>()
+                            .is_some_and(|f| f.kind == "daemon_mismatch") =>
+                    {
+                        return Err(status_err);
+                    }
+                    _ => {}
                 }
             }
-            Ok(Output::json(result).with_lease(Some(lease)))
+            return Err(error);
+        }
+    };
+    let result = response.result.unwrap();
+    if let Some(warnings) = result.get("cleanup_warnings").and_then(Value::as_array) {
+        for warning in warnings.iter().filter_map(Value::as_str) {
+            eprintln!("mcpcli: {}", safe_text(warning));
         }
     }
+    Ok(Output::json(result).with_lease(Some(lease)))
 }
 
 pub(super) async fn run_online(
