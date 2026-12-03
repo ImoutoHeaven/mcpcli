@@ -1639,28 +1639,34 @@ def v07_call_dual_clock_progress_and_force_reset(f):
     f.value("tools", "state")
     assert not f.events("call")
 
-    # Unbounded default (no --max-timeout): progresses every 0.3s for ~2.1s under --timeout 1.
-    for extra in ([], ["--oneshot"]):
+    # Oneshot launches a new Python server, so its idle budget must also cover cold startup.
+    modes = (("daemon", (), 1, 2, 7), ("oneshot", ("--oneshot",), 3, 5, 13))
+    for mode, extra, idle, _, ticks in modes:
         res = f.value(
             *extra, "call", "state", "progress_wait",
-            "--args", json.dumps({"ticks": 7, "interval": 0.3}),
-            timeout=1,
+            "--args", json.dumps({"ticks": ticks, "interval": 0.3}),
+            timeout=idle,
         )
-        assert res["result"]["structuredContent"] == {"ticks": 7, "cancelled": False}
+        assert res["result"]["structuredContent"] == {"ticks": ticks, "cancelled": False}, (mode, res)
 
-    # Explicit --max-timeout caps continuously progressing calls in both daemon and --oneshot modes.
-    for extra in ([], ["--oneshot"]):
+    # The fixture sends progress past the hard cap, so the idle deadline should not fire first.
+    arguments = {"ticks": 20, "interval": 0.3}
+    for mode, extra, idle, hard, _ in modes:
+        before = len(f.events("call", tool="progress_wait", arguments=arguments))
         started = time.monotonic()
         err = f.fail(
             *extra, "call", "state", "progress_wait",
-            "--args", json.dumps({"ticks": 20, "interval": 0.3}),
-            "--max-timeout", "2",
-            timeout=1,
+            "--args", json.dumps(arguments),
+            "--max-timeout", str(hard),
+            timeout=idle,
             code=5,
         )
         elapsed = time.monotonic() - started
-        assert err["kind"] == "timeout" and err["outcome_unknown"] is True
-        assert 1.5 <= elapsed < 5.0, f"expected ~2s hard timeout, got {elapsed:.2f}s"
+        after = len(f.events("call", tool="progress_wait", arguments=arguments))
+        evidence = (mode, elapsed, err, before, after)
+        assert after == before + 1, evidence
+        assert err["kind"] == "timeout" and err.get("outcome_unknown") is True, evidence
+        assert hard - 0.5 <= elapsed < hard + 3, evidence
 
     # reset --force interrupts an in-flight long call promptly.
     before_waiting = len(f.events("waiting"))
