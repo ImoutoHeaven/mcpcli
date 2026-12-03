@@ -264,6 +264,8 @@ async fn daemon_starts_and_restarts_with_fallback_sockets() {
     let paths = Paths::with_root(loaded.path.clone(), "fallback", &root).unwrap();
     let leaf = paths.socket.parent().unwrap();
     assert_ne!(leaf, paths.directory);
+    #[cfg(target_os = "freebsd")]
+    assert!(!leaf.exists());
 
     for _ in 0..2 {
         let mut daemon = Box::pin(run(paths.clone(), loaded.clone()));

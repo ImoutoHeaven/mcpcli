@@ -131,8 +131,8 @@ impl Paths {
         let directory = root.join(&namespace);
         private_dir(&directory)?;
         #[cfg(unix)]
-        for fallback_dir in &endpoints.fallback_dirs {
-            private_dir(fallback_dir)?;
+        if let Some(fallback_root) = endpoints.fallback_dirs.first() {
+            private_dir(fallback_root)?;
         }
         Ok(Self {
             directory,
