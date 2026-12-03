@@ -2331,11 +2331,14 @@ mod tests {
         assert!(store.run_gc().await.is_err());
         std::fs::remove_file(&index_path).unwrap();
 
-        // Hardlink .index.json (nlink == 2) must be rejected.
-        std::fs::hard_link(&outside, &index_path).unwrap();
-        assert!(platform::open_private_file(&index_path).is_err());
-        assert!(store.run_gc().await.is_err());
-        std::fs::remove_file(&index_path).unwrap();
+        // The Android shell fixture cannot create hard links.
+        #[cfg(not(target_os = "android"))]
+        {
+            std::fs::hard_link(&outside, &index_path).unwrap();
+            assert!(platform::open_private_file(&index_path).is_err());
+            assert!(store.run_gc().await.is_err());
+            std::fs::remove_file(&index_path).unwrap();
+        }
 
         // Weak permissions (0644 on Unix) must be rejected; valid 0600 single-link succeeds.
         save_index(&media_dir, &MediaIndex::default()).unwrap();

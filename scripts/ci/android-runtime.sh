@@ -20,13 +20,36 @@ mkdir "$HOME" "$TMPDIR"
 chmod 0700 mcpcli runtime-tests
 printf '%s\n' '{"servers":{}}' > mcpcli.json
 
-run_test() {
-    listed=$(./runtime-tests --list --exact "$1")
-    printf '%s\n' "$listed" | grep -Fx "$1: test"
-    ./runtime-tests --exact "$1"
-}
-run_test runtime::tests::locks_remain_singletons_after_reacquisition
-run_test runtime::tests::android_lock_drop_unlocks_even_when_a_duplicate_is_open
+# The stock system image has no Python. Run the rest of the Rust suite, including loopback IPC and HTTP.
+set -- --exact --test-threads 1 \
+    --skip daemon::dispatch::tests::execute_evicts_expired_tool_cache_on_server_state_access \
+    --skip daemon::grep::tests::grep_one_server_hard_deadline_caps_failing_stdio_stderr_wait \
+    --skip daemon::state::tests::mark_lost_clears_tool_cache_and_releases_byte_lease \
+    --skip daemon::tests::daemon_stream_eof_and_preclosed_requests_preserve_stderr \
+    --skip daemon::tests::daemon_tools_and_call_refresh_and_resources_end_to_end \
+    --skip daemon::tests::daemon_tools_grep_concurrency_margin_cancellation_and_connected_only \
+    --skip daemon::tests::dual_clock_ready_cancel_sentinel_prevents_dispatch \
+    --skip daemon::tests::dual_clock_ready_eof_prevents_dispatch \
+    --skip daemon::tests::dual_clock_ready_results_survive_cancel_sentinel \
+    --skip daemon::tests::reload_inflight_call_times_out_and_force_cancels \
+    --skip daemon::tests::reload_preserves_unchanged_and_metadata_only_replaces_modified_and_fails_closed \
+    --skip events_stream::tests::confirmed_callback_success_survives_bounded_eof_cleanup \
+    --skip events_stream::tests::direct_preclosed_requests_keep_diagnostics_and_error_ownership \
+    --skip events_stream::tests::direct_stream_requests_preserve_stderr_on_server_exit \
+    --skip events_stream::tests::event_payload_lease_survives_callback_wait_for_push_and_poll \
+    --skip events_stream::tests::total_deadline_cancels_both_callback_modes_without_committing_cursor \
+    --skip mcp::tests::stderr_capture_tests::call_with_options_leased_gates_schema_mismatch_and_unnegotiated_task \
+    --skip mcp::tests::stderr_capture_tests::stderr_capture_budget_fallback_keeps_child_stdio_working \
+    --skip mcp::tests::stderr_capture_tests::stderr_capture_fast_exit_large_output_and_abort_lease_release \
+    --skip mcp::tests::stderr_capture_tests::stdio_events_list_failure_surfaces_stderr_tail_and_close_releases_lease
+
+listed=$(./runtime-tests --list "$@")
+printf '%s\n' "$listed" | grep -Fx 'runtime::tests::locks_remain_singletons_after_reacquisition: test'
+printf '%s\n' "$listed" | grep -Fx 'runtime::tests::android_lock_drop_unlocks_even_when_a_duplicate_is_open: test'
+count=$(printf '%s\n' "$listed" | grep -c ': test$')
+printf 'Android Rust tests selected: %s\n' "$count"
+test "$count" -ge 250
+./runtime-tests "$@"
 
 cli() {
     ./mcpcli --config "$PWD/mcpcli.json" daemon "$1"
