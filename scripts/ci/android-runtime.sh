@@ -2,8 +2,9 @@
 set -euo pipefail
 
 binaries="${1:?expected the Android build output directory}"
-work=$(adb shell -n 'test "$(id -u)" = 2000 && umask 077 && mktemp -d /data/local/tmp/mcpcli.XXXXXX' | tr -d '\r')
-[[ "$work" =~ ^/data/local/tmp/mcpcli\.[A-Za-z0-9]+$ ]]
+# Android's shell domain can create socket files in /data/local/tests.
+work=$(adb shell -n 'test "$(id -u)" = 2000 && umask 077 && mktemp -d /data/local/tests/mcpcli.XXXXXX' | tr -d '\r')
+[[ "$work" =~ ^/data/local/tests/mcpcli\.[A-Za-z0-9]+$ ]]
 trap 'adb shell -n "rm -rf -- $work" || true' EXIT
 
 adb push "$binaries/mcpcli" "$work/mcpcli"
