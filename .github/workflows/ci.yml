@@ -278,10 +278,53 @@ jobs:
           export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$toolchain/bin/armv7a-linux-androideabi29-clang"
           cargo check --locked --all-targets --target armv7-linux-androideabi
 
+  android-runtime:
+    name: test (android-x86_64, API 35)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.92.0"
+          targets: x86_64-linux-android
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          cache-on-failure: true
+      - name: build Android runtime fixtures
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          test -n "$ndk"
+          toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64"
+          export CC_x86_64_linux_android="$toolchain/bin/x86_64-linux-android29-clang"
+          export AR_x86_64_linux_android="$toolchain/bin/llvm-ar"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CC_x86_64_linux_android"
+          cargo build --locked --target x86_64-linux-android --bin mcpcli
+          tests=$(
+            cargo test --locked --target x86_64-linux-android --lib --no-run --message-format=json |
+              jq -er 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "mcpcli") | .executable'
+          )
+          cp -- "$tests" target/x86_64-linux-android/debug/mcpcli-runtime-tests
+      - name: enable KVM access
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          test -r /dev/kvm && test -w /dev/kvm
+      - uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 35
+          target: default
+          arch: x86_64
+          disable-animations: true
+          script: bash scripts/ci/android-runtime.sh target/x86_64-linux-android/debug
+
   gate:
     name: all supported platforms passed
     if: always()
-    needs: [native, linux-containers, freebsd, real-services, android]
+    needs: [native, linux-containers, freebsd, real-services, android, android-runtime]
     runs-on: ubuntu-24.04
     steps:
       - name: require every suite
