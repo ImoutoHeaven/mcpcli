@@ -1100,7 +1100,7 @@ mod tests {
         assert!(private_dir(&real).is_err());
     }
     #[test]
-    fn locks_remain_singletons_and_refuse_hardlinks() {
+    fn locks_remain_singletons_after_reacquisition() {
         let base = crate::platform::test_tempdir().unwrap();
         let base_path = base.path().canonicalize().unwrap();
         let path = base_path.join("lock");
@@ -1108,6 +1108,15 @@ mod tests {
         assert!(Lock::try_acquire(&path).unwrap().is_none());
         drop(first);
         assert!(Lock::try_acquire(&path).unwrap().is_some());
+    }
+    // The Android emulator's shell fixture cannot create hard links in its temp directory.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn locks_refuse_hardlinks() {
+        let base = crate::platform::test_tempdir().unwrap();
+        let base_path = base.path().canonicalize().unwrap();
+        let path = base_path.join("lock");
+        drop(Lock::try_acquire(&path).unwrap().unwrap());
         std::fs::hard_link(&path, base_path.join("alias")).unwrap();
         assert!(Lock::try_acquire(&path).is_err());
     }

@@ -24,7 +24,7 @@ run_test() {
     printf '%s\n' "$listed" | grep -Fx "$1: test"
     ./runtime-tests --exact "$1"
 }
-run_test runtime::tests::locks_remain_singletons_and_refuse_hardlinks
+run_test runtime::tests::locks_remain_singletons_after_reacquisition
 run_test runtime::tests::android_lock_drop_unlocks_even_when_a_duplicate_is_open
 
 cli() {
