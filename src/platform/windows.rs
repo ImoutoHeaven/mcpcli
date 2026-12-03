@@ -12,14 +12,15 @@ use std::process::{Child, Command};
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce,
     INHERIT_ONLY_ACE, LABEL_SECURITY_INFORMATION, NO_PROPAGATE_INHERIT_ACE, OBJECT_INHERIT_ACE,
-    OWNER_SECURITY_INFORMATION, SYSTEM_MANDATORY_LABEL_ACE,
+    OWNER_SECURITY_INFORMATION, SID, SYSTEM_MANDATORY_LABEL_ACE,
 };
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::SystemServices::{
-    SECURITY_MANDATORY_HIGH_RID, SYSTEM_MANDATORY_LABEL_ACE_TYPE,
-    SYSTEM_MANDATORY_LABEL_NO_READ_UP, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+    SECURITY_MANDATORY_HIGH_RID, SID_MAX_SUB_AUTHORITIES, SID_REVISION,
+    SYSTEM_MANDATORY_LABEL_ACE_TYPE, SYSTEM_MANDATORY_LABEL_NO_READ_UP,
+    SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
 };
 use windows_sys::Win32::System::Threading::*;
 
@@ -64,6 +65,50 @@ fn sid_text(sid: windows_sys::Win32::Security::PSID) -> io::Result<String> {
     Ok(String::from_utf16_lossy(unsafe {
         std::slice::from_raw_parts(text, length)
     }))
+}
+
+/// The ACL and its trailing entries must come from GetSecurityInfo.
+unsafe fn ace_bytes(acl: &ACL, index: u16) -> io::Result<(ACE_HEADER, &[u8])> {
+    let mut ace = std::ptr::null_mut();
+    // SAFETY: GetSecurityInfo allocated the ACL and its trailing entries.
+    if unsafe { GetAce(acl, u32::from(index), &mut ace) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let remaining = ace
+        .addr()
+        .checked_sub(std::ptr::from_ref(acl).addr())
+        .filter(|offset| *offset >= std::mem::size_of::<ACL>())
+        .and_then(|offset| usize::from(acl.AclSize).checked_sub(offset))
+        .ok_or_else(|| refuse("runtime access rule is outside its ACL"))?;
+    let header_size = std::mem::size_of::<ACE_HEADER>();
+    if remaining < header_size {
+        return Err(refuse("runtime access rule header is truncated"));
+    }
+    // SAFETY: The header fits in the ACL buffer, and GetAce returns an ACE pointer.
+    let header = unsafe { ace.cast::<ACE_HEADER>().read_unaligned() };
+    let size = usize::from(header.AceSize);
+    if size < header_size || size > remaining {
+        return Err(refuse("runtime access rule has an invalid size"));
+    }
+    // SAFETY: The ACE lies within the ACL allocation for the lifetime of acl.
+    Ok((header, unsafe {
+        std::slice::from_raw_parts(ace.cast(), size)
+    }))
+}
+
+fn ace_sid(bytes: &[u8], offset: usize) -> io::Result<&[u8]> {
+    let sid = bytes
+        .get(offset..)
+        .ok_or_else(|| refuse("runtime access rule lacks a SID"))?;
+    let sid_header_size = std::mem::offset_of!(SID, SubAuthority);
+    if sid.len() < sid_header_size
+        || u32::from(sid[0]) != SID_REVISION
+        || u32::from(sid[1]) > SID_MAX_SUB_AUTHORITIES
+        || sid.len() != sid_header_size + usize::from(sid[1]) * std::mem::size_of::<u32>()
+    {
+        return Err(refuse("runtime access rule has an invalid SID"));
+    }
+    Ok(sid)
 }
 
 fn private_windows_label(sid: &str, flags: u8, policy: u32, is_dir: bool) -> bool {
@@ -127,15 +172,11 @@ fn check_security(file: &File, private: bool) -> io::Result<()> {
     if owner.is_null() || !privileged(&sid_text(owner)?) {
         return Err(refuse("runtime object belongs to another user"));
     }
-    if dacl.is_null() {
-        return Err(refuse("runtime object has an unrestricted DACL"));
-    }
-    for index in 0..unsafe { (*dacl).AceCount } {
-        let mut ace = std::ptr::null_mut();
-        if unsafe { GetAce(dacl, u32::from(index), &mut ace) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+    let dacl = unsafe { dacl.as_ref() }
+        .ok_or_else(|| refuse("runtime object has an unrestricted DACL"))?;
+    for index in 0..dacl.AceCount {
+        // SAFETY: The security descriptor owns this ACL until check_security returns.
+        let (header, bytes) = unsafe { ace_bytes(dacl, index)? };
         // Inherit-only grants do not grant access to this ancestor. Private leaf children are checked too.
         if header.AceFlags & 0x08 != 0 && !private {
             continue;
@@ -146,8 +187,10 @@ fn check_security(file: &File, private: bool) -> io::Result<()> {
         if header.AceType != 0 {
             return Err(refuse("runtime object has an unsupported access rule"));
         }
-        let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-        let sid = sid_text(std::ptr::addr_of!(allowed.SidStart).cast_mut().cast())?;
+        let offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+        let sid = ace_sid(bytes, offset)?;
+        let sid = sid_text(sid.as_ptr().cast_mut().cast())?;
+        let mask = u32::from_ne_bytes(bytes[offset - 4..offset].try_into().unwrap());
         if privileged(&sid) || matches!(sid.as_str(), "S-1-3-0" | "S-1-3-4") {
             continue;
         }
@@ -160,25 +203,18 @@ fn check_security(file: &File, private: bool) -> io::Result<()> {
             | FILE_DELETE_CHILD
             | FILE_WRITE_DATA
             | FILE_WRITE_ATTRIBUTES;
-        if private || allowed.Mask & MUTATES_ANCESTOR != 0 {
+        if private || mask & MUTATES_ANCESTOR != 0 {
             return Err(refuse("runtime object grants access to another user"));
         }
     }
     if require_high_mic {
-        if sacl.is_null() {
-            return Err(refuse(
-                "runtime object lacks a High Mandatory Integrity Label",
-            ));
-        }
+        let sacl = unsafe { sacl.as_ref() }
+            .ok_or_else(|| refuse("runtime object lacks a High Mandatory Integrity Label"))?;
         let is_dir = file.metadata()?.is_dir();
-        let sacl_count = unsafe { (*sacl).AceCount };
         let mut has_high_label = false;
-        for index in 0..sacl_count {
-            let mut ace = std::ptr::null_mut();
-            if unsafe { GetAce(sacl, u32::from(index), &mut ace) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let header = unsafe { *ace.cast::<ACE_HEADER>() };
+        for index in 0..sacl.AceCount {
+            // SAFETY: The security descriptor owns this ACL until check_security returns.
+            let (header, bytes) = unsafe { ace_bytes(sacl, index)? };
             if header.AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE as u8 {
                 continue;
             }
@@ -187,14 +223,11 @@ fn check_security(file: &File, private: bool) -> io::Result<()> {
                     "runtime object has multiple Mandatory Integrity Labels",
                 ));
             }
-            let label = ace.cast::<SYSTEM_MANDATORY_LABEL_ACE>();
-            let (mask, sid) = unsafe {
-                (
-                    (*label).Mask,
-                    std::ptr::addr_of_mut!((*label).SidStart).cast(),
-                )
-            };
-            if !private_windows_label(&sid_text(sid)?, header.AceFlags, mask, is_dir) {
+            let offset = std::mem::offset_of!(SYSTEM_MANDATORY_LABEL_ACE, SidStart);
+            let sid = ace_sid(bytes, offset)?;
+            let sid = sid_text(sid.as_ptr().cast_mut().cast())?;
+            let mask = u32::from_ne_bytes(bytes[offset - 4..offset].try_into().unwrap());
+            if !private_windows_label(&sid, header.AceFlags, mask, is_dir) {
                 return Err(refuse(
                     "runtime object Mandatory Integrity Label does not protect it",
                 ));
@@ -208,6 +241,18 @@ fn check_security(file: &File, private: bool) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn ace_sid_requires_complete_sid_with_exact_extent() {
+    let offset = std::mem::offset_of!(SYSTEM_MANDATORY_LABEL_ACE, SidStart);
+    let mut bytes = vec![0; offset];
+    bytes.extend_from_slice(&[1, 1, 0, 0, 0, 0, 0, 16, 0, 48, 0, 0]);
+    assert_eq!(ace_sid(&bytes, offset).unwrap(), &bytes[offset..]);
+    assert!(ace_sid(&bytes[..offset + 7], offset).is_err());
+    assert!(ace_sid(&bytes[..bytes.len() - 1], offset).is_err());
+    bytes.push(0);
+    assert!(ace_sid(&bytes, offset).is_err());
 }
 
 fn open_directory(path: &Path, enumerate: bool) -> io::Result<File> {

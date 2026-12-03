@@ -742,10 +742,7 @@ mod tests {
     async fn grep_one_server_hard_deadline_caps_failing_stdio_stderr_wait() {
         let python = std::env::var("MCPCLI_TEST_PYTHON")
             .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
-        #[cfg(unix)]
-        let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-        #[cfg(windows)]
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::platform::test_tempdir().unwrap();
         let script = temp.path().join("slow_fail.py");
         std::fs::write(
             &script,

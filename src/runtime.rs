@@ -216,15 +216,34 @@ impl Paths {
             operation,
         })
     }
-    pub fn remove_socket(&self) -> Result<()> {
+    fn unlink_sockets(&self) -> Result<()> {
         for socket in [&self.socket, &self.control_socket] {
             platform::remove_endpoint(socket)?;
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "freebsd")]
+    fn fallback_leaf(&self) -> Option<&Path> {
+        self.socket
+            .parent()
+            .filter(|parent| *parent != self.directory.as_path())
+    }
+
+    pub(crate) fn prepare_sockets(&self) -> Result<()> {
         #[cfg(target_os = "freebsd")]
-        if let Some(parent) = self.socket.parent()
-            && parent != self.directory.as_path()
-        {
-            let _ = std::fs::remove_dir(parent);
+        if let Some(leaf) = self.fallback_leaf() {
+            // The previous daemon can remove this leaf before releasing the lifetime lock.
+            private_dir(leaf)?;
+        }
+        self.unlink_sockets()
+    }
+
+    pub fn remove_socket(&self) -> Result<()> {
+        self.unlink_sockets()?;
+        #[cfg(target_os = "freebsd")]
+        if let Some(leaf) = self.fallback_leaf() {
+            let _ = std::fs::remove_dir(leaf);
         }
         Ok(())
     }
@@ -1041,10 +1060,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn private_directory_refuses_links_and_weak_modes() {
-        #[cfg(unix)]
-        let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-        #[cfg(windows)]
-        let base = tempfile::tempdir().unwrap();
+        let base = crate::platform::test_tempdir().unwrap();
         let base_path = base.path().canonicalize().unwrap();
         let real = base_path.join("real");
         private_dir(&real).unwrap();
@@ -1056,10 +1072,7 @@ mod tests {
     }
     #[test]
     fn locks_remain_singletons_and_refuse_hardlinks() {
-        #[cfg(unix)]
-        let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-        #[cfg(windows)]
-        let base = tempfile::tempdir().unwrap();
+        let base = crate::platform::test_tempdir().unwrap();
         let base_path = base.path().canonicalize().unwrap();
         let path = base_path.join("lock");
         let first = Lock::try_acquire(&path).unwrap().unwrap();
@@ -1071,10 +1084,7 @@ mod tests {
     }
     #[test]
     fn namespace_isolates_config_and_session() {
-        #[cfg(unix)]
-        let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-        #[cfg(windows)]
-        let base = tempfile::tempdir().unwrap();
+        let base = crate::platform::test_tempdir().unwrap();
         let base_path = base.path().canonicalize().unwrap();
         let root = base_path.join("runtime");
         let a = Paths::with_root(base_path.join("a.json"), "a", &root).unwrap();
@@ -1085,10 +1095,7 @@ mod tests {
     }
     #[test]
     fn state_store_replaces_stale_temp_file_from_crashed_pid() {
-        #[cfg(unix)]
-        let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-        #[cfg(windows)]
-        let base = tempfile::tempdir().unwrap();
+        let base = crate::platform::test_tempdir().unwrap();
         let base_path = base.path().canonicalize().unwrap();
         let root = base_path.join("runtime");
         let paths = Paths::with_root(base_path.join("mcpcli.json"), "default", &root).unwrap();
@@ -1101,10 +1108,7 @@ mod tests {
     }
     #[test]
     fn call_request_keeps_idle_and_shared_deadlines_after_startup() {
-        #[cfg(unix)]
-        let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-        #[cfg(windows)]
-        let base = tempfile::tempdir().unwrap();
+        let base = crate::platform::test_tempdir().unwrap();
         let root = base.path().canonicalize().unwrap().join("runtime");
         let paths = Paths::with_root(root.join("config.json"), "budgets", &root).unwrap();
         for hard_ms in [None, Some(1_000), Some(5_000)] {
@@ -1143,10 +1147,7 @@ mod tests {
 
     #[tokio::test]
     async fn expired_call_admission_does_not_connect_with_hard_time_remaining() {
-        #[cfg(unix)]
-        let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-        #[cfg(windows)]
-        let base = tempfile::tempdir().unwrap();
+        let base = crate::platform::test_tempdir().unwrap();
         let root = base.path().canonicalize().unwrap().join("runtime");
         let paths = Paths::with_root(root.join("config.json"), "budgets", &root).unwrap();
         let request = paths
@@ -1179,10 +1180,7 @@ mod tests {
 
     #[tokio::test]
     async fn expired_request_never_connects_or_marks_dispatched() {
-        #[cfg(unix)]
-        let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-        #[cfg(windows)]
-        let base = tempfile::tempdir().unwrap();
+        let base = crate::platform::test_tempdir().unwrap();
         let root = base.path().canonicalize().unwrap().join("runtime");
         let paths = Paths::with_root(root.join("config.json"), "default", &root).unwrap();
         let mut request = paths
@@ -1213,10 +1211,7 @@ mod tests {
 
     #[tokio::test]
     async fn pre_write_transport_failure_is_not_outcome_unknown() {
-        #[cfg(unix)]
-        let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-        #[cfg(windows)]
-        let base = tempfile::tempdir().unwrap();
+        let base = crate::platform::test_tempdir().unwrap();
         let base_path = base.path().canonicalize().unwrap();
         let root = base_path.join("runtime");
         let paths = Paths::with_root(base_path.join("mcpcli.json"), "default", &root).unwrap();
@@ -1243,10 +1238,7 @@ mod tests {
 
     #[tokio::test]
     async fn dual_clock_max_timeout_allows_grace_window_for_final_response() {
-        #[cfg(unix)]
-        let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-        #[cfg(windows)]
-        let base = tempfile::tempdir().unwrap();
+        let base = crate::platform::test_tempdir().unwrap();
         let root = base.path().canonicalize().unwrap().join("runtime");
         let paths = Paths::with_root(root.join("config.json"), "grace", &root).unwrap();
         let mut listener = platform::local::Listener::bind(paths.socket.as_os_str()).unwrap();
@@ -1302,10 +1294,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancellable_exchange_sends_sentinel_and_preserves_cancelled_failure() {
-        #[cfg(unix)]
-        let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-        #[cfg(windows)]
-        let base = tempfile::tempdir().unwrap();
+        let base = crate::platform::test_tempdir().unwrap();
         let root = base.path().canonicalize().unwrap().join("runtime");
         let paths = Paths::with_root(root.join("config.json"), "cancel-err", &root).unwrap();
         let mut listener = platform::local::Listener::bind(paths.socket.as_os_str()).unwrap();
@@ -1378,10 +1367,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancellable_exchange_preserves_natural_completion_race() {
-        #[cfg(unix)]
-        let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-        #[cfg(windows)]
-        let base = tempfile::tempdir().unwrap();
+        let base = crate::platform::test_tempdir().unwrap();
         let root = base.path().canonicalize().unwrap().join("runtime");
         let paths = Paths::with_root(root.join("config.json"), "cancel-ok", &root).unwrap();
         let mut listener = platform::local::Listener::bind(paths.socket.as_os_str()).unwrap();
@@ -1470,10 +1456,7 @@ mod tests {
                 },
             ),
         ] {
-            #[cfg(unix)]
-            let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-            #[cfg(windows)]
-            let base = tempfile::tempdir().unwrap();
+            let base = crate::platform::test_tempdir().unwrap();
             let root = base.path().canonicalize().unwrap().join("runtime");
             let paths = Paths::with_root(root.join("config.json"), "cancel-eof", &root).unwrap();
             let mut listener = platform::local::Listener::bind(paths.socket.as_os_str()).unwrap();
@@ -1536,10 +1519,7 @@ mod tests {
                 task_id: "task-1".into(),
             },
         ] {
-            #[cfg(unix)]
-            let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-            #[cfg(windows)]
-            let base = tempfile::tempdir().unwrap();
+            let base = crate::platform::test_tempdir().unwrap();
             let root = base.path().canonicalize().unwrap().join("runtime");
             let paths = Paths::with_root(root.join("config.json"), "side-fx", &root).unwrap();
 
@@ -1587,10 +1567,7 @@ mod tests {
 
     #[test]
     fn with_root_rejects_parent_dir_before_creating_directories() {
-        #[cfg(unix)]
-        let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-        #[cfg(windows)]
-        let base = tempfile::tempdir().unwrap();
+        let base = crate::platform::test_tempdir().unwrap();
         let dotdot_root = base.path().join("missing").join("..").join("never-created");
         let cfg = base.path().join("mcpcli.json");
         assert!(Paths::with_root(cfg, "default", &dotdot_root).is_err());

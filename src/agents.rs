@@ -225,7 +225,7 @@ mod tests {
         if unsafe { libc::geteuid() } != 0 {
             return;
         }
-        let temp = TempDir::new_in(crate::platform::test_temp_dir()).unwrap();
+        let temp = crate::platform::test_tempdir().unwrap();
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o711)).unwrap();
         let guard = temp.path().join("restricted");
         fs::create_dir(&guard).unwrap();

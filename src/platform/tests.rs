@@ -4,10 +4,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
 async fn local_streams_serve_concurrent_clients_and_authenticate_peers() {
-    #[cfg(unix)]
-    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let base = tempfile::tempdir().unwrap();
+    let base = crate::platform::test_tempdir().unwrap();
     let directory = base.path().canonicalize().unwrap().join("private");
     private_dir(&directory).unwrap();
     let endpoint = endpoint(&directory, false).unwrap();
@@ -367,7 +364,7 @@ fn canonical_skill_root_pins_the_leaf_against_replacement() {
 #[test]
 fn macos_ancestor_acl_mutation_is_rejected() {
     use std::os::unix::fs::PermissionsExt;
-    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
+    let base = crate::platform::test_tempdir().unwrap();
     let parent = base.path().canonicalize().unwrap();
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
     let chmod = |rule: &str| {
@@ -631,19 +628,58 @@ Certificate:
     assert!(load_android_ca_certs_from(None, None, None, &[&empty_dir]).is_err());
 }
 
+#[test]
+fn android_ca_discovery_skips_invalid_der_before_selecting_a_source() {
+    const INVALID: &str = "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n";
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = dir.path().join("termux");
+    let primary = prefix.join("etc/tls/cert.pem");
+    std::fs::create_dir_all(primary.parent().unwrap()).unwrap();
+    let system = dir.path().join("system");
+    std::fs::create_dir(&system).unwrap();
+    let pem = include_str!("../../tests/fixtures/untrusted-test-cert.pem");
+    std::fs::write(system.join("root.0"), pem).unwrap();
+    std::fs::write(&primary, INVALID).unwrap();
+
+    assert!(load_android_ca_certs_from(Some(primary.as_os_str()), None, None, &[&system]).is_err());
+    let fallback =
+        load_android_ca_certs_from(None, None, Some(prefix.as_os_str()), &[&system]).unwrap();
+    assert_eq!(fallback.len(), 1);
+
+    std::fs::write(&primary, format!("{INVALID}{pem}{INVALID}")).unwrap();
+    let mixed = load_android_ca_certs_from(Some(primary.as_os_str()), None, None, &[]).unwrap();
+    assert_eq!(mixed.len(), 1);
+
+    install_crypto_provider();
+    for certs in [fallback, mixed] {
+        reqwest::Client::builder()
+            .tls_certs_only(certs)
+            .build()
+            .unwrap();
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn android_ancestor_policy_accepts_system_and_own_sandbox_only() {
-    use super::unix::{android_ancestor_allowed, is_android_system_ancestor};
+    use super::unix::{android_ancestor_allowed, skip_android_ancestor_error};
 
-    assert!(is_android_system_ancestor(Path::new("/data")));
-    assert!(is_android_system_ancestor(Path::new("/data/data")));
-    assert!(is_android_system_ancestor(Path::new("/data/user")));
-    assert!(is_android_system_ancestor(Path::new("/data/user/0")));
-    assert!(is_android_system_ancestor(Path::new("/data/user/10")));
-    assert!(!is_android_system_ancestor(Path::new("/data/user/0/app")));
-    assert!(!is_android_system_ancestor(Path::new("/data/user/abc")));
-    assert!(!is_android_system_ancestor(Path::new("/tmp")));
+    let eacces = io::Error::from_raw_os_error(libc::EACCES);
+    let skip = |path| skip_android_ancestor_error(Path::new(path), &eacces);
+
+    assert!(skip("/data"));
+    assert!(skip("/data/data"));
+    assert!(skip("/data/user"));
+    assert!(skip("/data/user/0"));
+    assert!(skip("/data/user/10"));
+    assert!(!skip("/data/user/0/app"));
+    assert!(!skip("/data/user/abc"));
+    assert!(!skip("/tmp"));
+
+    assert!(!skip_android_ancestor_error(
+        Path::new("/data/user/0"),
+        &io::Error::from_raw_os_error(libc::EPERM),
+    ));
 
     // root 0755 and sticky 1777 allowed; root world-writable non-sticky rejected.
     assert!(android_ancestor_allowed(0, 0, 0o755, 10200, 10200));
@@ -662,7 +698,7 @@ fn android_ancestor_policy_accepts_system_and_own_sandbox_only() {
 #[cfg(unix)]
 #[test]
 fn unix_fallback_socket_prevalidation_canonicalizes_short_base_and_avoids_orphans() {
-    let base = tempfile::tempdir_in(test_temp_dir()).unwrap();
+    let base = test_tempdir().unwrap();
     let real_short = base.path().join("real-short");
     std::fs::create_dir(&real_short).unwrap();
     let link_short = base.path().join("link-short");

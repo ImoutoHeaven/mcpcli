@@ -267,8 +267,12 @@ fn load_pem_certs_from_file(path: &Path, out: &mut Vec<reqwest::Certificate>) {
     let Ok(bytes) = std::fs::read(path) else {
         return;
     };
+    let mut roots = rustls::RootCertStore::empty();
     for der in CertificateDer::pem_slice_iter(&bytes).flatten() {
-        if let Ok(cert) = reqwest::Certificate::from_der(der.as_ref()) {
+        if let Ok(cert) = reqwest::Certificate::from_der(der.as_ref())
+            && roots.add(der).is_ok()
+        {
+            roots.roots.clear();
             out.push(cert);
         }
     }
@@ -392,12 +396,12 @@ pub(crate) fn test_http_client() -> reqwest::Client {
         .expect("test HTTP client")
 }
 
-#[cfg(all(test, unix))]
-pub(crate) fn test_temp_dir() -> PathBuf {
-    if cfg!(target_os = "android") {
-        std::env::temp_dir()
+#[cfg(test)]
+pub(crate) fn test_tempdir() -> io::Result<tempfile::TempDir> {
+    if cfg!(any(target_os = "android", windows)) {
+        tempfile::tempdir()
     } else {
-        PathBuf::from("/tmp")
+        tempfile::tempdir_in("/tmp")
     }
 }
 

@@ -683,7 +683,7 @@ pub async fn run_with_options(
     let _lifetime = Lock::acquire(&paths.daemon_lock(), START_WAIT)
         .await
         .context("cannot acquire daemon lifetime lock")?;
-    paths.remove_socket()?;
+    paths.prepare_sockets()?;
     let mut listener = Listener::bind(paths.socket.as_os_str())?;
     let mut control_listener = Listener::bind(paths.control_socket.as_os_str())?;
     for socket in [&paths.socket, &paths.control_socket] {

@@ -23,7 +23,7 @@ pub fn uid() -> u32 {
 }
 
 #[cfg(any(target_os = "android", test))]
-pub(super) fn is_android_system_ancestor(path: &Path) -> bool {
+fn is_android_system_ancestor(path: &Path) -> bool {
     let mut parts = path.components();
     if !matches!(parts.next(), Some(Component::RootDir)) {
         return false;
@@ -47,6 +47,11 @@ pub(super) fn is_android_system_ancestor(path: &Path) -> bool {
         },
         _ => false,
     }
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(super) fn skip_android_ancestor_error(path: &Path, error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EACCES) && is_android_system_ancestor(path)
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -75,27 +80,11 @@ fn check_ancestors(path: &Path) -> Result<()> {
     for ancestor in path.ancestors().skip(1) {
         #[cfg(target_os = "android")]
         let (file, meta) = {
-            let file = match open_skill_root(ancestor) {
-                Ok(file) => file,
-                Err(error)
-                    if error.kind() == io::ErrorKind::PermissionDenied
-                        && is_android_system_ancestor(ancestor) =>
-                {
-                    continue;
-                }
+            match open_skill_root(ancestor).and_then(|file| Ok((file.metadata()?, file))) {
+                Ok((meta, file)) => (file, meta),
+                Err(error) if skip_android_ancestor_error(ancestor, &error) => continue,
                 Err(error) => return Err(error.into()),
-            };
-            let meta = match file.metadata() {
-                Ok(meta) => meta,
-                Err(error)
-                    if error.kind() == io::ErrorKind::PermissionDenied
-                        && is_android_system_ancestor(ancestor) =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            };
-            (file, meta)
+            }
         };
         #[cfg(not(target_os = "android"))]
         let (file, meta) = {

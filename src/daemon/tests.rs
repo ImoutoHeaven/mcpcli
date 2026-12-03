@@ -180,10 +180,7 @@ async fn start_mock_events_http_server() -> (String, tokio::task::JoinHandle<()>
 
 #[tokio::test]
 async fn daemon_waits_for_running_probe_and_preserves_the_active_owner() {
-    #[cfg(unix)]
-    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let base = tempfile::tempdir().unwrap();
+    let base = crate::platform::test_tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
     let config_path = base_path.join("mcpcli.json");
     std::fs::write(&config_path, r#"{"servers":{}}"#).unwrap();
@@ -255,13 +252,56 @@ async fn daemon_waits_for_running_probe_and_preserves_the_active_owner() {
     assert!(State::load(&paths).unwrap().unwrap().clean_stop);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_starts_and_restarts_with_fallback_sockets() {
+    let base = crate::platform::test_tempdir().unwrap();
+    let base_path = base.path().canonicalize().unwrap();
+    let config_path = base_path.join("mcpcli.json");
+    std::fs::write(&config_path, r#"{"servers":{}}"#).unwrap();
+    let loaded = LoadedConfig::load(&config_path).unwrap();
+    let root = base_path.join("r".repeat(140));
+    let paths = Paths::with_root(loaded.path.clone(), "fallback", &root).unwrap();
+    let leaf = paths.socket.parent().unwrap();
+    assert_ne!(leaf, paths.directory);
+
+    for _ in 0..2 {
+        let mut daemon = Box::pin(run(paths.clone(), loaded.clone()));
+        let startup = async {
+            timeout(runtime::START_WAIT, async {
+                loop {
+                    let request = paths
+                        .request("", Operation::Status, Duration::from_millis(250))
+                        .unwrap();
+                    if runtime::exchange(&paths, &request)
+                        .await
+                        .is_ok_and(|(status, _)| status.result.is_some())
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        tokio::select! {
+            result = &mut daemon => panic!("daemon exited during startup: {result:?}"),
+            () = startup => {},
+        }
+        let daemon = tokio::spawn(daemon);
+        runtime::stop(&paths).await.unwrap();
+        daemon.await.unwrap().unwrap();
+        assert!(!paths.socket.exists() && !paths.control_socket.exists());
+        #[cfg(target_os = "freebsd")]
+        assert!(!leaf.exists());
+    }
+}
+
 #[tokio::test]
 async fn daemon_ipc_v4_forwards_events_list_poll_and_stream_without_blocking_server() {
     let (url, server_task) = start_mock_events_http_server().await;
-    #[cfg(unix)]
-    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let base = tempfile::tempdir().unwrap();
+    let base = crate::platform::test_tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
     let cfg_path = base_path.join("mcpcli.json");
     std::fs::write(
@@ -414,10 +454,7 @@ async fn daemon_ipc_v4_forwards_events_list_poll_and_stream_without_blocking_ser
 }
 #[tokio::test]
 async fn daemon_stream_eof_and_preclosed_requests_preserve_stderr() {
-    #[cfg(unix)]
-    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let base = tempfile::tempdir().unwrap();
+    let base = crate::platform::test_tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
     let stop = base_path.join("stop");
     let log = base_path.join("requests");
@@ -543,10 +580,7 @@ async fn daemon_stream_eof_and_preclosed_requests_preserve_stderr() {
 #[tokio::test]
 async fn queued_events_do_not_block_an_earlier_ordinary_request() {
     let (url, server_task) = start_mock_events_http_server().await;
-    #[cfg(unix)]
-    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let base = tempfile::tempdir().unwrap();
+    let base = crate::platform::test_tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
     let cfg_path = base_path.join("mcpcli.json");
     std::fs::write(
@@ -750,10 +784,7 @@ async fn http_session_404_marks_server_lost_and_cancels_stream_tokens() {
         }
     });
 
-    #[cfg(unix)]
-    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let base = tempfile::tempdir().unwrap();
+    let base = crate::platform::test_tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
     let cfg_path = base_path.join("mcpcli.json");
     std::fs::write(
@@ -840,10 +871,7 @@ async fn http_session_404_marks_server_lost_and_cancels_stream_tokens() {
 
 #[test]
 fn validate_enforces_max_timeout_ms_bounds_and_call_only() {
-    #[cfg(unix)]
-    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let base = tempfile::tempdir().unwrap();
+    let base = crate::platform::test_tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
     let cfg_path = base_path.join("mcpcli.json");
     std::fs::write(
@@ -1149,10 +1177,7 @@ async fn start_mock_progress_http_server() -> (String, tokio::task::JoinHandle<(
 #[tokio::test]
 async fn daemon_uses_one_budget_for_mcp_results_and_media_wrappers() {
     let (url, server_task) = start_mock_progress_http_server().await;
-    #[cfg(unix)]
-    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let base = tempfile::tempdir().unwrap();
+    let base = crate::platform::test_tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
     let config_path = base_path.join("mcpcli.json");
     std::fs::write(
@@ -1229,10 +1254,7 @@ async fn daemon_uses_one_budget_for_mcp_results_and_media_wrappers() {
 }
 
 async fn ready_client_cancellation_prevents_dispatch(sentinel: bool) {
-    #[cfg(unix)]
-    let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::platform::test_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let config_path = root.join("mcpcli.json");
     let log = root.join("wire.jsonl");
@@ -1391,10 +1413,7 @@ async fn dual_clock_ready_results_survive_cancel_sentinel() {
         }
     }
 
-    #[cfg(unix)]
-    let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::platform::test_tempdir().unwrap();
     let config_path = temp.path().canonicalize().unwrap().join("mcpcli.json");
     let python = std::env::var("MCPCLI_TEST_PYTHON")
         .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
@@ -1571,10 +1590,7 @@ for line in sys.stdin:
 #[tokio::test]
 async fn dual_clock_call_progress_timeout_queue_timeout_and_force_reset() {
     let (url, server_task) = start_mock_progress_http_server().await;
-    #[cfg(unix)]
-    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let base = tempfile::tempdir().unwrap();
+    let base = crate::platform::test_tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
     let cfg_path = base_path.join("mcpcli.json");
     std::fs::write(
@@ -1820,10 +1836,7 @@ fn force_reset_cancellation_survives_another_reset_finishing() {
 #[tokio::test]
 async fn force_reset_cancels_call_already_queued_behind_active_call() {
     let (url, server_task) = start_mock_progress_http_server().await;
-    #[cfg(unix)]
-    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let base = tempfile::tempdir().unwrap();
+    let base = crate::platform::test_tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
     let cfg_path = base_path.join("mcpcli.json");
     std::fs::write(
@@ -1981,10 +1994,7 @@ async fn force_reset_cancels_call_already_queued_behind_active_call() {
 
 #[test]
 fn disabled_server_reports_disabled_status_and_fails_validate() {
-    #[cfg(unix)]
-    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let base = tempfile::tempdir().unwrap();
+    let base = crate::platform::test_tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
     let cfg_path = base_path.join("mcpcli.json");
     std::fs::write(
@@ -2097,10 +2107,7 @@ async fn waiting_task_poll_and_cancel_leave_work_for_the_server_lock_holder() {
     use std::future::{Future, poll_fn};
     use std::task::Poll;
 
-    #[cfg(unix)]
-    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let base = tempfile::tempdir().unwrap();
+    let base = crate::platform::test_tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
     let cfg_path = base_path.join("mcpcli.json");
     std::fs::write(
@@ -2185,10 +2192,7 @@ fn validate_new_skills_tasks_and_multi_slot_cancel() {
     let _fr = ForceResetCancellation::begin(&slot);
     assert!(t1.is_cancelled() && t2.is_cancelled());
 
-    #[cfg(unix)]
-    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let base = tempfile::tempdir().unwrap();
+    let base = crate::platform::test_tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
     let cfg_path = base_path.join("mcpcli.json");
     std::fs::write(
@@ -2643,10 +2647,7 @@ fn grep_helpers_sorting_truncation_sanitization_and_exit_codes() {
 async fn daemon_tools_and_call_refresh_and_resources_end_to_end() {
     let python = std::env::var("MCPCLI_TEST_PYTHON")
         .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
-    #[cfg(unix)]
-    let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::platform::test_tempdir().unwrap();
     let count_file = temp.path().join("tools_list_count.txt");
     let script = temp.path().join("v7_server.py");
     std::fs::write(
@@ -2891,10 +2892,7 @@ for line in sys.stdin:
 async fn daemon_tools_grep_concurrency_margin_cancellation_and_connected_only() {
     let python = std::env::var("MCPCLI_TEST_PYTHON")
         .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
-    #[cfg(unix)]
-    let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::platform::test_tempdir().unwrap();
     let script = temp.path().join("grep_server.py");
     std::fs::write(
         &script,
@@ -3478,10 +3476,7 @@ async fn execute_snapshot_operation(
 #[tokio::test]
 async fn reload_displaced_snapshots_cannot_reset_or_reconnect() {
     let (url, server_task) = start_mock_progress_http_server().await;
-    #[cfg(unix)]
-    let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::platform::test_tempdir().unwrap();
     let config_path = temp.path().canonicalize().unwrap().join("mcpcli.json");
     let cases = [
         ("lazy", false, false),
@@ -3651,10 +3646,7 @@ async fn reload_displaced_snapshots_cannot_reset_or_reconnect() {
 #[tokio::test]
 async fn reload_cleanup_abort_keeps_displaced_snapshots_resettable() {
     let (url, server_task) = start_controllable_http_mcp_server(500, None, None, false).await;
-    #[cfg(unix)]
-    let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::platform::test_tempdir().unwrap();
     let config_path = temp.path().canonicalize().unwrap().join("mcpcli.json");
     std::fs::write(
         &config_path,
@@ -3733,10 +3725,7 @@ async fn reload_cleanup_abort_keeps_displaced_snapshots_resettable() {
 async fn reload_preserves_unchanged_and_metadata_only_replaces_modified_and_fails_closed() {
     let python = std::env::var("MCPCLI_TEST_PYTHON")
         .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
-    #[cfg(unix)]
-    let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::platform::test_tempdir().unwrap();
     let base_path = temp.path().canonicalize().unwrap();
     let script = base_path.join("whoami_server.py");
     std::fs::write(
@@ -4005,10 +3994,7 @@ for line in sys.stdin:
 #[tokio::test]
 async fn reload_removed_and_disabled_close_events_stream_with_session_lost() {
     let (url, http_task) = start_controllable_http_mcp_server(200, None, None, true).await;
-    #[cfg(unix)]
-    let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::platform::test_tempdir().unwrap();
     let base_path = temp.path().canonicalize().unwrap();
     let cfg_path = base_path.join("mcpcli.json");
     std::fs::write(
@@ -4148,10 +4134,7 @@ async fn reload_removed_and_disabled_close_events_stream_with_session_lost() {
 async fn reload_inflight_call_times_out_and_force_cancels() {
     let python = std::env::var("MCPCLI_TEST_PYTHON")
         .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
-    #[cfg(unix)]
-    let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::platform::test_tempdir().unwrap();
     let base_path = temp.path().canonicalize().unwrap();
     let marker = base_path.join("in_call.marker");
     let script = base_path.join("slow_call.py");
@@ -4317,10 +4300,7 @@ for line in sys.stdin:
 #[tokio::test]
 async fn reload_cleanup_failure_keeps_old_config_and_force_retry_succeeds_with_warnings() {
     let (url, http_task) = start_controllable_http_mcp_server(500, None, None, false).await;
-    #[cfg(unix)]
-    let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::platform::test_tempdir().unwrap();
     let base_path = temp.path().canonicalize().unwrap();
     let cfg_path = base_path.join("mcpcli.json");
     std::fs::write(
@@ -4439,10 +4419,7 @@ async fn reload_concurrent_rejected_and_client_disconnect_mid_phase2_still_commi
         false,
     )
     .await;
-    #[cfg(unix)]
-    let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::platform::test_tempdir().unwrap();
     let base_path = temp.path().canonicalize().unwrap();
     let cfg_path = base_path.join("mcpcli.json");
     std::fs::write(
@@ -4572,10 +4549,7 @@ async fn reload_concurrent_rejected_and_client_disconnect_mid_phase2_still_commi
 
 #[test]
 fn reload_rejects_mismatched_build() {
-    #[cfg(unix)]
-    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let base = tempfile::tempdir().unwrap();
+    let base = crate::platform::test_tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
     let cfg_path = base_path.join("mcpcli.json");
     std::fs::write(&cfg_path, r#"{"servers":{}}"#).unwrap();

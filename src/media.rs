@@ -1456,7 +1456,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_media_dir_follows_priority_without_socket_path_length_limit() {
-        let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
+        let base = crate::platform::test_tempdir().unwrap();
         let root = base.path().canonicalize().unwrap();
         // Long path (> 120 bytes) would fail sun_path socket creation, yet media dir succeeds.
         let deep = root.join("a".repeat(60)).join("b".repeat(60));
@@ -1487,10 +1487,7 @@ mod tests {
     }
 
     fn test_media_dir() -> (tempfile::TempDir, PathBuf) {
-        #[cfg(unix)]
-        let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-        #[cfg(windows)]
-        let base = tempfile::tempdir().unwrap();
+        let base = crate::platform::test_tempdir().unwrap();
         let media_dir = base.path().canonicalize().unwrap().join("media");
         (base, media_dir)
     }

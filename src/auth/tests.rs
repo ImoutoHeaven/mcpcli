@@ -443,10 +443,7 @@ async fn singleflight_refresh_rotates_once_and_writes_private_credentials() {
         }
     });
 
-    #[cfg(unix)]
-    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::platform::test_tempdir().unwrap();
     let cred_path = dir
         .path()
         .canonicalize()
@@ -524,10 +521,7 @@ async fn singleflight_refresh_rotates_once_and_writes_private_credentials() {
 #[tokio::test]
 async fn credential_lock_is_stable_across_store_filename_case() {
     let _env_guard = test_env_lock().lock().await;
-    #[cfg(unix)]
-    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::platform::test_tempdir().unwrap();
     let parent = dir.path().canonicalize().unwrap().join("state");
     let previous = std::env::var_os("MCPCLI_CREDENTIALS");
     // SAFETY: serialized across tests in this module via `test_env_lock`.
@@ -560,10 +554,7 @@ async fn credential_lock_is_stable_across_store_filename_case() {
 #[tokio::test]
 async fn logout_deadline_bounds_locks_and_best_effort_revocation() {
     let _env_guard = test_env_lock().lock().await;
-    #[cfg(unix)]
-    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::platform::test_tempdir().unwrap();
     let path = dir
         .path()
         .canonicalize()
@@ -661,10 +652,7 @@ async fn logout_deadline_bounds_locks_and_best_effort_revocation() {
 #[tokio::test]
 async fn logout_waits_for_refresh_then_removes_the_rotated_credential() {
     let _env_guard = test_env_lock().lock().await;
-    #[cfg(unix)]
-    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::platform::test_tempdir().unwrap();
     let credential_path = dir
         .path()
         .canonicalize()
@@ -774,10 +762,7 @@ async fn remote_server_never_contacts_loopback_during_refresh_or_logout() {
         }
     });
 
-    #[cfg(unix)]
-    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::platform::test_tempdir().unwrap();
     let cred_path = dir
         .path()
         .canonicalize()
@@ -868,10 +853,7 @@ async fn invalid_grant_refresh_clears_refresh_token_and_withholds_expired_access
         }
     });
 
-    #[cfg(unix)]
-    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::platform::test_tempdir().unwrap();
     let cred_path = dir
         .path()
         .canonicalize()
@@ -1010,7 +992,7 @@ async fn xdg_state_path_selection_is_consistent_for_reads_and_writes() {
         );
         return;
     }
-    let home_dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
+    let home_dir = crate::platform::test_tempdir().unwrap();
     let canon_home = home_dir.path().canonicalize().unwrap();
 
     let prev_creds = std::env::var_os("MCPCLI_CREDENTIALS");
@@ -1162,10 +1144,7 @@ async fn confidential_login_helper_entry() {
 async fn confidential_client_basic_and_post_across_login_refresh_and_logout() {
     use tokio::io::AsyncBufReadExt;
     let _env_guard = test_env_lock().lock().await;
-    #[cfg(unix)]
-    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::platform::test_tempdir().unwrap();
     let cred_path = dir
         .path()
         .canonicalize()
@@ -1499,10 +1478,7 @@ async fn login_conflict_rules_and_explicit_metadata_url_validation() {
 #[tokio::test]
 async fn multi_account_credentials_locks_and_status_are_isolated() {
     let _env_guard = test_env_lock().lock().await;
-    #[cfg(unix)]
-    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::platform::test_tempdir().unwrap();
     let cred_path = dir
         .path()
         .canonicalize()
@@ -1650,10 +1626,7 @@ async fn disabled_server_logout_skips_confidential_remote_revocation() {
     use std::sync::atomic::AtomicUsize;
 
     let _env_guard = test_env_lock().lock().await;
-    #[cfg(unix)]
-    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::platform::test_tempdir().unwrap();
     let cred_path = dir
         .path()
         .canonicalize()
@@ -1874,10 +1847,7 @@ async fn cimd_login_conflicts_overrides_and_as_support_gate() {
     use std::sync::atomic::AtomicUsize;
 
     let _env_guard = test_env_lock().lock().await;
-    #[cfg(unix)]
-    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::platform::test_tempdir().unwrap();
     let cred_path = dir
         .path()
         .canonicalize()
@@ -2117,10 +2087,7 @@ async fn client_credentials_login_validation_discovery_direct_and_secret_safety(
     use crate::config::OAuthGrantType;
 
     let _env_guard = test_env_lock().lock().await;
-    #[cfg(unix)]
-    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::platform::test_tempdir().unwrap();
     let cred_path = dir
         .path()
         .canonicalize()
@@ -2457,10 +2424,7 @@ async fn client_credentials_renews_granted_scopes_after_downscoping_or_cli_exten
     use crate::config::OAuthGrantType;
 
     let _env_guard = test_env_lock().lock().await;
-    #[cfg(unix)]
-    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::platform::test_tempdir().unwrap();
     let cred_path = dir
         .path()
         .canonicalize()
@@ -2595,10 +2559,7 @@ async fn client_credentials_auto_renewal_invalid_client_race_and_status() {
     use std::sync::atomic::AtomicUsize;
 
     let _env_guard = test_env_lock().lock().await;
-    #[cfg(unix)]
-    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::platform::test_tempdir().unwrap();
     let cred_path = dir
         .path()
         .canonicalize()
@@ -2867,10 +2828,7 @@ async fn f01_policy_binding_prevents_cross_endpoint_secret_leak_and_isolates_gra
     use std::sync::atomic::AtomicUsize;
 
     let _env_guard = test_env_lock().lock().await;
-    #[cfg(unix)]
-    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::platform::test_tempdir().unwrap();
     let cred_path = dir
         .path()
         .canonicalize()
@@ -3476,10 +3434,7 @@ async fn f06_cli_grant_override_and_cimd_canonical_client_id() {
     use crate::config::OAuthGrantType;
 
     let _env_guard = test_env_lock().lock().await;
-    #[cfg(unix)]
-    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::platform::test_tempdir().unwrap();
     let cred_path = dir
         .path()
         .canonicalize()
@@ -3663,10 +3618,7 @@ async fn f06_cli_grant_override_and_cimd_canonical_client_id() {
 #[tokio::test]
 async fn f08_proactive_invalidation_callback_dos_store_permissions_and_debug_redaction() {
     let _env_guard = test_env_lock().lock().await;
-    #[cfg(unix)]
-    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::platform::test_tempdir().unwrap();
     let parent_dir = dir.path().canonicalize().unwrap();
     let cred_path = parent_dir.join("state").join("credentials.json");
     let previous = std::env::var_os("MCPCLI_CREDENTIALS");
@@ -4024,10 +3976,7 @@ async fn cli_login_override_preserves_session_until_config_edit_without_leaking_
     use std::sync::atomic::AtomicUsize;
 
     let _env_guard = test_env_lock().lock().await;
-    #[cfg(unix)]
-    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
-    #[cfg(windows)]
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::platform::test_tempdir().unwrap();
     let cred_path = dir
         .path()
         .canonicalize()
