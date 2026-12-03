@@ -44,7 +44,17 @@ impl Lock {
 
     pub fn try_acquire(path: &Path) -> Result<Option<Self>> {
         let file = secure_file(path)?;
-        match file.try_lock() {
+        #[cfg(target_os = "android")]
+        let acquire = android_flock(&file, libc::LOCK_EX | libc::LOCK_NB).map_err(|error| {
+            if error.kind() == io::ErrorKind::WouldBlock {
+                std::fs::TryLockError::WouldBlock
+            } else {
+                std::fs::TryLockError::Error(error)
+            }
+        });
+        #[cfg(not(target_os = "android"))]
+        let acquire = file.try_lock();
+        match acquire {
             Ok(()) => Ok(Some(Self(file))),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
@@ -65,7 +75,26 @@ impl Lock {
 }
 impl Drop for Lock {
     fn drop(&mut self) {
+        #[cfg(target_os = "android")]
+        let _ = android_flock(&self.0, libc::LOCK_UN);
+        #[cfg(not(target_os = "android"))]
         let _ = self.0.unlock();
+    }
+}
+
+// Rust 1.92 leaves Android out of std's flock implementation.
+#[cfg(target_os = "android")]
+fn android_flock(file: &File, operation: libc::c_int) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    loop {
+        // SAFETY: the File borrow keeps the descriptor open throughout flock.
+        if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
 }
 
@@ -1082,6 +1111,19 @@ mod tests {
         std::fs::hard_link(&path, base_path.join("alias")).unwrap();
         assert!(Lock::try_acquire(&path).is_err());
     }
+    #[cfg(target_os = "android")]
+    #[test]
+    fn android_lock_drop_unlocks_even_when_a_duplicate_is_open() {
+        let base = crate::platform::test_tempdir().unwrap();
+        let path = base.path().canonicalize().unwrap().join("lock");
+        let lock = Lock::try_acquire(&path).unwrap().unwrap();
+        let duplicate = lock.file().try_clone().unwrap();
+        assert!(Lock::try_acquire(&path).unwrap().is_none());
+        drop(lock);
+        assert!(Lock::try_acquire(&path).unwrap().is_some());
+        drop(duplicate);
+    }
+
     #[test]
     fn namespace_isolates_config_and_session() {
         let base = crate::platform::test_tempdir().unwrap();
