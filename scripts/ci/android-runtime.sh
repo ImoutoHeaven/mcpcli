@@ -20,8 +20,10 @@ mkdir "$HOME" "$TMPDIR"
 chmod 0700 mcpcli runtime-tests
 printf '%s\n' '{"servers":{}}' > mcpcli.json
 
-# The stock system image has no Python. Run the rest of the Rust suite, including loopback IPC and HTTP.
+# The stock image lacks Python, and UID 2000 cannot run the two root-only setuid fixtures.
 set -- --exact --test-threads 1 \
+    --skip agents::tests::traverses_execute_only_ancestor_as_unprivileged_user \
+    --skip skills::tests::traverses_execute_only_ancestor_as_unprivileged_user \
     --skip daemon::dispatch::tests::execute_evicts_expired_tool_cache_on_server_state_access \
     --skip daemon::grep::tests::grep_one_server_hard_deadline_caps_failing_stdio_stderr_wait \
     --skip daemon::state::tests::mark_lost_clears_tool_cache_and_releases_byte_lease \

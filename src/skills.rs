@@ -536,10 +536,6 @@ pub fn verify_remote_skill_md_frontmatter(
 mod tests {
     use super::*;
     #[cfg(unix)]
-    use std::ffi::CString;
-    #[cfg(unix)]
-    use std::os::unix::ffi::OsStrExt;
-    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     #[cfg(windows)]
     fn symlink(source: impl AsRef<Path>, target: impl AsRef<Path>) -> std::io::Result<()> {
@@ -687,8 +683,12 @@ mod tests {
         symlink(temp.path(), root.join("directory-link")).unwrap();
         assert!(read(&skill, Path::new("directory-link/secret")).is_err());
         assert!(files(&skill).is_err());
-        #[cfg(unix)]
+        // The Android shell fixture cannot create FIFO nodes.
+        #[cfg(all(unix, not(target_os = "android")))]
         {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+
             let fifo = CString::new(root.join("fifo").as_os_str().as_bytes()).unwrap();
             assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
             assert!(read(&skill, Path::new("fifo")).is_err());

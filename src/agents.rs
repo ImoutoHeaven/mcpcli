@@ -114,11 +114,7 @@ fn open_regular_file(parent: &Path, file_name: &Path) -> Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use std::ffi::CString;
     use std::fs;
-    #[cfg(unix)]
-    use std::os::unix::ffi::OsStrExt;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
     #[cfg(windows)]
@@ -198,8 +194,12 @@ mod tests {
                 );
             }
         }
-        #[cfg(unix)]
+        // The Android shell fixture cannot create FIFO nodes.
+        #[cfg(all(unix, not(target_os = "android")))]
         {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+
             let fifo_path = dir.join("fifo.md");
             let fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
             assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
