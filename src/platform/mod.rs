@@ -392,9 +392,9 @@ pub(crate) fn test_http_client() -> reqwest::Client {
         .expect("test HTTP client")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn test_temp_dir() -> PathBuf {
-    if cfg!(any(target_os = "android", windows)) {
+    if cfg!(target_os = "android") {
         std::env::temp_dir()
     } else {
         PathBuf::from("/tmp")
