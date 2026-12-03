@@ -1315,8 +1315,7 @@ async fn ready_client_cancellation_prevents_dispatch(sentinel: bool) {
     if sentinel {
         frame.push(0);
     }
-    // Queue the complete request and cancellation before the daemon starts handling either.
-    let (stream, mut client) = if cfg!(windows) && !sentinel {
+    let (stream, mut client, blocking_client) = if cfg!(windows) && !sentinel {
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true);
         #[cfg(windows)]
@@ -1324,16 +1323,9 @@ async fn ready_client_cancellation_prevents_dispatch(sentinel: bool) {
             use std::os::windows::fs::OpenOptionsExt;
             options.share_mode(0);
         }
-        let mut client = options.open(&app.paths.socket).unwrap();
+        let client = options.open(&app.paths.socket).unwrap();
         let stream = listener.accept().await.unwrap();
-        assert!(
-            frame.len() < 4096,
-            "request must fit the pipe's initial read buffer"
-        );
-        std::io::Write::write_all(&mut client, &frame).unwrap();
-        // A synchronous client has no pending IOCP operation that can defer HANDLE closure.
-        drop(client);
-        (stream, None)
+        (stream, None, Some(client))
     } else {
         let mut client = crate::platform::local::connect(app.paths.socket.as_os_str())
             .await
@@ -1341,16 +1333,21 @@ async fn ready_client_cancellation_prevents_dispatch(sentinel: bool) {
         let stream = listener.accept().await.unwrap();
         client.write_all(&frame).await.unwrap();
         client.flush().await.unwrap();
-        (stream, sentinel.then_some(client))
+        (stream, sentinel.then_some(client), None)
     };
     let connections = Arc::new(Semaphore::new(1));
     let permit = connections.acquire_owned().await.unwrap();
-    timeout(
-        Duration::from_secs(5),
-        handle(stream, app.clone(), false, permit),
-    )
-    .await
-    .unwrap();
+    let handling = handle(stream, app.clone(), false, permit);
+    tokio::pin!(handling);
+    if let Some(mut client) = blocking_client {
+        // Authenticate the live pipe peer before queuing the request and EOF together.
+        assert!(futures_util::poll!(&mut handling).is_pending());
+        assert!(frame.len() < 4096, "request must fit the pipe read buffer");
+        std::io::Write::write_all(&mut client, &frame).unwrap();
+        // Closing the synchronous client cannot be deferred by pending IOCP writes.
+        drop(client);
+    }
+    timeout(Duration::from_secs(5), handling).await.unwrap();
     let failure = if let Some(client) = client.as_mut() {
         let (response, _) = ipc::read_frame_with_budget::<_, ipc::Response>(
             client,
