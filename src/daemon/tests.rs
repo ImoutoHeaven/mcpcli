@@ -181,7 +181,7 @@ async fn start_mock_events_http_server() -> (String, tokio::task::JoinHandle<()>
 #[tokio::test]
 async fn daemon_waits_for_running_probe_and_preserves_the_active_owner() {
     #[cfg(unix)]
-    let base = tempfile::tempdir_in("/tmp").unwrap();
+    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let base = tempfile::tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
@@ -259,7 +259,7 @@ async fn daemon_waits_for_running_probe_and_preserves_the_active_owner() {
 async fn daemon_ipc_v4_forwards_events_list_poll_and_stream_without_blocking_server() {
     let (url, server_task) = start_mock_events_http_server().await;
     #[cfg(unix)]
-    let base = tempfile::tempdir_in("/tmp").unwrap();
+    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let base = tempfile::tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
@@ -415,7 +415,7 @@ async fn daemon_ipc_v4_forwards_events_list_poll_and_stream_without_blocking_ser
 #[tokio::test]
 async fn daemon_stream_eof_and_preclosed_requests_preserve_stderr() {
     #[cfg(unix)]
-    let base = tempfile::tempdir_in("/tmp").unwrap();
+    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let base = tempfile::tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
@@ -544,7 +544,7 @@ async fn daemon_stream_eof_and_preclosed_requests_preserve_stderr() {
 async fn queued_events_do_not_block_an_earlier_ordinary_request() {
     let (url, server_task) = start_mock_events_http_server().await;
     #[cfg(unix)]
-    let base = tempfile::tempdir_in("/tmp").unwrap();
+    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let base = tempfile::tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
@@ -751,7 +751,7 @@ async fn http_session_404_marks_server_lost_and_cancels_stream_tokens() {
     });
 
     #[cfg(unix)]
-    let base = tempfile::tempdir_in("/tmp").unwrap();
+    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let base = tempfile::tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
@@ -841,7 +841,7 @@ async fn http_session_404_marks_server_lost_and_cancels_stream_tokens() {
 #[test]
 fn validate_enforces_max_timeout_ms_bounds_and_call_only() {
     #[cfg(unix)]
-    let base = tempfile::tempdir_in("/tmp").unwrap();
+    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let base = tempfile::tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
@@ -1150,7 +1150,7 @@ async fn start_mock_progress_http_server() -> (String, tokio::task::JoinHandle<(
 async fn daemon_uses_one_budget_for_mcp_results_and_media_wrappers() {
     let (url, server_task) = start_mock_progress_http_server().await;
     #[cfg(unix)]
-    let base = tempfile::tempdir_in("/tmp").unwrap();
+    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let base = tempfile::tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
@@ -1230,7 +1230,7 @@ async fn daemon_uses_one_budget_for_mcp_results_and_media_wrappers() {
 
 async fn ready_client_cancellation_prevents_dispatch(sentinel: bool) {
     #[cfg(unix)]
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -1392,7 +1392,7 @@ async fn dual_clock_ready_results_survive_cancel_sentinel() {
     }
 
     #[cfg(unix)]
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let temp = tempfile::tempdir().unwrap();
     let config_path = temp.path().canonicalize().unwrap().join("mcpcli.json");
@@ -1572,7 +1572,7 @@ for line in sys.stdin:
 async fn dual_clock_call_progress_timeout_queue_timeout_and_force_reset() {
     let (url, server_task) = start_mock_progress_http_server().await;
     #[cfg(unix)]
-    let base = tempfile::tempdir_in("/tmp").unwrap();
+    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let base = tempfile::tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
@@ -1821,7 +1821,7 @@ fn force_reset_cancellation_survives_another_reset_finishing() {
 async fn force_reset_cancels_call_already_queued_behind_active_call() {
     let (url, server_task) = start_mock_progress_http_server().await;
     #[cfg(unix)]
-    let base = tempfile::tempdir_in("/tmp").unwrap();
+    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let base = tempfile::tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
@@ -1982,7 +1982,7 @@ async fn force_reset_cancels_call_already_queued_behind_active_call() {
 #[test]
 fn disabled_server_reports_disabled_status_and_fails_validate() {
     #[cfg(unix)]
-    let base = tempfile::tempdir_in("/tmp").unwrap();
+    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let base = tempfile::tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
@@ -2098,7 +2098,7 @@ async fn waiting_task_poll_and_cancel_leave_work_for_the_server_lock_holder() {
     use std::task::Poll;
 
     #[cfg(unix)]
-    let base = tempfile::tempdir_in("/tmp").unwrap();
+    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let base = tempfile::tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
@@ -2186,7 +2186,7 @@ fn validate_new_skills_tasks_and_multi_slot_cancel() {
     assert!(t1.is_cancelled() && t2.is_cancelled());
 
     #[cfg(unix)]
-    let base = tempfile::tempdir_in("/tmp").unwrap();
+    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let base = tempfile::tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();
@@ -2644,7 +2644,7 @@ async fn daemon_tools_and_call_refresh_and_resources_end_to_end() {
     let python = std::env::var("MCPCLI_TEST_PYTHON")
         .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
     #[cfg(unix)]
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let temp = tempfile::tempdir().unwrap();
     let count_file = temp.path().join("tools_list_count.txt");
@@ -2892,7 +2892,7 @@ async fn daemon_tools_grep_concurrency_margin_cancellation_and_connected_only() 
     let python = std::env::var("MCPCLI_TEST_PYTHON")
         .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
     #[cfg(unix)]
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let temp = tempfile::tempdir().unwrap();
     let script = temp.path().join("grep_server.py");
@@ -3479,7 +3479,7 @@ async fn execute_snapshot_operation(
 async fn reload_displaced_snapshots_cannot_reset_or_reconnect() {
     let (url, server_task) = start_mock_progress_http_server().await;
     #[cfg(unix)]
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let temp = tempfile::tempdir().unwrap();
     let config_path = temp.path().canonicalize().unwrap().join("mcpcli.json");
@@ -3652,7 +3652,7 @@ async fn reload_displaced_snapshots_cannot_reset_or_reconnect() {
 async fn reload_cleanup_abort_keeps_displaced_snapshots_resettable() {
     let (url, server_task) = start_controllable_http_mcp_server(500, None, None, false).await;
     #[cfg(unix)]
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let temp = tempfile::tempdir().unwrap();
     let config_path = temp.path().canonicalize().unwrap().join("mcpcli.json");
@@ -3734,7 +3734,7 @@ async fn reload_preserves_unchanged_and_metadata_only_replaces_modified_and_fail
     let python = std::env::var("MCPCLI_TEST_PYTHON")
         .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
     #[cfg(unix)]
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let temp = tempfile::tempdir().unwrap();
     let base_path = temp.path().canonicalize().unwrap();
@@ -4006,7 +4006,7 @@ for line in sys.stdin:
 async fn reload_removed_and_disabled_close_events_stream_with_session_lost() {
     let (url, http_task) = start_controllable_http_mcp_server(200, None, None, true).await;
     #[cfg(unix)]
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let temp = tempfile::tempdir().unwrap();
     let base_path = temp.path().canonicalize().unwrap();
@@ -4149,7 +4149,7 @@ async fn reload_inflight_call_times_out_and_force_cancels() {
     let python = std::env::var("MCPCLI_TEST_PYTHON")
         .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
     #[cfg(unix)]
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let temp = tempfile::tempdir().unwrap();
     let base_path = temp.path().canonicalize().unwrap();
@@ -4318,7 +4318,7 @@ for line in sys.stdin:
 async fn reload_cleanup_failure_keeps_old_config_and_force_retry_succeeds_with_warnings() {
     let (url, http_task) = start_controllable_http_mcp_server(500, None, None, false).await;
     #[cfg(unix)]
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let temp = tempfile::tempdir().unwrap();
     let base_path = temp.path().canonicalize().unwrap();
@@ -4440,7 +4440,7 @@ async fn reload_concurrent_rejected_and_client_disconnect_mid_phase2_still_commi
     )
     .await;
     #[cfg(unix)]
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let temp = tempfile::tempdir().unwrap();
     let base_path = temp.path().canonicalize().unwrap();
@@ -4573,7 +4573,7 @@ async fn reload_concurrent_rejected_and_client_disconnect_mid_phase2_still_commi
 #[test]
 fn reload_rejects_mismatched_build() {
     #[cfg(unix)]
-    let base = tempfile::tempdir_in("/tmp").unwrap();
+    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let base = tempfile::tempdir().unwrap();
     let base_path = base.path().canonicalize().unwrap();

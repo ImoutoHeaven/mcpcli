@@ -46,6 +46,9 @@ pub type Client = tokio::net::UnixStream;
 /// How long a client waits between attempts on a busy pipe.
 #[cfg(windows)]
 const CONNECT_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+/// Maximum time a client waits for a busy pipe instance to become available.
+#[cfg(windows)]
+const CONNECT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A listening endpoint: the daemon's side of every connection it will accept.
 pub struct Listener {
@@ -65,7 +68,7 @@ impl Listener {
     pub fn bind(name: &OsStr) -> io::Result<Listener> {
         #[cfg(windows)]
         {
-            let attributes = SecurityAttributes::owner_only(false)?;
+            let attributes = SecurityAttributes::owner_only(false, is_elevated()?)?;
             // Only the first instance creates the name, so a second listener on a live name
             // fails instead of joining it.
             let options = server_options(true);
@@ -113,13 +116,18 @@ impl Listener {
 pub async fn connect(name: &OsStr) -> io::Result<Client> {
     #[cfg(windows)]
     {
+        use windows_sys::Win32::Storage::FileSystem::{SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT};
+        let deadline = std::time::Instant::now() + CONNECT_WAIT;
         loop {
-            match tokio::net::windows::named_pipe::ClientOptions::new().open(name) {
+            let mut options = tokio::net::windows::named_pipe::ClientOptions::new();
+            options.security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS);
+            match options.open(name) {
                 Ok(client) => return Ok(client),
                 // Every instance is serving someone else: wait for one to come free.
                 Err(error)
                     if error.raw_os_error()
-                        == Some(windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32) =>
+                        == Some(windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32)
+                        && std::time::Instant::now() < deadline =>
                 {
                     tokio::time::sleep(CONNECT_PAUSE).await;
                 }
@@ -154,13 +162,23 @@ pub(crate) struct SecurityAttributes {
     descriptor: usize,
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn owner_only_sddl(sid: &str, inherit: bool, high_integrity: bool) -> String {
+    let ace = if inherit { "OICI" } else { "" };
+    if high_integrity {
+        format!("D:P(A;{ace};GA;;;{sid})S:(ML;{ace};NWNR;;;HI)")
+    } else {
+        format!("D:P(A;{ace};GA;;;{sid})")
+    }
+}
+
 #[cfg(windows)]
 impl SecurityAttributes {
     /// The owner-only descriptor. `inherit` also applies the ACE to children, which a directory
-    /// needs and a pipe does not.
-    pub(crate) fn owner_only(inherit: bool) -> io::Result<Self> {
-        let ace = if inherit { "OICI" } else { "" };
-        let sddl = format!("D:P(A;{ace};GA;;;{})", user_sid()?);
+    /// needs and a pipe does not. `high_integrity` attaches a High Mandatory Integrity Label so
+    /// non-elevated processes of the same user cannot access elevated objects.
+    pub(crate) fn owner_only(inherit: bool, high_integrity: bool) -> io::Result<Self> {
+        let sddl = owner_only_sddl(&user_sid()?, inherit, high_integrity);
         let wide = wide(&sddl);
         let mut descriptor = std::ptr::null_mut();
         // SAFETY: `wide` is NUL-terminated, and the call writes the descriptor it allocates.
@@ -214,24 +232,144 @@ const SDDL_REVISION_1: u32 = 1;
 /// The current user's SID as `S-1-5-...`, which is what the pipe's DACL names.
 #[cfg(windows)]
 pub fn user_sid() -> io::Result<String> {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::Security::TOKEN_QUERY;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-    let mut token: HANDLE = std::ptr::null_mut();
-    // SAFETY: the call opens this process's token for query, and the handle is closed below.
-    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
-    if opened == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let sid = token_user_sid(token);
-    // SAFETY: the handle came from OpenProcessToken and is closed once.
-    unsafe { CloseHandle(token) };
-    sid
+    // SAFETY: GetCurrentProcess returns the current-process pseudo-handle.
+    with_process_token(unsafe { GetCurrentProcess() }, token_user_sid)
+}
+
+/// Reports whether the current process token is UAC-elevated.
+#[cfg(windows)]
+pub fn is_elevated() -> io::Result<bool> {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: GetCurrentProcess returns the current-process pseudo-handle.
+    with_process_token(unsafe { GetCurrentProcess() }, token_is_elevated)
 }
 
 #[cfg(windows)]
-pub(super) fn token_user_sid(token: windows_sys::Win32::Foundation::HANDLE) -> io::Result<String> {
+fn with_process_token<T>(
+    process: windows_sys::Win32::Foundation::HANDLE,
+    f: impl FnOnce(windows_sys::Win32::Foundation::HANDLE) -> io::Result<T>,
+) -> io::Result<T> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
+
+    let mut raw_token: HANDLE = std::ptr::null_mut();
+    // SAFETY: `process` is a valid process handle; the opened token handle is wrapped below.
+    let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw_token) };
+    if opened == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: OpenProcessToken succeeded and returned an owned kernel handle.
+    let token = unsafe { OwnedHandle::from_raw_handle(raw_token) };
+    f(token.as_raw_handle())
+}
+
+#[cfg(windows)]
+fn token_is_elevated(token: windows_sys::Win32::Foundation::HANDLE) -> io::Result<bool> {
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TokenElevation};
+
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut needed = 0u32;
+    // SAFETY: `elevation` is a writable TOKEN_ELEVATION matching the passed byte size.
+    let filled = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            std::ptr::addr_of_mut!(elevation).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut needed,
+        )
+    };
+    if filled == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(elevation.TokenIsElevated != 0)
+}
+
+#[cfg(windows)]
+#[derive(PartialEq, Eq)]
+pub(super) struct ProcessIdentity {
+    sid: String,
+    elevated: bool,
+}
+
+#[cfg(windows)]
+impl ProcessIdentity {
+    pub(super) fn current() -> io::Result<Self> {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        // SAFETY: GetCurrentProcess returns the current-process pseudo-handle.
+        with_process_token(unsafe { GetCurrentProcess() }, Self::from_token)
+    }
+
+    fn from_token(token: windows_sys::Win32::Foundation::HANDLE) -> io::Result<Self> {
+        Ok(Self {
+            sid: token_user_sid(token)?,
+            elevated: token_is_elevated(token)?,
+        })
+    }
+
+    pub(super) fn verify_peer(
+        &self,
+        pipe: windows_sys::Win32::Foundation::HANDLE,
+        process_id: unsafe extern "system" fn(
+            windows_sys::Win32::Foundation::HANDLE,
+            *mut u32,
+        ) -> windows_sys::core::BOOL,
+    ) -> io::Result<()> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            WaitForSingleObject,
+        };
+
+        let denied = |message: String| io::Error::new(io::ErrorKind::PermissionDenied, message);
+        let mut pid = 0;
+        // SAFETY: the caller owns a live pipe handle and pid is writable.
+        if unsafe { process_id(pipe, &mut pid) } == 0 {
+            return Err(denied(format!(
+                "cannot query pipe peer process: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: OpenProcess takes a numeric PID; the returned handle is wrapped below.
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if raw.is_null() {
+            return Err(denied(format!(
+                "cannot open pipe peer process {pid}: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: OpenProcess succeeded and returned an owned non-null kernel handle.
+        let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let peer = with_process_token(process.as_raw_handle(), Self::from_token)
+            .map_err(|error| denied(format!("cannot query pipe peer token: {error}")))?;
+        // SAFETY: process is live as a handle and was opened with PROCESS_SYNCHRONIZE.
+        if unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } != WAIT_TIMEOUT {
+            return Err(denied("cannot verify pipe peer process is running".into()));
+        }
+        if peer != *self {
+            return Err(denied(
+                "pipe peer has a different account or elevation".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn token_user_sid(token: windows_sys::Win32::Foundation::HANDLE) -> io::Result<String> {
     use windows_sys::Win32::Foundation::{HLOCAL, LocalFree};
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_USER, TokenUser};
@@ -261,16 +399,21 @@ pub(super) fn token_user_sid(token: windows_sys::Win32::Foundation::HANDLE) -> i
     // SAFETY: the call filled the buffer with a TOKEN_USER whose SID points inside it.
     let user: &TOKEN_USER = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
     let mut text: *mut u16 = std::ptr::null_mut();
-    // SAFETY: `user.User.Sid` is a valid SID, and the string it returns is freed below.
+    // SAFETY: `user.User.Sid` is a valid SID, and the string it returns is freed on drop.
     let converted = unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text) };
     if converted == 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: `text` is a NUL-terminated string the call allocated.
-    let sid = unsafe { wide_to_string(text) };
-    // SAFETY: the string came from ConvertSidToStringSidW and is freed once.
-    unsafe { LocalFree(text as HLOCAL) };
-    Ok(sid)
+    struct LocalFreeGuard(*mut u16);
+    impl Drop for LocalFreeGuard {
+        fn drop(&mut self) {
+            // SAFETY: the string came from ConvertSidToStringSidW and is freed once.
+            unsafe { LocalFree(self.0 as HLOCAL) };
+        }
+    }
+    let _guard = LocalFreeGuard(text);
+    // SAFETY: `text` is a NUL-terminated string the call allocated and `_guard` keeps it live.
+    Ok(unsafe { wide_to_string(text) })
 }
 
 #[cfg(windows)]

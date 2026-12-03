@@ -365,13 +365,14 @@ pub(super) fn resolve_store_location_readonly() -> Result<Option<PathBuf>> {
     #[cfg(windows)]
     {
         if let Some(local) = non_empty_env("LOCALAPPDATA") {
+            let app_name = platform::windows_app_dir_name()?;
             let candidate = PathBuf::from(&local)
-                .join("mcpcli")
+                .join(app_name)
                 .join("state")
                 .join("credentials.json");
             if candidate.try_exists().unwrap_or(false) {
                 let dir = PathBuf::from(local)
-                    .join("mcpcli")
+                    .join(app_name)
                     .join("state")
                     .canonicalize()?;
                 return Ok(Some(dir.join("credentials.json")));
@@ -504,7 +505,7 @@ fn prepare_store_location_writable() -> Result<StoreLocation> {
     {
         let local = non_empty_env("LOCALAPPDATA").context("LOCALAPPDATA is not set")?;
         let parent = PathBuf::from(local).canonicalize()?;
-        let app = parent.join("mcpcli");
+        let app = parent.join(platform::windows_app_dir_name()?);
         platform::private_dir(&app)?;
         let state_dir = app.canonicalize()?.join("state");
         platform::private_dir(&state_dir)?;

@@ -22,22 +22,113 @@ pub fn uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+#[cfg(any(target_os = "android", test))]
+pub(super) fn is_android_system_ancestor(path: &Path) -> bool {
+    let mut parts = path.components();
+    if !matches!(parts.next(), Some(Component::RootDir)) {
+        return false;
+    }
+    match parts.next() {
+        Some(Component::Normal(first)) if first == "data" => {}
+        _ => return false,
+    }
+    match parts.next() {
+        None => true,
+        Some(Component::Normal(second)) if second == "data" => parts.next().is_none(),
+        Some(Component::Normal(second)) if second == "user" => match parts.next() {
+            None => true,
+            Some(Component::Normal(user_id)) => {
+                let bytes = user_id.as_bytes();
+                !bytes.is_empty()
+                    && bytes.iter().all(|byte| byte.is_ascii_digit())
+                    && parts.next().is_none()
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(super) fn android_ancestor_allowed(
+    owner_uid: u32,
+    owner_gid: u32,
+    mode: u32,
+    my_uid: u32,
+    my_gid: u32,
+) -> bool {
+    let world_safe = mode & 0o002 == 0 || mode & 0o1000 != 0;
+    if !world_safe {
+        return false;
+    }
+    if owner_uid == 0 {
+        return mode & 0o022 == 0 || mode & 0o1000 != 0;
+    }
+    if owner_uid == my_uid {
+        return mode & 0o020 == 0 || owner_gid == my_gid;
+    }
+    // Android /data, /data/data, and /data/user/<n> are owned by AID_SYSTEM (1000:1000), mode 0771.
+    owner_uid == 1000 && owner_gid == 1000
+}
+
 fn check_ancestors(path: &Path) -> Result<()> {
     for ancestor in path.ancestors().skip(1) {
-        let file = open_skill_root(ancestor)?;
-        let meta = file.metadata()?;
+        #[cfg(target_os = "android")]
+        let (file, meta) = {
+            let file = match open_skill_root(ancestor) {
+                Ok(file) => file,
+                Err(error)
+                    if error.kind() == io::ErrorKind::PermissionDenied
+                        && is_android_system_ancestor(ancestor) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let meta = match file.metadata() {
+                Ok(meta) => meta,
+                Err(error)
+                    if error.kind() == io::ErrorKind::PermissionDenied
+                        && is_android_system_ancestor(ancestor) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            (file, meta)
+        };
+        #[cfg(not(target_os = "android"))]
+        let (file, meta) = {
+            let file = open_skill_root(ancestor)?;
+            let meta = file.metadata()?;
+            (file, meta)
+        };
         if !meta.is_dir() || meta.file_type().is_symlink() {
             bail!("runtime ancestor is not a real directory");
         }
-        if (meta.uid() != 0 && meta.uid() != uid())
-            || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
+        #[cfg(target_os = "android")]
         {
-            bail!("runtime ancestor has unsafe ownership or permissions");
+            let _ = file;
+            // SAFETY: getegid has no preconditions.
+            let my_gid = unsafe { libc::getegid() };
+            if !android_ancestor_allowed(meta.uid(), meta.gid(), meta.mode(), uid(), my_gid) {
+                bail!("runtime ancestor has unsafe ownership or permissions");
+            }
         }
-        #[cfg(target_os = "macos")]
-        macos_acl::check_ancestor(&file, ancestor)?;
-        #[cfg(target_os = "freebsd")]
-        freebsd_acl::check_ancestor(&file)?;
+        #[cfg(not(target_os = "android"))]
+        {
+            if (meta.uid() != 0 && meta.uid() != uid())
+                || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
+            {
+                bail!("runtime ancestor has unsafe ownership or permissions");
+            }
+            #[cfg(target_os = "macos")]
+            macos_acl::check_ancestor(&file, ancestor)?;
+            #[cfg(target_os = "freebsd")]
+            freebsd_acl::check_ancestor(&file)?;
+            #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+            let _ = file;
+        }
     }
     Ok(())
 }
@@ -125,7 +216,7 @@ fn check_private_acl(file: &File, path: &Path) -> io::Result<()> {
         let _ = path;
         freebsd_acl::check_private_acl(file)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let _ = (file, path);
         Ok(())
@@ -215,7 +306,7 @@ pub fn open_input(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const TRAVERSE: i32 = libc::O_PATH;
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
 const TRAVERSE: i32 = libc::O_SEARCH;
@@ -327,6 +418,10 @@ pub fn directory_entries(file: &File, limit: usize) -> io::Result<Vec<DirectoryE
         unsafe {
             *libc::__errno_location() = 0;
         }
+        #[cfg(target_os = "android")]
+        unsafe {
+            *libc::__errno() = 0;
+        }
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         unsafe {
             *libc::__error() = 0;
@@ -358,11 +453,15 @@ pub fn directory_entries(file: &File, limit: usize) -> io::Result<Vec<DirectoryE
         {
             return Err(io::Error::last_os_error());
         }
-        let kind = match stat.st_mode & libc::S_IFMT {
-            libc::S_IFDIR => FileKind::Directory,
-            libc::S_IFREG => FileKind::File,
-            libc::S_IFLNK => FileKind::Link,
-            _ => FileKind::Other,
+        let mode = u64::from(stat.st_mode) & u64::from(libc::S_IFMT);
+        let kind = if mode == u64::from(libc::S_IFDIR) {
+            FileKind::Directory
+        } else if mode == u64::from(libc::S_IFREG) {
+            FileKind::File
+        } else if mode == u64::from(libc::S_IFLNK) {
+            FileKind::Link
+        } else {
+            FileKind::Other
         };
         entries.push(DirectoryEntry {
             name: OsString::from_vec(name.to_bytes().to_vec()),
@@ -396,7 +495,7 @@ pub(super) fn same_file(first: &File, second: &File) -> io::Result<bool> {
 /// Put the child in its own process group and kill it if this parent exits.
 pub fn configure_child_process_group(command: &mut tokio::process::Command) {
     command.process_group(0);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let parent = std::process::id() as libc::pid_t;
         // SAFETY: only async-signal-safe libc calls run between fork and exec.

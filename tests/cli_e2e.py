@@ -1487,7 +1487,7 @@ def oauth_cli_login_refresh_diagnostics_and_logout(f):
     thread.start()
     try:
         base_url = f"http://127.0.0.1:{srv.server_port}"
-        cred_file = f.root / "isolated-creds.json"
+        cred_file = f.root / "state" / "isolated-creds.json"
         f.env["MCPCLI_CREDENTIALS"] = str(cred_file)
         f.env["MCPCLI_INLINE_HDR_TOK"] = "STATIC_INLINE_OVERRIDE"
         f.settings["servers"] = {
@@ -1742,7 +1742,7 @@ def v07_config_validate_enabled_and_server_timeout(f):
     assert not f.runtime.exists(), "disabled server rejections must stay local"
 
     # auth status and auth logout are allowed on disabled HTTP servers.
-    cred_file = f.root / "disabled-creds.json"
+    cred_file = f.root / "state" / "disabled-creds.json"
     f.env["MCPCLI_CREDENTIALS"] = str(cred_file)
     assert f.value("auth", "status", "disabled_http", timeout=None)["authenticated"] is False
     logout_res = f.value("auth", "logout", "disabled_http", timeout=None)
@@ -1879,7 +1879,7 @@ def v07_auth_login_flags_and_conflicts(f):
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         base_url = f"http://127.0.0.1:{srv.server_port}"
-        cred_file = f.root / "v07-auth-creds.json"
+        cred_file = f.root / "state" / "v07-auth-creds.json"
         f.env["MCPCLI_CREDENTIALS"] = str(cred_file)
         f.settings["servers"] = {
             "dcr_srv": {"transport": "http", "url": f"{base_url}/mcp"},
@@ -2387,7 +2387,7 @@ def v09_oauth_cimd_and_client_credentials(f):
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         base_url = f"http://127.0.0.1:{srv.server_port}"
-        cred_file = f.root / "v09-auth-creds.json"
+        cred_file = f.root / "state" / "v09-auth-creds.json"
         f.env["MCPCLI_CREDENTIALS"] = str(cred_file)
         cimd_url = "https://client.example/meta.json"
         f.settings["servers"] = {

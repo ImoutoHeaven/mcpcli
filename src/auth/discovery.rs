@@ -166,8 +166,8 @@ pub(super) fn build_oauth_http_client(
     allow_loopback: bool,
     connect_timeout: Duration,
 ) -> Result<reqwest::Client> {
-    let builder = || {
-        let mut b = reqwest::Client::builder()
+    crate::platform::build_http_client(target_url, allow_loopback, |builder| {
+        let mut b = builder
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .connect_timeout(connect_timeout);
@@ -175,18 +175,8 @@ pub(super) fn build_oauth_http_client(
             b = b.dns_resolver(Arc::new(PublicOnlyDnsResolver));
         }
         b
-    };
-    builder()
-        .build()
-        .or_else(|error| {
-            if allow_loopback && reqwest::Url::parse(target_url).is_ok_and(|u| u.scheme() == "http")
-            {
-                builder().tls_certs_only(std::iter::empty()).build()
-            } else {
-                Err(error)
-            }
-        })
-        .map_err(|_| anyhow::anyhow!("cannot create HTTP client; check the system CA certificates"))
+    })
+    .map_err(|_| anyhow::anyhow!("cannot create HTTP client; check the system CA certificates"))
 }
 
 pub(super) async fn read_bounded_json(mut response: reqwest::Response) -> Result<Value> {

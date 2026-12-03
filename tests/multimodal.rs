@@ -34,9 +34,9 @@ fn python() -> String {
 }
 
 fn temp_dir() -> tempfile::TempDir {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android")))]
     return tempfile::tempdir_in("/tmp").unwrap();
-    #[cfg(windows)]
+    #[cfg(any(target_os = "android", windows))]
     tempfile::tempdir().unwrap()
 }
 

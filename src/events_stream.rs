@@ -1762,7 +1762,7 @@ mod tests {
 
         let mut cfg = base_config(Some(store.clone()));
         cfg.once = true;
-        cfg.callback_argv = Some(vec!["/bin/sh".into(), "-c".into(), script]);
+        cfg.callback_argv = Some(vec![crate::platform::TEST_SH.into(), "-c".into(), script]);
         run_stream(
             &mut transport,
             &cfg,

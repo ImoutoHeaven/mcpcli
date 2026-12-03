@@ -1384,9 +1384,9 @@ async fn direct_daemon_ipc_rejects_bad_json_null_schema_and_skills_traversal_wit
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android")))]
     let temp = tempfile::tempdir_in("/tmp").unwrap();
-    #[cfg(windows)]
+    #[cfg(any(target_os = "android", windows))]
     let temp = tempfile::tempdir().unwrap();
     let marker = temp.path().join("spawned.marker");
     let script = temp.path().join("sentinel_server.py");

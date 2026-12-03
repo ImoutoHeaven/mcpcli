@@ -31,12 +31,12 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn make_temp_env(name: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android")))]
     let dir = tempfile::Builder::new()
         .prefix(&format!("mcpcli-{name}-"))
         .tempdir_in("/tmp")
         .unwrap();
-    #[cfg(windows)]
+    #[cfg(any(target_os = "android", windows))]
     let dir = tempfile::Builder::new()
         .prefix(&format!("mcpcli-{name}-"))
         .tempdir()
@@ -1511,7 +1511,7 @@ async fn sigint_oneshot_and_daemon_tasks_and_sync_immediate_exit() {
         let mut checks = tokio::time::interval(Duration::from_millis(10));
         loop {
             let ready = state.tools_list_calls.load(Ordering::SeqCst) > lists_before;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             let ready = ready
                 && std::fs::read_to_string(format!("/proc/{}/status", child.id()))
                     .ok()

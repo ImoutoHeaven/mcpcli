@@ -673,7 +673,7 @@ mod http_tests {
         }))
         .unwrap();
         let mut http = BoundedHttp {
-            client: reqwest::Client::new(),
+            client: crate::platform::test_http_client(),
             auth_manager: None,
             cleanup: CleanupState::default(),
             ingress: Ingress::default(),
@@ -796,7 +796,7 @@ mod http_tests {
                 .unwrap();
         });
         let budget = ByteBudget::new(128);
-        let client = reqwest::Client::new();
+        let client = crate::platform::test_http_client();
         let http = BoundedHttp {
             client: client.clone(),
             auth_manager: None,

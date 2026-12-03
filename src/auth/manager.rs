@@ -576,6 +576,24 @@ impl HttpAuthManager {
 }
 
 fn try_open_browser(url: &str) {
+    #[cfg(target_os = "android")]
+    {
+        let mut cmd = Command::new("termux-open-url");
+        cmd.arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match cmd.spawn() {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return,
+        }
+    }
     #[cfg(target_os = "macos")]
     let mut cmd = {
         let mut c = Command::new("open");

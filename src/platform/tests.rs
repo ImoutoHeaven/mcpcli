@@ -5,7 +5,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[tokio::test]
 async fn local_streams_serve_concurrent_clients_and_authenticate_peers() {
     #[cfg(unix)]
-    let base = tempfile::tempdir_in("/tmp").unwrap();
+    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let base = tempfile::tempdir().unwrap();
     let directory = base.path().canonicalize().unwrap().join("private");
@@ -367,7 +367,7 @@ fn canonical_skill_root_pins_the_leaf_against_replacement() {
 #[test]
 fn macos_ancestor_acl_mutation_is_rejected() {
     use std::os::unix::fs::PermissionsExt;
-    let base = tempfile::tempdir_in("/tmp").unwrap();
+    let base = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     let parent = base.path().canonicalize().unwrap();
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
     let chmod = |rule: &str| {
@@ -548,5 +548,190 @@ fn default_runtime_parent_accepts_private_user_files() {
         "Windows native temp: {}; local app data: {}",
         std::env::temp_dir().display(),
         profile.display()
+    );
+}
+
+#[test]
+fn android_ca_discovery_priority_and_fail_closed_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let pem = include_str!("../../tests/fixtures/untrusted-test-cert.pem");
+    let pem_with_metadata = format!(
+        "{pem}
+Certificate:
+    Data:
+        Version: 3
+"
+    );
+
+    let prefix = dir.path().join("prefix");
+    let prefix_cert = prefix.join("etc/tls/cert.pem");
+    std::fs::create_dir_all(prefix_cert.parent().unwrap()).unwrap();
+    std::fs::write(&prefix_cert, pem).unwrap();
+
+    let apex = dir.path().join("apex");
+    let system = dir.path().join("system");
+    std::fs::create_dir_all(&apex).unwrap();
+    std::fs::create_dir_all(&system).unwrap();
+    std::fs::write(apex.join("00000001.0"), &pem_with_metadata).unwrap();
+    std::fs::write(apex.join("corrupt.0"), "not a pem").unwrap();
+    std::fs::write(system.join("00000002.0"), &pem_with_metadata).unwrap();
+
+    // 1. Authoritative SSL_CERT_FILE fails closed even when Termux/Android stores have certs.
+    let missing_file = dir.path().join("missing.pem");
+    assert!(
+        load_android_ca_certs_from(
+            Some(missing_file.as_os_str()),
+            None,
+            Some(prefix.as_os_str()),
+            &[&apex, &system],
+        )
+        .is_err()
+    );
+
+    // 2. Authoritative SSL_CERT_DIR fails closed when empty.
+    let empty_dir = dir.path().join("empty");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    assert!(
+        load_android_ca_certs_from(
+            None,
+            Some(empty_dir.as_os_str()),
+            Some(prefix.as_os_str()),
+            &[&apex, &system],
+        )
+        .is_err()
+    );
+
+    // 3. Valid SSL_CERT_FILE succeeds.
+    assert_eq!(
+        load_android_ca_certs_from(Some(prefix_cert.as_os_str()), None, None, &[])
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 4. Default discovery prefers $PREFIX/etc/tls/cert.pem, then apex (skipping corrupt entries), then system.
+    assert_eq!(
+        load_android_ca_certs_from(None, None, Some(prefix.as_os_str()), &[&apex, &system])
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        load_android_ca_certs_from(None, None, None, &[&apex, &system])
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        load_android_ca_certs_from(None, None, None, &[&empty_dir, &system])
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(load_android_ca_certs_from(None, None, None, &[&empty_dir]).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn android_ancestor_policy_accepts_system_and_own_sandbox_only() {
+    use super::unix::{android_ancestor_allowed, is_android_system_ancestor};
+
+    assert!(is_android_system_ancestor(Path::new("/data")));
+    assert!(is_android_system_ancestor(Path::new("/data/data")));
+    assert!(is_android_system_ancestor(Path::new("/data/user")));
+    assert!(is_android_system_ancestor(Path::new("/data/user/0")));
+    assert!(is_android_system_ancestor(Path::new("/data/user/10")));
+    assert!(!is_android_system_ancestor(Path::new("/data/user/0/app")));
+    assert!(!is_android_system_ancestor(Path::new("/data/user/abc")));
+    assert!(!is_android_system_ancestor(Path::new("/tmp")));
+
+    // root 0755 and sticky 1777 allowed; root world-writable non-sticky rejected.
+    assert!(android_ancestor_allowed(0, 0, 0o755, 10200, 10200));
+    assert!(android_ancestor_allowed(0, 0, 0o1777, 10200, 10200));
+    assert!(!android_ancestor_allowed(0, 0, 0o777, 10200, 10200));
+    // AID_SYSTEM (1000:1000) 0771 allowed; world-writable non-sticky rejected.
+    assert!(android_ancestor_allowed(1000, 1000, 0o771, 10200, 10200));
+    assert!(!android_ancestor_allowed(1000, 1000, 0o777, 10200, 10200));
+    // Own app UID 0770 with matching GID allowed; mismatched group-writable GID rejected.
+    assert!(android_ancestor_allowed(10200, 10200, 0o770, 10200, 10200));
+    assert!(!android_ancestor_allowed(10200, 10201, 0o770, 10200, 10200));
+    // Third-party UID always rejected.
+    assert!(!android_ancestor_allowed(10201, 10201, 0o700, 10200, 10200));
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_fallback_socket_prevalidation_canonicalizes_short_base_and_avoids_orphans() {
+    let base = tempfile::tempdir_in(test_temp_dir()).unwrap();
+    let real_short = base.path().join("real-short");
+    std::fs::create_dir(&real_short).unwrap();
+    let link_short = base.path().join("link-short");
+    std::os::unix::fs::symlink(&real_short, &link_short).unwrap();
+
+    let deep_root = base.path().join("a".repeat(80));
+    let endpoints = resolve_runtime_endpoints_with_limit(
+        &deep_root,
+        "0123456789abcdef01234567",
+        &link_short,
+        104,
+    )
+    .unwrap();
+    assert!(!endpoints.fallback_dirs.is_empty());
+    assert!(
+        endpoints
+            .socket
+            .starts_with(real_short.canonicalize().unwrap())
+    );
+    assert!(
+        endpoints
+            .control_socket
+            .starts_with(real_short.canonicalize().unwrap())
+    );
+
+    // Overlong even after fallback must fail cleanly without creating any directories.
+    let tiny_limit_err = resolve_runtime_endpoints_with_limit(
+        &deep_root,
+        "0123456789abcdef01234567",
+        &link_short,
+        10,
+    );
+    assert!(tiny_limit_err.is_err());
+
+    // Fallback directory list stays empty when direct path fits.
+    let short_root = base.path().join("r");
+    let direct = resolve_runtime_endpoints_with_limit(
+        &short_root,
+        "0123456789abcdef01234567",
+        &link_short,
+        256,
+    )
+    .unwrap();
+    assert!(direct.fallback_dirs.is_empty());
+}
+
+#[test]
+fn windows_elevation_naming_and_sddl_helpers() {
+    assert_eq!(windows_app_dir_name_for(false), "mcpcli");
+    assert_eq!(windows_app_dir_name_for(true), "mcpcli-elevated");
+
+    let dir = Path::new(r"C:\Users\alice\AppData\Local\mcpcli\ns");
+    let normal = windows_endpoint_for("S-1-5-21-1", dir, false, false);
+    let elevated = windows_endpoint_for("S-1-5-21-1", dir, false, true);
+    assert_ne!(normal, elevated);
+    assert!(elevated.to_string_lossy().contains("-e-data"));
+    assert!(normal.to_string_lossy().ends_with("-data"));
+    assert!(!normal.to_string_lossy().contains("-e-data"));
+
+    assert_eq!(
+        local::owner_only_sddl("S-1-5-21-1", true, false),
+        "D:P(A;OICI;GA;;;S-1-5-21-1)"
+    );
+    assert_eq!(
+        local::owner_only_sddl("S-1-5-21-1", true, true),
+        "D:P(A;OICI;GA;;;S-1-5-21-1)S:(ML;OICI;NWNR;;;HI)"
+    );
+    assert_eq!(
+        local::owner_only_sddl("S-1-5-21-1", false, true),
+        "D:P(A;;GA;;;S-1-5-21-1)S:(ML;;NWNR;;;HI)"
     );
 }

@@ -9,13 +9,18 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, GetAce, OWNER_SECURITY_INFORMATION,
-    TOKEN_QUERY,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce,
+    INHERIT_ONLY_ACE, LABEL_SECURITY_INFORMATION, NO_PROPAGATE_INHERIT_ACE, OBJECT_INHERIT_ACE,
+    OWNER_SECURITY_INFORMATION, SYSTEM_MANDATORY_LABEL_ACE,
 };
 use windows_sys::Win32::Storage::FileSystem::*;
+use windows_sys::Win32::System::SystemServices::{
+    SECURITY_MANDATORY_HIGH_RID, SYSTEM_MANDATORY_LABEL_ACE_TYPE,
+    SYSTEM_MANDATORY_LABEL_NO_READ_UP, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+};
 use windows_sys::Win32::System::Threading::*;
 
 fn wide(path: &OsStr) -> io::Result<Vec<u16>> {
@@ -61,20 +66,47 @@ fn sid_text(sid: windows_sys::Win32::Security::PSID) -> io::Result<String> {
     }))
 }
 
+fn private_windows_label(sid: &str, flags: u8, policy: u32, is_dir: bool) -> bool {
+    let required = SYSTEM_MANDATORY_LABEL_NO_READ_UP | SYSTEM_MANDATORY_LABEL_NO_WRITE_UP;
+    let flags_ok = if is_dir {
+        let inherited = (CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE) as u8;
+        let ineffective = (INHERIT_ONLY_ACE | NO_PROPAGATE_INHERIT_ACE) as u8;
+        flags & inherited == inherited && flags & ineffective == 0
+    } else {
+        flags & (INHERIT_ONLY_ACE as u8) == 0
+    };
+    flags_ok
+        && policy & required == required
+        && sid
+            .strip_prefix("S-1-16-")
+            .and_then(|value| value.parse::<u32>().ok())
+            .is_some_and(|rid| rid >= SECURITY_MANDATORY_HIGH_RID as u32)
+}
+
 /// Validate the opened object, including grants invisible to Rust's readonly permission flag.
 fn check_security(file: &File, private: bool) -> io::Result<()> {
+    let require_high_mic = private && local::is_elevated()?;
+    let mut info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    if require_high_mic {
+        info |= LABEL_SECURITY_INFORMATION;
+    }
     let mut owner = std::ptr::null_mut();
     let mut dacl = std::ptr::null_mut();
+    let mut sacl = std::ptr::null_mut();
     let mut descriptor = std::ptr::null_mut();
     let status = unsafe {
         GetSecurityInfo(
             file.as_raw_handle(),
             SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            info,
             &mut owner,
             std::ptr::null_mut(),
             &mut dacl,
-            std::ptr::null_mut(),
+            if require_high_mic {
+                &mut sacl
+            } else {
+                std::ptr::null_mut()
+            },
             &mut descriptor,
         )
     };
@@ -130,6 +162,49 @@ fn check_security(file: &File, private: bool) -> io::Result<()> {
             | FILE_WRITE_ATTRIBUTES;
         if private || allowed.Mask & MUTATES_ANCESTOR != 0 {
             return Err(refuse("runtime object grants access to another user"));
+        }
+    }
+    if require_high_mic {
+        if sacl.is_null() {
+            return Err(refuse(
+                "runtime object lacks a High Mandatory Integrity Label",
+            ));
+        }
+        let is_dir = file.metadata()?.is_dir();
+        let sacl_count = unsafe { (*sacl).AceCount };
+        let mut has_high_label = false;
+        for index in 0..sacl_count {
+            let mut ace = std::ptr::null_mut();
+            if unsafe { GetAce(sacl, u32::from(index), &mut ace) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let header = unsafe { *ace.cast::<ACE_HEADER>() };
+            if header.AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE as u8 {
+                continue;
+            }
+            if has_high_label {
+                return Err(refuse(
+                    "runtime object has multiple Mandatory Integrity Labels",
+                ));
+            }
+            let label = ace.cast::<SYSTEM_MANDATORY_LABEL_ACE>();
+            let (mask, sid) = unsafe {
+                (
+                    (*label).Mask,
+                    std::ptr::addr_of_mut!((*label).SidStart).cast(),
+                )
+            };
+            if !private_windows_label(&sid_text(sid)?, header.AceFlags, mask, is_dir) {
+                return Err(refuse(
+                    "runtime object Mandatory Integrity Label does not protect it",
+                ));
+            }
+            has_high_label = true;
+        }
+        if !has_high_label {
+            return Err(refuse(
+                "runtime object lacks a High Mandatory Integrity Label",
+            ));
         }
     }
     Ok(())
@@ -194,7 +269,7 @@ pub(super) fn private_dir_with(
         .last()
         .context("runtime path must have an opened parent")?;
     before_create(path, parent)?;
-    let attributes = SecurityAttributes::owner_only(true)?;
+    let attributes = SecurityAttributes::owner_only(true, local::is_elevated()?)?;
     let file = open_relative(parent, name, true, false, Some(&attributes))?;
     check_security(&file, true).with_context(|| format!("unsafe runtime directory {path:?}"))?;
     // Revalidate the public path while its new private leaf and every ancestor remain pinned.
@@ -223,7 +298,7 @@ fn validate_private_file(file: &File) -> io::Result<()> {
 }
 
 fn create_file(path: &Path, disposition: u32) -> io::Result<File> {
-    let attributes = SecurityAttributes::owner_only(false)?;
+    let attributes = SecurityAttributes::owner_only(false, local::is_elevated()?)?;
     let name = wide(path.as_os_str())?;
     let handle = attributes.with_raw(|raw| unsafe {
         CreateFileW(
@@ -379,32 +454,16 @@ pub fn secure_endpoint(_path: &Path) -> io::Result<()> {
 pub fn validate_endpoint(_path: &Path) -> Result<()> {
     Ok(())
 }
-pub fn validate_client(_stream: &local::Conn) -> io::Result<()> {
-    Ok(())
+pub fn validate_client(stream: &local::Conn) -> io::Result<()> {
+    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+    local::ProcessIdentity::current()?
+        .verify_peer(stream.as_raw_handle(), GetNamedPipeClientProcessId)
 }
 
 pub fn validate_server(stream: &local::Client) -> io::Result<()> {
     use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
-    let mut pid = 0;
-    if unsafe { GetNamedPipeServerProcessId(stream.as_raw_handle(), &mut pid) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if process.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    let mut token: HANDLE = std::ptr::null_mut();
-    let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) };
-    unsafe { CloseHandle(process) };
-    if opened == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let sid = local::token_user_sid(token);
-    unsafe { CloseHandle(token) };
-    if sid? != local::user_sid()? {
-        return Err(refuse("daemon peer belongs to another user"));
-    }
-    Ok(())
+    local::ProcessIdentity::current()?
+        .verify_peer(stream.as_raw_handle(), GetNamedPipeServerProcessId)
 }
 
 pub fn open_input(path: &Path) -> io::Result<File> {

@@ -1180,7 +1180,7 @@ mod tests {
         let python = std::env::var("MCPCLI_TEST_PYTHON")
             .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
         #[cfg(unix)]
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
         #[cfg(windows)]
         let temp = tempfile::tempdir().unwrap();
         let script = temp.path().join("evict_on_execute.py");
@@ -1315,7 +1315,7 @@ for line in sys.stdin:
     #[test]
     fn validate_rejects_grep_bounds_invalid_expected_schema_and_skills_traversal() {
         #[cfg(unix)]
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
         #[cfg(windows)]
         let temp = tempfile::tempdir().unwrap();
         let cfg_path = temp.path().join("mcpcli.json");

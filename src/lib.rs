@@ -1,10 +1,11 @@
 #[cfg(not(any(
     target_os = "linux",
+    target_os = "android",
     target_os = "macos",
     target_os = "freebsd",
     windows
 )))]
-compile_error!("mcpcli supports Linux, FreeBSD, macOS and Windows");
+compile_error!("mcpcli supports Linux, Android, FreeBSD, macOS and Windows");
 
 pub mod agents;
 pub mod auth;

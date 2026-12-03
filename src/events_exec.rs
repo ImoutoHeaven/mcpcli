@@ -898,7 +898,11 @@ mod tests {
 
     #[cfg(unix)]
     fn sh(script: &str) -> Vec<String> {
-        vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()]
+        vec![
+            crate::platform::TEST_SH.to_owned(),
+            "-c".to_owned(),
+            script.to_owned(),
+        ]
     }
 
     #[test]

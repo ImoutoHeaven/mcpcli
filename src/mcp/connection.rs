@@ -251,29 +251,18 @@ impl McpConnection {
                         value.set_sensitive(true);
                         parsed_headers.insert(name, value);
                     }
-                    let builder = || {
-                        reqwest::Client::builder()
+                    let client = crate::platform::build_http_client(url, true, |builder| {
+                        builder
                             .redirect(reqwest::redirect::Policy::none())
                             .retry(reqwest::retry::never())
                             .connect_timeout(MAX_CONNECT)
-                    };
-                    let client = builder()
-                        .build()
-                        .or_else(|error| {
-                            if reqwest::Url::parse(url).is_ok_and(|url| url.scheme() == "http") {
-                                // Minimal systems may have no CA store. Plain HTTP needs none;
-                                // an empty trust store still rejects any TLS connection or proxy.
-                                builder().tls_certs_only(std::iter::empty()).build()
-                            } else {
-                                Err(error)
-                            }
-                        })
-                        .map_err(|_| {
-                            failure(
-                                FailureKind::Transport,
-                                "Cannot create HTTP client; check the system CA certificates",
-                            )
-                        })?;
+                    })
+                    .map_err(|_| {
+                        failure(
+                            FailureKind::Transport,
+                            "Cannot create HTTP client; check the system CA certificates",
+                        )
+                    })?;
                     let has_static_auth = parsed_headers.contains_key(&http::header::AUTHORIZATION);
                     let auth_manager = if has_static_auth {
                         None

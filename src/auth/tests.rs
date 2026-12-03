@@ -388,7 +388,7 @@ async fn refresh_deadline_includes_token_response_body() {
             scopes: vec![],
         };
         manager
-            .exchange_refresh_token(&reqwest::Client::new(), &credential)
+            .exchange_refresh_token(&crate::platform::test_http_client(), &credential)
             .await
     });
     timeout(Duration::from_secs(5), received_headers)
@@ -444,10 +444,16 @@ async fn singleflight_refresh_rotates_once_and_writes_private_credentials() {
     });
 
     #[cfg(unix)]
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let dir = tempfile::tempdir().unwrap();
-    let cred_path = dir.path().canonicalize().unwrap().join("credentials.json");
+    let cred_path = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("state")
+        .join("credentials.json");
+    platform::private_dir(cred_path.parent().unwrap()).unwrap();
     let initial = CredentialsStoreFile {
         version: 1,
         resources: BTreeMap::from([(
@@ -519,10 +525,10 @@ async fn singleflight_refresh_rotates_once_and_writes_private_credentials() {
 async fn credential_lock_is_stable_across_store_filename_case() {
     let _env_guard = test_env_lock().lock().await;
     #[cfg(unix)]
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let dir = tempfile::tempdir().unwrap();
-    let parent = dir.path().canonicalize().unwrap();
+    let parent = dir.path().canonicalize().unwrap().join("state");
     let previous = std::env::var_os("MCPCLI_CREDENTIALS");
     // SAFETY: serialized across tests in this module via `test_env_lock`.
     unsafe { std::env::set_var("MCPCLI_CREDENTIALS", parent.join("Credentials.json")) };
@@ -555,10 +561,15 @@ async fn credential_lock_is_stable_across_store_filename_case() {
 async fn logout_deadline_bounds_locks_and_best_effort_revocation() {
     let _env_guard = test_env_lock().lock().await;
     #[cfg(unix)]
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().canonicalize().unwrap().join("credentials.json");
+    let path = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("state")
+        .join("credentials.json");
     let previous = std::env::var_os("MCPCLI_CREDENTIALS");
     // SAFETY: serialized across tests in this module via `test_env_lock`.
     unsafe { std::env::set_var("MCPCLI_CREDENTIALS", &path) };
@@ -651,10 +662,15 @@ async fn logout_deadline_bounds_locks_and_best_effort_revocation() {
 async fn logout_waits_for_refresh_then_removes_the_rotated_credential() {
     let _env_guard = test_env_lock().lock().await;
     #[cfg(unix)]
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let dir = tempfile::tempdir().unwrap();
-    let credential_path = dir.path().canonicalize().unwrap().join("credentials.json");
+    let credential_path = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("state")
+        .join("credentials.json");
     let previous = std::env::var_os("MCPCLI_CREDENTIALS");
     // SAFETY: serialized across tests in this module via `test_env_lock`.
     unsafe { std::env::set_var("MCPCLI_CREDENTIALS", &credential_path) };
@@ -701,7 +717,7 @@ async fn logout_waits_for_refresh_then_removes_the_rotated_credential() {
     let refresh = tokio::spawn(async move {
         HttpAuthManager::for_server(resource, None)
             .unwrap()
-            .prepare_token(&reqwest::Client::new())
+            .prepare_token(&crate::platform::test_http_client())
             .await
     });
     timeout(Duration::from_secs(5), request_received)
@@ -759,10 +775,16 @@ async fn remote_server_never_contacts_loopback_during_refresh_or_logout() {
     });
 
     #[cfg(unix)]
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let dir = tempfile::tempdir().unwrap();
-    let cred_path = dir.path().canonicalize().unwrap().join("credentials.json");
+    let cred_path = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("state")
+        .join("credentials.json");
+    platform::private_dir(cred_path.parent().unwrap()).unwrap();
     let initial = CredentialsStoreFile {
         version: 1,
         resources: BTreeMap::from([(
@@ -794,7 +816,7 @@ async fn remote_server_never_contacts_loopback_during_refresh_or_logout() {
     }
 
     let mgr = HttpAuthManager::for_server("https://remote.example/mcp", None).unwrap();
-    let fallback = reqwest::Client::new();
+    let fallback = crate::platform::test_http_client();
     assert_eq!(mgr.prepare_token(&fallback).await, (None, false));
     assert_eq!(
         mgr.refresh_after_401(&fallback, Some("stale_at")).await,
@@ -847,10 +869,16 @@ async fn invalid_grant_refresh_clears_refresh_token_and_withholds_expired_access
     });
 
     #[cfg(unix)]
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let dir = tempfile::tempdir().unwrap();
-    let cred_path = dir.path().canonicalize().unwrap().join("credentials.json");
+    let cred_path = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("state")
+        .join("credentials.json");
+    platform::private_dir(cred_path.parent().unwrap()).unwrap();
     let resource_url = "http://127.0.0.1:7778/mcp";
     let initial = CredentialsStoreFile {
         version: 1,
@@ -982,7 +1010,7 @@ async fn xdg_state_path_selection_is_consistent_for_reads_and_writes() {
         );
         return;
     }
-    let home_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let home_dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     let canon_home = home_dir.path().canonicalize().unwrap();
 
     let prev_creds = std::env::var_os("MCPCLI_CREDENTIALS");
@@ -1135,10 +1163,15 @@ async fn confidential_client_basic_and_post_across_login_refresh_and_logout() {
     use tokio::io::AsyncBufReadExt;
     let _env_guard = test_env_lock().lock().await;
     #[cfg(unix)]
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let dir = tempfile::tempdir().unwrap();
-    let cred_path = dir.path().canonicalize().unwrap().join("credentials.json");
+    let cred_path = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("state")
+        .join("credentials.json");
     let previous = std::env::var_os("MCPCLI_CREDENTIALS");
     // SAFETY: serialized across tests in this module via `test_env_lock`.
     unsafe { std::env::set_var("MCPCLI_CREDENTIALS", &cred_path) };
@@ -1467,10 +1500,15 @@ async fn login_conflict_rules_and_explicit_metadata_url_validation() {
 async fn multi_account_credentials_locks_and_status_are_isolated() {
     let _env_guard = test_env_lock().lock().await;
     #[cfg(unix)]
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let dir = tempfile::tempdir().unwrap();
-    let cred_path = dir.path().canonicalize().unwrap().join("credentials.json");
+    let cred_path = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("state")
+        .join("credentials.json");
     let previous = std::env::var_os("MCPCLI_CREDENTIALS");
     // SAFETY: serialized across tests in this module via `test_env_lock`.
     unsafe { std::env::set_var("MCPCLI_CREDENTIALS", &cred_path) };
@@ -1513,7 +1551,7 @@ async fn multi_account_credentials_locks_and_status_are_isolated() {
     .unwrap();
 
     // Independent token retrieval per account.
-    let client = reqwest::Client::new();
+    let client = crate::platform::test_http_client();
     let mgr_default = HttpAuthManager::for_server(url, None).unwrap();
     let work_oauth = OAuthConfig {
         account: Some("work".into()),
@@ -1613,10 +1651,15 @@ async fn disabled_server_logout_skips_confidential_remote_revocation() {
 
     let _env_guard = test_env_lock().lock().await;
     #[cfg(unix)]
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let dir = tempfile::tempdir().unwrap();
-    let cred_path = dir.path().canonicalize().unwrap().join("credentials.json");
+    let cred_path = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("state")
+        .join("credentials.json");
     let previous = std::env::var_os("MCPCLI_CREDENTIALS");
     // SAFETY: serialized across tests in this module via `test_env_lock`.
     unsafe { std::env::set_var("MCPCLI_CREDENTIALS", &cred_path) };
@@ -1701,7 +1744,7 @@ async fn custom_dcr_client_name_callback_path_and_client_id_override_clears_secr
         );
         let _ = sock.write_all(resp.as_bytes()).await;
     });
-    let client = reqwest::Client::new();
+    let client = crate::platform::test_http_client();
     let cid = register_public_client(
         &client,
         &reg_url,
@@ -1832,10 +1875,15 @@ async fn cimd_login_conflicts_overrides_and_as_support_gate() {
 
     let _env_guard = test_env_lock().lock().await;
     #[cfg(unix)]
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let dir = tempfile::tempdir().unwrap();
-    let cred_path = dir.path().canonicalize().unwrap().join("credentials.json");
+    let cred_path = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("state")
+        .join("credentials.json");
     let previous = std::env::var_os("MCPCLI_CREDENTIALS");
     unsafe { std::env::set_var("MCPCLI_CREDENTIALS", &cred_path) };
 
@@ -2070,10 +2118,15 @@ async fn client_credentials_login_validation_discovery_direct_and_secret_safety(
 
     let _env_guard = test_env_lock().lock().await;
     #[cfg(unix)]
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let dir = tempfile::tempdir().unwrap();
-    let cred_path = dir.path().canonicalize().unwrap().join("credentials.json");
+    let cred_path = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("state")
+        .join("credentials.json");
     let previous = std::env::var_os("MCPCLI_CREDENTIALS");
     unsafe { std::env::set_var("MCPCLI_CREDENTIALS", &cred_path) };
 
@@ -2405,15 +2458,20 @@ async fn client_credentials_renews_granted_scopes_after_downscoping_or_cli_exten
 
     let _env_guard = test_env_lock().lock().await;
     #[cfg(unix)]
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let dir = tempfile::tempdir().unwrap();
-    let cred_path = dir.path().canonicalize().unwrap().join("credentials.json");
+    let cred_path = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("state")
+        .join("credentials.json");
     let previous = std::env::var_os("MCPCLI_CREDENTIALS");
     unsafe { std::env::set_var("MCPCLI_CREDENTIALS", &cred_path) };
 
     let resource = "http://127.0.0.1:9200/mcp";
-    let client = reqwest::Client::new();
+    let client = crate::platform::test_http_client();
     for (configured, cli, granted) in [
         (vec!["mcp:read", "mcp:write"], vec![], "mcp:read"),
         (vec!["mcp:read"], vec!["mcp:write"], "mcp:read mcp:write"),
@@ -2538,10 +2596,15 @@ async fn client_credentials_auto_renewal_invalid_client_race_and_status() {
 
     let _env_guard = test_env_lock().lock().await;
     #[cfg(unix)]
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let dir = tempfile::tempdir().unwrap();
-    let cred_path = dir.path().canonicalize().unwrap().join("credentials.json");
+    let cred_path = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("state")
+        .join("credentials.json");
     let previous = std::env::var_os("MCPCLI_CREDENTIALS");
     unsafe { std::env::set_var("MCPCLI_CREDENTIALS", &cred_path) };
 
@@ -2616,7 +2679,7 @@ async fn client_credentials_auto_renewal_invalid_client_race_and_status() {
     .await
     .unwrap();
 
-    let client = reqwest::Client::new();
+    let client = crate::platform::test_http_client();
 
     // 1. Mismatched client_id MUST NOT renew or send secret.
     let wrong_cid_oauth = OAuthConfig {
@@ -2805,10 +2868,15 @@ async fn f01_policy_binding_prevents_cross_endpoint_secret_leak_and_isolates_gra
 
     let _env_guard = test_env_lock().lock().await;
     #[cfg(unix)]
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let dir = tempfile::tempdir().unwrap();
-    let cred_path = dir.path().canonicalize().unwrap().join("credentials.json");
+    let cred_path = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("state")
+        .join("credentials.json");
     let previous = std::env::var_os("MCPCLI_CREDENTIALS");
     unsafe { std::env::set_var("MCPCLI_CREDENTIALS", &cred_path) };
 
@@ -2825,7 +2893,7 @@ async fn f01_policy_binding_prevents_cross_endpoint_secret_leak_and_isolates_gra
     });
 
     let resource = "http://127.0.0.1:9300/mcp";
-    let client = reqwest::Client::new();
+    let client = crate::platform::test_http_client();
 
     // 1. Mismatched oauth.token_endpoint rejects stored M2M & confidential RefreshToken
     //    and skips remote revocation on logout without ever sending client_secret.
@@ -3409,10 +3477,15 @@ async fn f06_cli_grant_override_and_cimd_canonical_client_id() {
 
     let _env_guard = test_env_lock().lock().await;
     #[cfg(unix)]
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let dir = tempfile::tempdir().unwrap();
-    let cred_path = dir.path().canonicalize().unwrap().join("credentials.json");
+    let cred_path = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("state")
+        .join("credentials.json");
     let previous = std::env::var_os("MCPCLI_CREDENTIALS");
     unsafe { std::env::set_var("MCPCLI_CREDENTIALS", &cred_path) };
 
@@ -3591,11 +3664,11 @@ async fn f06_cli_grant_override_and_cimd_canonical_client_id() {
 async fn f08_proactive_invalidation_callback_dos_store_permissions_and_debug_redaction() {
     let _env_guard = test_env_lock().lock().await;
     #[cfg(unix)]
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let dir = tempfile::tempdir().unwrap();
     let parent_dir = dir.path().canonicalize().unwrap();
-    let cred_path = parent_dir.join("credentials.json");
+    let cred_path = parent_dir.join("state").join("credentials.json");
     let previous = std::env::var_os("MCPCLI_CREDENTIALS");
     unsafe { std::env::set_var("MCPCLI_CREDENTIALS", &cred_path) };
 
@@ -3643,7 +3716,7 @@ async fn f08_proactive_invalidation_callback_dos_store_permissions_and_debug_red
     });
 
     let resource = "http://127.0.0.1:9500/mcp";
-    let client = reqwest::Client::new();
+    let client = crate::platform::test_http_client();
     let mgr = HttpAuthManager::for_server(resource, None).unwrap();
     for err_name in ["invalid_grant", "invalid_client", "unauthorized_client"] {
         *rt_err_code.lock().await = err_name.to_owned();
@@ -3952,10 +4025,15 @@ async fn cli_login_override_preserves_session_until_config_edit_without_leaking_
 
     let _env_guard = test_env_lock().lock().await;
     #[cfg(unix)]
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir_in(crate::platform::test_temp_dir()).unwrap();
     #[cfg(windows)]
     let dir = tempfile::tempdir().unwrap();
-    let cred_path = dir.path().canonicalize().unwrap().join("credentials.json");
+    let cred_path = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("state")
+        .join("credentials.json");
     let previous = std::env::var_os("MCPCLI_CREDENTIALS");
     unsafe { std::env::set_var("MCPCLI_CREDENTIALS", &cred_path) };
 
@@ -4003,7 +4081,7 @@ async fn cli_login_override_preserves_session_until_config_edit_without_leaking_
     });
 
     let resource = "http://127.0.0.1:9600/mcp";
-    let client = reqwest::Client::new();
+    let client = crate::platform::test_http_client();
     let base_cfg = OAuthConfig {
         grant_type: Some(OAuthGrantType::AuthorizationCode),
         client_id: Some("shared-cid".into()),
