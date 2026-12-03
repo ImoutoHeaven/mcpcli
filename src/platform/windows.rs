@@ -67,18 +67,23 @@ fn sid_text(sid: windows_sys::Win32::Security::PSID) -> io::Result<String> {
     }))
 }
 
-/// The ACL and its trailing entries must come from GetSecurityInfo.
-unsafe fn ace_bytes(acl: &ACL, index: u16) -> io::Result<(ACE_HEADER, &[u8])> {
+/// The ACL and its trailing entries must come from this GetSecurityInfo allocation.
+unsafe fn ace_bytes(
+    acl: *const ACL,
+    index: u16,
+    _allocation: &SecurityData,
+) -> io::Result<(ACE_HEADER, &[u8])> {
     let mut ace = std::ptr::null_mut();
     // SAFETY: GetSecurityInfo allocated the ACL and its trailing entries.
     if unsafe { GetAce(acl, u32::from(index), &mut ace) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    let acl_size = usize::from(unsafe { (*acl).AclSize });
     let remaining = ace
         .addr()
-        .checked_sub(std::ptr::from_ref(acl).addr())
+        .checked_sub(acl.addr())
         .filter(|offset| *offset >= std::mem::size_of::<ACL>())
-        .and_then(|offset| usize::from(acl.AclSize).checked_sub(offset))
+        .and_then(|offset| acl_size.checked_sub(offset))
         .ok_or_else(|| refuse("runtime access rule is outside its ACL"))?;
     let header_size = std::mem::size_of::<ACE_HEADER>();
     if remaining < header_size {
@@ -90,7 +95,7 @@ unsafe fn ace_bytes(acl: &ACL, index: u16) -> io::Result<(ACE_HEADER, &[u8])> {
     if size < header_size || size > remaining {
         return Err(refuse("runtime access rule has an invalid size"));
     }
-    // SAFETY: The ACE lies within the ACL allocation for the lifetime of acl.
+    // SAFETY: The ACE lies within the security descriptor allocation.
     Ok((header, unsafe {
         std::slice::from_raw_parts(ace.cast(), size)
     }))
@@ -158,7 +163,7 @@ fn check_security(file: &File, private: bool) -> io::Result<()> {
     if status != 0 {
         return Err(io::Error::from_raw_os_error(status as i32));
     }
-    let _allocation = SecurityData(descriptor);
+    let allocation = SecurityData(descriptor);
     let user = local::user_sid()?;
     let privileged = |sid: &str| {
         sid == user
@@ -172,11 +177,12 @@ fn check_security(file: &File, private: bool) -> io::Result<()> {
     if owner.is_null() || !privileged(&sid_text(owner)?) {
         return Err(refuse("runtime object belongs to another user"));
     }
-    let dacl = unsafe { dacl.as_ref() }
-        .ok_or_else(|| refuse("runtime object has an unrestricted DACL"))?;
-    for index in 0..dacl.AceCount {
-        // SAFETY: The security descriptor owns this ACL until check_security returns.
-        let (header, bytes) = unsafe { ace_bytes(dacl, index)? };
+    if dacl.is_null() {
+        return Err(refuse("runtime object has an unrestricted DACL"));
+    }
+    for index in 0..unsafe { (*dacl).AceCount } {
+        // SAFETY: GetSecurityInfo returned this non-null ACL in allocation.
+        let (header, bytes) = unsafe { ace_bytes(dacl, index, &allocation)? };
         // Inherit-only grants do not grant access to this ancestor. Private leaf children are checked too.
         if header.AceFlags & 0x08 != 0 && !private {
             continue;
@@ -208,13 +214,16 @@ fn check_security(file: &File, private: bool) -> io::Result<()> {
         }
     }
     if require_high_mic {
-        let sacl = unsafe { sacl.as_ref() }
-            .ok_or_else(|| refuse("runtime object lacks a High Mandatory Integrity Label"))?;
+        if sacl.is_null() {
+            return Err(refuse(
+                "runtime object lacks a High Mandatory Integrity Label",
+            ));
+        }
         let is_dir = file.metadata()?.is_dir();
         let mut has_high_label = false;
-        for index in 0..sacl.AceCount {
-            // SAFETY: The security descriptor owns this ACL until check_security returns.
-            let (header, bytes) = unsafe { ace_bytes(sacl, index)? };
+        for index in 0..unsafe { (*sacl).AceCount } {
+            // SAFETY: GetSecurityInfo returned this non-null ACL in allocation.
+            let (header, bytes) = unsafe { ace_bytes(sacl, index, &allocation)? };
             if header.AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE as u8 {
                 continue;
             }
