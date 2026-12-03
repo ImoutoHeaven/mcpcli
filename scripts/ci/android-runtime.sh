@@ -45,13 +45,14 @@ set -- --exact --test-threads 1 \
     --skip mcp::tests::stderr_capture_tests::stderr_capture_fast_exit_large_output_and_abort_lease_release \
     --skip mcp::tests::stderr_capture_tests::stdio_events_list_failure_surfaces_stderr_tail_and_close_releases_lease
 
-listed=$(./runtime-tests --list "$@")
+listed=$(./runtime-tests --list "$@" </dev/null)
 printf '%s\n' "$listed" | grep -Fx 'runtime::tests::locks_remain_singletons_after_reacquisition: test'
 printf '%s\n' "$listed" | grep -Fx 'runtime::tests::android_lock_drop_unlocks_even_when_a_duplicate_is_open: test'
 count=$(printf '%s\n' "$listed" | grep -c ': test$')
 printf 'Android Rust tests selected: %s\n' "$count"
 test "$count" -ge 250
-./runtime-tests "$@"
+# OAuth fixtures must not consume lines from the ADB shell script.
+./runtime-tests "$@" </dev/null
 
 cli() {
     ./mcpcli --config "$PWD/mcpcli.json" daemon "$1"
