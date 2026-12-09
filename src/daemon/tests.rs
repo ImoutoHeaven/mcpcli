@@ -580,6 +580,80 @@ async fn daemon_stream_eof_and_preclosed_requests_preserve_stderr() {
 }
 
 #[tokio::test]
+async fn cold_events_connections_wait_for_work_capacity() {
+    let (url, server_task) = start_mock_events_http_server().await;
+    let base = crate::platform::test_tempdir().unwrap();
+    let base_path = base.path().canonicalize().unwrap();
+    let cfg_path = base_path.join("mcpcli.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_vec(&json!({"servers": {"srv": {"transport": "http", "url": url}}}))
+            .unwrap(),
+    )
+    .unwrap();
+    let config = LoadedConfig::load(&cfg_path).unwrap();
+    let paths = Paths::with_root(
+        config.path.clone(),
+        "event-admission",
+        &base_path.join("run"),
+    )
+    .unwrap();
+    let app = App {
+        paths,
+        state: State::fresh(),
+        options: DaemonOptions::default(),
+        registry: RwLock::new(Arc::new(Registry::from_config(config))),
+        reload_lock: Arc::new(Mutex::new(())),
+        work: Semaphore::new(MAX_IN_FLIGHT),
+        event_streams: Semaphore::new(MAX_EVENT_STREAMS),
+        task_waiters: Arc::new(Semaphore::new(MAX_TASK_WAITERS)),
+        shutdown: CancellationToken::new(),
+    };
+    let snap = app.registry_snapshot();
+    let mut running = Vec::new();
+    for _ in 0..MAX_IN_FLIGHT {
+        running.push(app.work.acquire().await.unwrap());
+    }
+
+    let error = app
+        .ensure_events_client(&snap, "srv", Instant::now() + Duration::from_millis(50))
+        .await
+        .err()
+        .expect("cold connection must wait for an operation slot");
+    assert_eq!(error.code, 5);
+    assert_eq!(error.kind, "timeout");
+    assert_eq!(error.message, "request deadline exceeded while queued");
+    assert!(snap.servers["srv"].state.lock().await.connection.is_none());
+
+    drop(running.pop());
+    app.ensure_events_client(&snap, "srv", Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(snap.servers["srv"].state.lock().await.connection.is_some());
+    assert_eq!(app.work.available_permits(), 1);
+
+    running.push(app.work.acquire().await.unwrap());
+    app.ensure_events_client(&snap, "srv", Instant::now() + Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(app.work.available_permits(), 0);
+
+    let mut state = snap.servers["srv"].state.lock().await;
+    state.connection.as_mut().unwrap().close().await.unwrap();
+    state.connection = None;
+    drop(state);
+    app.work.close();
+    let error = app
+        .ensure_events_client(&snap, "srv", Instant::now() + Duration::from_secs(1))
+        .await
+        .err()
+        .expect("cold connection must reject a closed operation semaphore");
+    assert_eq!(error.code, 1);
+    assert_eq!(error.kind, "stopping");
+    server_task.abort();
+}
+
+#[tokio::test]
 async fn queued_events_do_not_block_an_earlier_ordinary_request() {
     let (url, server_task) = start_mock_events_http_server().await;
     let base = crate::platform::test_tempdir().unwrap();

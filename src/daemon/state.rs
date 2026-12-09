@@ -340,6 +340,10 @@ impl App {
             return Err(state.session_lost(server).await);
         }
         if state.connection.is_none() {
+            let _work = timeout_at(deadline, self.work.acquire())
+                .await
+                .map_err(|_| Failure::new(5, "timeout", "request deadline exceeded while queued"))?
+                .map_err(|_| Failure::new(1, "stopping", "daemon is stopping"))?;
             let budget = deadline
                 .saturating_duration_since(Instant::now())
                 .min(MAX_CONNECT);

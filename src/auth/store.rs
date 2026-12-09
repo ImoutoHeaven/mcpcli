@@ -521,7 +521,7 @@ pub(super) fn read_store_at(path: &Path) -> Result<CredentialsStoreFile> {
         return Ok(CredentialsStoreFile::default());
     }
     let file = platform::secure_file(path)?;
-    let bytes = crate::json::read_limited(file, MAX_CREDENTIALS_BYTES)
+    let bytes = crate::platform::read_limited(file, MAX_CREDENTIALS_BYTES)
         .context("cannot read OAuth credentials store")?;
     if bytes.is_empty() {
         return Ok(CredentialsStoreFile::default());

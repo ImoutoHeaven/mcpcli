@@ -2,6 +2,12 @@ use super::*;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[test]
+fn caps_input() {
+    assert!(read_limited(&b"abcd"[..], 3).is_err());
+    assert_eq!(read_limited(&b"abc"[..], 3).unwrap(), b"abc");
+}
+
 #[tokio::test]
 async fn local_streams_serve_concurrent_clients_and_authenticate_peers() {
     let base = crate::platform::test_tempdir().unwrap();

@@ -1024,7 +1024,7 @@ fn reject_duplicate_windows_env<'a>(keys: impl Iterator<Item = &'a String>) -> R
 impl LoadedConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let path = locate(path)?;
-        let bytes = crate::json::read_file(&path, CONFIG_LIMIT)?;
+        let bytes = crate::platform::read_file(&path, CONFIG_LIMIT)?;
         let value = crate::json::parse(&bytes)?;
         let diagnostic = diagnose_config_shape(&value);
         let mut config: Config =

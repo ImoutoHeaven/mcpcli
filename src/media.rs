@@ -324,7 +324,7 @@ fn load_index(media_dir: &Path) -> Result<MediaIndex> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(MediaIndex::default()),
         Err(error) => return Err(error).context("cannot open media cache index"),
     };
-    let bytes = crate::json::read_limited(file, MAX_INDEX_BYTES)
+    let bytes = crate::platform::read_limited(file, MAX_INDEX_BYTES)
         .context("cannot read media cache index")?;
     serde_json::from_slice(&bytes).context("invalid media cache index")
 }

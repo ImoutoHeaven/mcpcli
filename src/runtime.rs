@@ -306,7 +306,7 @@ impl State {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error).context("cannot open daemon state record"),
         };
-        let bytes = crate::json::read_limited(file, 16 << 10)?;
+        let bytes = crate::platform::read_limited(file, 16 << 10)?;
         Ok(Some(
             serde_json::from_slice(&bytes).context("invalid daemon state record")?,
         ))

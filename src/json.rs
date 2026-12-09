@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 use std::fmt;
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -282,24 +282,6 @@ fn decimal(text: &str) -> Result<Decimal<'_>> {
         digits: &mantissa[start..end],
         exponent,
     })
-}
-
-pub fn read_limited(reader: impl Read, max: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    reader.take(max as u64 + 1).read_to_end(&mut out)?;
-    if out.len() > max {
-        bail!("input exceeds the {max} byte limit");
-    }
-    Ok(out)
-}
-
-pub fn read_file(path: &Path, max: usize) -> Result<Vec<u8>> {
-    let file = crate::platform::open_input(path)
-        .with_context(|| format!("cannot read {}", path.display()))?;
-    if !file.metadata()?.is_file() {
-        bail!("input must be a regular file");
-    }
-    read_limited(file, max)
 }
 
 struct LimitedVecWriter {
@@ -701,12 +683,6 @@ mod tests {
         assert_eq!(decimal("-12.3000e-2").unwrap(), decimal("-0.123").unwrap());
         assert_ne!(decimal("-0.0").unwrap(), decimal("0.0").unwrap());
         assert!(decimal("1.0e-9223372036854775808").is_err());
-    }
-
-    #[test]
-    fn caps_input() {
-        assert!(read_limited(&b"abcd"[..], 3).is_err());
-        assert_eq!(read_limited(&b"abc"[..], 3).unwrap(), b"abc");
     }
 
     #[test]

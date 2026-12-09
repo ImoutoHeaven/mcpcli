@@ -11,10 +11,11 @@ pub use unix::*;
 #[cfg(windows)]
 pub use windows::*;
 
+use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 #[cfg(any(target_os = "android", test))]
 use std::ffi::OsStr;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 
@@ -31,6 +32,23 @@ pub fn digest(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+pub fn read_limited(reader: impl Read, max: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    reader.take(max as u64 + 1).read_to_end(&mut out)?;
+    if out.len() > max {
+        bail!("input exceeds the {max} byte limit");
+    }
+    Ok(out)
+}
+
+pub fn read_file(path: &Path, max: usize) -> Result<Vec<u8>> {
+    let file = open_input(path).with_context(|| format!("cannot read {}", path.display()))?;
+    if !file.metadata()?.is_file() {
+        bail!("input must be a regular file");
+    }
+    read_limited(file, max)
 }
 
 /// Use the mapped executable on Linux and Android even if its pathname was replaced.

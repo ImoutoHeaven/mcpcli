@@ -1569,6 +1569,35 @@ async fn kv_cli_arguments_support_all_four_operators_and_release_budget() {
 }
 
 #[tokio::test]
+async fn kv_cli_arguments_count_the_outer_object_in_the_depth_limit() {
+    let budget = ByteBudget::new(1 << 20);
+    for depth in [63, 64] {
+        let value = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+        let result = parse_kv_cli_arguments_with_stdin(
+            &["kept=first".into(), format!("nested:={value}")],
+            tokio::io::empty(),
+            Duration::from_secs(1),
+            &budget,
+            None,
+        )
+        .await;
+        if depth == 63 {
+            let parsed = result.unwrap();
+            assert_eq!(serde_json::to_string(&parsed["nested"]).unwrap(), value);
+            input::parse(&serde_json::to_vec(&*parsed).unwrap()).unwrap();
+            assert!(budget.used() > 0);
+            drop(parsed);
+        } else {
+            let error = result.unwrap_err().downcast::<Failure>().unwrap();
+            assert_eq!(error.code, 2);
+            assert_eq!(error.kind, "arguments");
+            assert!(error.message.contains("maximum nesting depth of 64"));
+        }
+        assert_eq!(budget.used(), 0, "budget leaked at depth {depth}");
+    }
+}
+
+#[tokio::test]
 async fn kv_cli_arguments_reject_invalid_json_duplicates_and_multiple_stdin() {
     let budget = ByteBudget::new(1 << 20);
 

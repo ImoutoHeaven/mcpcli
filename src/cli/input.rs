@@ -377,6 +377,12 @@ pub(super) async fn parse_kv_cli_arguments_with_stdin(
                 let parsed = input::parse(raw.as_bytes())
                     .map_err(|error| usage("arguments", format!("{error:#}")))?;
                 drop(scratch);
+                if !mcpcli::schema::schema_depth_ok(&parsed, MAX_SCHEMA_DEPTH - 1) {
+                    return Err(usage(
+                        "arguments",
+                        format!("arguments exceed maximum nesting depth of {MAX_SCHEMA_DEPTH}"),
+                    ));
+                }
                 let encoded_len = input::serialized_len(&parsed)
                     .map_err(|error| usage("arguments", format!("{error:#}")))?;
                 accumulated = accumulated
