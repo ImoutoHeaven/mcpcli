@@ -601,9 +601,11 @@ async fn start_mock_mcp_server(state: Arc<MockState>) -> (String, tokio::task::J
                                             "lastUpdatedAt": "2026-01-01T00:00:01Z",
                                             "result": {
                                                 "content": [
+                                                    "report line",
                                                     { "type": "text", "text": "waited ok" },
                                                     { "type": "image", "data": tiny_png_b64(), "mimeType": "image/png" }
-                                                ]
+                                                ],
+                                                "format": "report"
                                             }
                                         }
                                     })
@@ -1213,17 +1215,36 @@ async fn tasks_call_transparent_poll_detach_update_cancel_custom_result_and_medi
         tiny_png_b64().len()
     )));
 
-    // 9. task alias + --wait
+    // 9. task alias + --wait preserves a generic result and its saved media.
     let twait = run_cli(
         &cfg,
         &run_dir,
         "tk",
-        &["--json", "task", "get", "srv", "t-wait-then-ok", "--wait"],
+        &["task", "get", "srv", "t-wait-then-ok", "--wait"],
     );
     assert_eq!(twait.status.code(), Some(0));
-    let twait_val: Value = serde_json::from_slice(&twait.stdout).unwrap();
-    assert_eq!(twait_val["status"], "completed");
-    assert!(twait_val["savedMedia"].is_array());
+    let twait_text = String::from_utf8(twait.stdout).unwrap();
+    let body = twait_text
+        .strip_prefix("task t-wait-then-ok [completed]\n")
+        .unwrap();
+    let (result_json, saved_json) = body.split_once("Saved media:\n").unwrap();
+    let twait_val: Value = serde_json::from_str(result_json).unwrap();
+    assert_eq!(
+        twait_val,
+        json!({
+            "content": [
+                "report line",
+                {"type": "text", "text": "waited ok"},
+                {"type": "image", "mimeType": "image/png"}
+            ],
+            "format": "report"
+        })
+    );
+    let twait_saved: Value = serde_json::from_str(saved_json).unwrap();
+    assert_eq!(twait_saved.as_array().unwrap().len(), 1);
+    assert_eq!(twait_saved[0]["contentIndex"], 2);
+    let saved_path = twait_saved[0]["savedPath"].as_str().unwrap();
+    assert_eq!(std::fs::read(saved_path).unwrap(), TINY_PNG);
 
     // 10. tasks update & tasks cancel with CustomResult vendor extension fields
     let tupd = run_cli(

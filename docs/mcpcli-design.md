@@ -1164,8 +1164,8 @@ any decode or capacity error). All other upstream fields, including a remote
 `result.savedMedia`, remain untouched. The local top-level `savedMedia` array
 (empty when nothing was saved) contains entries (`contentIndex`, `kind`,
 `savedPath`, `mimeType`, `bytes`). `--inline-media` skips extraction and
-wrapping and prints the verified MCP result with Base64 strings and all remote
-fields untouched. Local records
+wrapping. With `--json`, it prints the verified MCP result with Base64 strings
+and all remote fields untouched. Local records
 reserve their path, MIME, kind, and field-name payload before construction and
 retain that charge with the result. Path construction and the rollback list
 reserve their overlapping allocations separately. MIME matching borrows its
@@ -1226,6 +1226,17 @@ controls, and bidi overrides, and emits nothing for empty text blocks. If
 `--oneshot` cleanup fails or is interrupted after a tool result arrives, the
 result is still written to stdout before reporting the cleanup failure on
 stderr.
+
+Completed `tasks get` preserves generic result objects, including untyped or
+mixed content arrays, as JSON. Recognized content-block results use the shared
+renderer and retain any top-level result fields it has not displayed under
+`Result fields:`.
+This includes an explicit `structuredContent: null` when another block has
+already produced output. Generic results include nonempty local `savedMedia`
+records under `Saved media:`, preserving their content indexes and file paths.
+With `--inline-media`, the generic JSON output retains its object and array
+structure while replacing direct content media `data` and `blob` strings with
+the same placeholders used for recognized content blocks.
 
 | Exit | Meaning |
 | --- | --- |

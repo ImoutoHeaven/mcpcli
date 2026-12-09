@@ -449,21 +449,25 @@ fn write_inline_media_placeholder(
     )
 }
 
-fn write_tool_result_inner(
-    stdout: &mut impl Write,
-    remote: &Value,
-    saved_media: Option<&[Value]>,
-    inline_media: bool,
-    leading_blank_line: bool,
-) -> std::io::Result<()> {
+fn index_saved_media(saved_media: Option<&[Value]>) -> BTreeMap<usize, &Value> {
     let mut saved_by_index = BTreeMap::new();
-    if !inline_media && let Some(entries) = saved_media {
+    if let Some(entries) = saved_media {
         for entry in entries {
             if let Some(index) = entry.get("contentIndex").and_then(Value::as_u64) {
                 saved_by_index.insert(index as usize, entry);
             }
         }
     }
+    saved_by_index
+}
+
+fn write_tool_result_inner(
+    stdout: &mut impl Write,
+    remote: &Value,
+    saved_by_index: &BTreeMap<usize, &Value>,
+    inline_media: bool,
+    leading_blank_line: bool,
+) -> std::io::Result<bool> {
     enum Part<'a> {
         Text(&'a str),
         ResourceText {
@@ -641,6 +645,7 @@ fn write_tool_result_inner(
         write_safe_text(stdout, tail)?;
         ends_with_lf = tail.ends_with('\n');
     }
+    let mut structured_written = false;
     if let Some(structured) = remote.get("structuredContent") {
         let should_emit = !structured.is_null() || !emitted;
         if should_emit {
@@ -656,6 +661,7 @@ fn write_tool_result_inner(
             }
             write_text_json(stdout, structured)?;
             stdout.write_all(b"\n")?;
+            structured_written = true;
             emitted = true;
             ends_with_lf = true;
         }
@@ -663,7 +669,7 @@ fn write_tool_result_inner(
     if emitted && !ends_with_lf {
         stdout.write_all(b"\n")?;
     }
-    Ok(())
+    Ok(structured_written)
 }
 
 pub(crate) fn write_tool_text(
@@ -684,7 +690,162 @@ pub(crate) fn write_tool_text(
     } else {
         &result["result"]
     };
-    write_tool_result_inner(stdout, remote, saved_media, inline_media, false)
+    let saved_by_index = index_saved_media(saved_media);
+    write_tool_result_inner(stdout, remote, &saved_by_index, inline_media, false).map(|_| ())
+}
+
+fn task_block_is_renderable(
+    block: &Value,
+    index: usize,
+    saved_by_index: &BTreeMap<usize, &Value>,
+) -> bool {
+    let Some(block) = block.as_object() else {
+        return false;
+    };
+    let Some(kind) = block.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    let saved = saved_by_index.contains_key(&index);
+    let optional_string =
+        |object: &Map<String, Value>, key| object.get(key).is_none_or(Value::is_string);
+    match kind {
+        "text" => block.get("text").is_some_and(Value::is_string),
+        "image" | "audio" => {
+            block.get("mimeType").is_some_and(Value::is_string)
+                && (saved || block.get("data").is_some_and(Value::is_string))
+        }
+        "resource" => block
+            .get("resource")
+            .and_then(Value::as_object)
+            .is_some_and(|resource| {
+                resource
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .is_some_and(|uri| !uri.is_empty())
+                    && optional_string(resource, "mimeType")
+                    && if saved {
+                        !resource.contains_key("text")
+                            && resource.get("blob").is_none_or(Value::is_null)
+                    } else {
+                        (resource.get("text").is_some_and(Value::is_string)
+                            && resource.get("blob").is_none_or(Value::is_null))
+                            || (!resource.contains_key("text")
+                                && resource.get("blob").is_some_and(Value::is_string))
+                    }
+            }),
+        "resource_link" => {
+            block
+                .get("uri")
+                .and_then(Value::as_str)
+                .is_some_and(|uri| !uri.is_empty())
+                && optional_string(block, "name")
+                && optional_string(block, "mimeType")
+        }
+        _ => true,
+    }
+}
+
+struct InlineMediaPlaceholder<'a> {
+    kind: &'a str,
+    mime: Option<&'a str>,
+    base64_len: usize,
+}
+
+impl std::fmt::Display for InlineMediaPlaceholder<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct FormatterWriter<'a, 'b>(&'a mut std::fmt::Formatter<'b>);
+        impl Write for FormatterWriter<'_, '_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let text = std::str::from_utf8(bytes).map_err(std::io::Error::other)?;
+                self.0
+                    .write_str(text)
+                    .map_err(|_| std::io::Error::other("cannot format media placeholder"))?;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        write_inline_media_placeholder(
+            &mut FormatterWriter(formatter),
+            self.kind,
+            self.mime,
+            self.base64_len,
+        )
+        .map_err(|_| std::fmt::Error)
+    }
+}
+
+impl serde::Serialize for InlineMediaPlaceholder<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TaskJsonScope {
+    Result,
+    Content,
+    Block,
+    Resource,
+}
+
+struct InlineTaskJson<'a>(&'a Value, TaskJsonScope);
+
+impl serde::Serialize for InlineTaskJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        if matches!(self.1, TaskJsonScope::Content)
+            && let Some(content) = self.0.as_array()
+        {
+            let mut sequence = serializer.serialize_seq(Some(content.len()))?;
+            for block in content {
+                sequence.serialize_element(&InlineTaskJson(block, TaskJsonScope::Block))?;
+            }
+            return sequence.end();
+        }
+        let Some(object) = self.0.as_object() else {
+            return self.0.serialize(serializer);
+        };
+        let mut map = serializer.serialize_map(Some(object.len()))?;
+        for (key, value) in object {
+            let child = match self.1 {
+                TaskJsonScope::Result if key == "content" => Some(TaskJsonScope::Content),
+                TaskJsonScope::Block
+                    if key == "resource"
+                        && object.get("type").and_then(Value::as_str) == Some("resource") =>
+                {
+                    Some(TaskJsonScope::Resource)
+                }
+                _ => None,
+            };
+            if let Some(scope) = child {
+                map.serialize_entry(key, &InlineTaskJson(value, scope))?;
+                continue;
+            }
+            let kind = match self.1 {
+                TaskJsonScope::Block if key == "data" => object
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .filter(|kind| matches!(*kind, "image" | "audio")),
+                TaskJsonScope::Resource if key == "blob" => Some("resource"),
+                _ => None,
+            };
+            if let (Some(kind), Some(data)) = (kind, value.as_str()) {
+                map.serialize_entry(
+                    key,
+                    &InlineMediaPlaceholder {
+                        kind,
+                        mime: object.get("mimeType").and_then(Value::as_str),
+                        base64_len: data.len(),
+                    },
+                )?;
+            } else {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
 }
 
 pub(crate) fn write_task_get_text(
@@ -701,27 +862,62 @@ pub(crate) fn write_task_get_text(
     match status {
         "completed" => {
             if let Some(result) = value.get("result").or_else(|| task.get("result")) {
-                let is_tool_result =
-                    result
-                        .as_object()
-                        .is_some_and(|obj| match obj.get("content") {
-                            Some(content) => content.is_array(),
-                            None => obj.contains_key("structuredContent"),
-                        });
+                let saved_media = if inline_media {
+                    None
+                } else {
+                    value
+                        .get("savedMedia")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                };
+                let saved_by_index = index_saved_media(saved_media);
+                let is_tool_result = result.as_object().is_some_and(|object| {
+                    let only_content_fields = object
+                        .keys()
+                        .all(|key| matches!(key.as_str(), "content" | "structuredContent"));
+                    match object.get("content") {
+                        Some(Value::Array(content)) if !content.is_empty() => {
+                            content.iter().enumerate().all(|(index, block)| {
+                                task_block_is_renderable(block, index, &saved_by_index)
+                            })
+                        }
+                        Some(Value::Array(_)) => only_content_fields,
+                        None => only_content_fields && object.contains_key("structuredContent"),
+                        _ => false,
+                    }
+                });
                 if is_tool_result {
-                    let saved_media = if inline_media {
-                        None
+                    let structured_written = write_tool_result_inner(
+                        stdout,
+                        result,
+                        &saved_by_index,
+                        inline_media,
+                        true,
+                    )?;
+                    let excluded: &[&str] = if structured_written {
+                        &["content", "structuredContent"]
                     } else {
-                        value
-                            .get("savedMedia")
-                            .and_then(Value::as_array)
-                            .map(Vec::as_slice)
+                        &["content"]
                     };
-                    write_tool_result_inner(stdout, result, saved_media, inline_media, true)?;
+                    let object = result.as_object().expect("verified tool result object");
+                    if object.keys().any(|key| !excluded.contains(&key.as_str())) {
+                        stdout.write_all(b"\nResult fields:\n")?;
+                        write_text_json(stdout, &discovery::ObjectWithout(object, excluded))?;
+                        stdout.write_all(b"\n")?;
+                    }
                 } else {
                     stdout.write_all(b"\n")?;
-                    write_text_json(stdout, result)?;
+                    if inline_media {
+                        write_text_json(stdout, &InlineTaskJson(result, TaskJsonScope::Result))?;
+                    } else {
+                        write_text_json(stdout, result)?;
+                    }
                     stdout.write_all(b"\n")?;
+                    if let Some(saved_media) = saved_media.filter(|entries| !entries.is_empty()) {
+                        stdout.write_all(b"\nSaved media:\n")?;
+                        write_text_json(stdout, &saved_media)?;
+                        stdout.write_all(b"\n")?;
+                    }
                 }
             }
         }
@@ -1237,13 +1433,24 @@ mod tests {
     }
 
     #[test]
-    fn task_get_preserves_generic_results_with_nonarray_content() {
+    fn task_get_preserves_generic_result_shapes_and_fields() {
         for result in [
             json!({"content": "finished report", "format": "text/plain"}),
             json!({"content": {"title": "Résumé", "body": ""}, "complete": false}),
             json!({"content": "", "structuredContent": {"count": 0}}),
             json!({"content": false, "structuredContent": {"count": 1}}),
             json!({"content": null, "structuredContent": null}),
+            json!({"content": ["report line"], "format": "text/plain"}),
+            json!({"content": [{"title": "report"}], "format": "report"}),
+            json!({"content": ["caption", {"title": "report"}], "format": "report"}),
+            json!({"content": [], "format": "text/plain"}),
+            json!({"structuredContent": {"count": 1}, "format": "report"}),
+            json!({"content": [{"type": "text", "text": 123}], "format": "report"}),
+            json!({"content": [{"type": "text", "title": "report"}]}),
+            json!({"content": [{"type": "image", "mimeType": "image/png"}]}),
+            json!({"content": [{"type": "audio", "mimeType": "audio/wav", "data": 123}]}),
+            json!({"content": [{"type": "resource", "resource": {"uri": 123, "text": "report"}}]}),
+            json!({"content": [{"type": "resource_link", "uri": 123, "name": "report"}]}),
         ] {
             for inline_media in [false, true] {
                 let mut output = Vec::new();
@@ -1260,6 +1467,147 @@ mod tests {
                 assert_eq!(serde_json::from_str::<Value>(body).unwrap(), result);
             }
         }
+    }
+
+    #[test]
+    fn task_get_preserves_typed_result_fields_and_media_in_both_modes() {
+        for structured in [json!({"count": 1}), Value::Null] {
+            for inline_media in [false, true] {
+                let mut image = json!({"type": "image", "mimeType": "image/png"});
+                if inline_media {
+                    image["data"] = json!("AQID");
+                }
+                let mut output = Vec::new();
+                write_task_get_text(
+                    &mut output,
+                    &json!({
+                        "taskId": "t-media",
+                        "status": "completed",
+                        "result": {
+                            "content": [{"type": "text", "text": "report line"}, image],
+                            "structuredContent": structured,
+                            "format": "report",
+                            "isError": false,
+                            "_meta": null
+                        },
+                        "savedMedia": [{
+                            "contentIndex": 1, "kind": "image", "mimeType": "image/png",
+                            "bytes": 3, "savedPath": "/tmp/report.png"
+                        }]
+                    }),
+                    inline_media,
+                )
+                .unwrap();
+                let rendered = String::from_utf8(output).unwrap();
+                let (body, fields) = rendered.split_once("\nResult fields:\n").unwrap();
+                assert_eq!(body.matches("report line").count(), 1);
+                if inline_media {
+                    assert!(body.contains(
+                        "[inline image image/png (4 base64 chars); pass --json for raw payload]"
+                    ));
+                    assert!(!rendered.contains("AQID"));
+                } else {
+                    assert!(body.contains("Saved image [image/png] (3 B): /tmp/report.png"));
+                }
+                let mut expected_fields =
+                    json!({"format": "report", "isError": false, "_meta": null});
+                if structured.is_null() {
+                    expected_fields["structuredContent"] = Value::Null;
+                } else {
+                    let (_, value) = body.split_once("Structured content:\n").unwrap();
+                    assert_eq!(serde_json::from_str::<Value>(value).unwrap(), structured);
+                }
+                assert_eq!(
+                    serde_json::from_str::<Value>(fields).unwrap(),
+                    expected_fields
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn task_get_preserves_unknown_typed_blocks_and_remaining_fields() {
+        let block = json!({"type": "report", "body": {"title": "Résumé", "complete": false}});
+        let mut output = Vec::new();
+        write_task_get_text(
+            &mut output,
+            &json!({
+                "taskId": "t-report", "status": "completed",
+                "result": {"content": [block], "format": "report"}
+            }),
+            false,
+        )
+        .unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        let (body, fields) = rendered.split_once("\nResult fields:\n").unwrap();
+        let body = body.strip_prefix("task t-report [completed]\n\n").unwrap();
+        assert_eq!(serde_json::from_str::<Value>(body).unwrap(), block);
+        assert_eq!(
+            serde_json::from_str::<Value>(fields).unwrap(),
+            json!({"format": "report"})
+        );
+    }
+
+    #[test]
+    fn task_get_generic_inline_media_preserves_shape_without_raw_payloads() {
+        let result = json!({
+            "content": [
+                "caption",
+                {"type": "image", "mimeType": "image/png", "data": "AQID"},
+                {"type": "audio", "mimeType": "audio/wav", "data": "BAUG"},
+                {"type": "resource", "resource": {
+                    "uri": "file:///report.bin", "mimeType": "application/octet-stream", "blob": "BwgJ"
+                }}
+            ],
+            "format": "report",
+            "structuredContent": {"type": "image", "data": "keep this value"},
+            "extra": {"content": [{"type": "image", "data": "keep this too"}]}
+        });
+        let mut expected = result.clone();
+        expected["content"][1]["data"] =
+            json!("[inline image image/png (4 base64 chars); pass --json for raw payload]");
+        expected["content"][2]["data"] =
+            json!("[inline audio audio/wav (4 base64 chars); pass --json for raw payload]");
+        expected["content"][3]["resource"]["blob"] = json!(
+            "[inline resource application/octet-stream (4 base64 chars); pass --json for raw payload]"
+        );
+        let mut output = Vec::new();
+        write_task_get_text(
+            &mut output,
+            &json!({"taskId": "t-inline", "status": "completed", "result": result}),
+            true,
+        )
+        .unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        let body = rendered
+            .strip_prefix("task t-inline [completed]\n\n")
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(body).unwrap(), expected);
+    }
+
+    #[test]
+    fn task_get_generic_saved_media_keeps_result_and_complete_records() {
+        let result = json!({
+            "content": ["caption", {"type": "image", "mimeType": "image/png"}],
+            "format": "report",
+            "structuredContent": null
+        });
+        let saved = json!([{
+            "contentIndex": 1, "kind": "image", "mimeType": "image/png",
+            "bytes": 3, "savedPath": "/tmp/report.png"
+        }]);
+        let mut output = Vec::new();
+        write_task_get_text(
+            &mut output,
+            &json!({"taskId": "t-saved", "status": "completed", "result": result, "savedMedia": saved}),
+            false,
+        )
+        .unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        let (body, records) = rendered.split_once("\n\nSaved media:\n").unwrap();
+        let body = body.strip_prefix("task t-saved [completed]\n\n").unwrap();
+        assert_eq!(serde_json::from_str::<Value>(body).unwrap(), result);
+        assert_eq!(serde_json::from_str::<Value>(records).unwrap(), saved);
     }
 
     #[test]
