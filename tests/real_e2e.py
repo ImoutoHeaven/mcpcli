@@ -211,7 +211,7 @@ class Acceptance:
     def command(self, *arguments, session="primary", input_json=None, expected=0):
         self.sequence += 1
         argv = [str(self.binary), "--config", str(self.config_path),
-                "--session", session, "--timeout", "60", *arguments]
+                "--session", session, "--timeout", "60", "--json", *arguments]
         started = time.monotonic()
         result = subprocess.run(argv, input=None if input_json is None else json.dumps(input_json),
                                 text=True, capture_output=True, env=self.env,

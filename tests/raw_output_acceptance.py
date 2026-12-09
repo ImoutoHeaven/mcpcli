@@ -45,7 +45,7 @@ def raw_semantic_disclosure(f):
                                             code=3 if name == "raw_tool_error" else 0)
                         assert answer == {"result": raw.call_result(name), "savedMedia": []}, (label, name, answer)
                     for name in ["raw_error_object", "raw_error_null"]:
-                        result = case.invoke(*flags, "call", "state", name, code=4)
+                        result = case.invoke("--json", *flags, "call", "state", name, code=4)
                         assert not result.stdout, (label, name, result.stdout)
                         diagnostic = error_value(result)
                         assert diagnostic["rpc_error"] == raw.rpc_error(name), (label, name, diagnostic)

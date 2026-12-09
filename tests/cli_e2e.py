@@ -143,6 +143,8 @@ class Fixture:
         return result
 
     def value(self, *args, **options):
+        if "--json" not in args:
+            args = ("--json", *args)
         result = self.invoke(*args, **options)
         try:
             return json.loads(result.stdout)
@@ -150,6 +152,8 @@ class Fixture:
             raise AssertionError(f"stdout is not one JSON value: {result.stdout!r}") from error
 
     def fail(self, *args, code=2, **options):
+        if "--json" not in args:
+            args = ("--json", *args)
         result = self.invoke(*args, code=code, **options)
         assert not result.stdout, f"failure polluted stdout: {result.stdout!r}"
         return error_value(result)
@@ -302,7 +306,7 @@ def json_inputs_and_outputs(f):
         assert f.fail("call", "state", "echo", "--args", invalid)["kind"] == "arguments"
     assert len(f.events("call")) == before, "invalid arguments reached the MCP server"
     source = '{"number":1.917236612140147400e-154}'
-    precise = f.invoke("call", "state", "echo", "--args", source)
+    precise = f.invoke("--json", "call", "state", "echo", "--args", source)
     received = json.loads(precise.stdout, parse_float=Decimal)
     assert received["result"]["structuredContent"]["number"] == Decimal("1.917236612140147400e-154")
     failure = f.value("call", "state", "error", "--args", '{"failure":"expected"}', code=3)
@@ -318,14 +322,16 @@ def json_inputs_and_outputs(f):
     assert saved_file.suffix == ".png" and saved_file.read_bytes() == b"\x01\x02\x03"
     mixed_inline = f.value("call", "state", "mixed", "--inline-media", "--args", '{"ok":true}')
     assert mixed_inline["content"][1]["data"] == "AQID" and "savedMedia" not in mixed_inline
-    text = f.invoke("--text", "call", "state", "mixed", "--args", '{"ok":true}')
-    assert "non-text" not in text.stderr and "structuredContent" in text.stderr
-    text_lines = text.stdout.strip().splitlines()
-    assert len(text_lines) == 2 and json.loads(text_lines[0]) == {"ok": True}
-    assert text_lines[1].startswith("Saved image [image/png] (3 B): ")
-    text_inline = f.invoke("--text", "call", "state", "mixed", "--inline-media", "--args", '{"ok":true}')
-    assert "non-text" in text_inline.stderr and "structuredContent" in text_inline.stderr
-    assert json.loads(text_inline.stdout) == {"ok": True}
+    text = f.invoke("call", "state", "mixed", "--args", '{"ok":true}')
+    assert text.stderr == "", text.stderr
+    assert '{"ok": true}' in text.stdout
+    assert "Saved image [image/png] (3 B): " in text.stdout
+    assert 'Structured content:\n{\n  "ok": true\n}\n' in text.stdout
+    text_inline = f.invoke("call", "state", "mixed", "--inline-media", "--args", '{"ok":true}')
+    assert text_inline.stderr == "", text_inline.stderr
+    assert '{"ok": true}' in text_inline.stdout
+    assert "[inline image image/png (4 base64 chars); pass --json for raw payload]" in text_inline.stdout
+    assert 'Structured content:\n{\n  "ok": true\n}\n' in text_inline.stdout
 
 
 def session_and_restart(f):
@@ -342,7 +348,7 @@ def session_and_restart(f):
 
 def global_agents(f):
     assert f.value("agents") == {"agents": None}
-    assert f.invoke("--text", "agents").stdout == ""
+    assert f.invoke("agents").stdout == ""
     help_plain = subprocess.run([str(f.binary), "--config", str(f.config), "--help"],
                                 env=f.env, text=True, encoding="utf-8", capture_output=True, timeout=3)
     assert help_plain.returncode == 0 and "Global AGENTS.md" not in help_plain.stdout
@@ -361,7 +367,7 @@ def global_agents(f):
 
     scoped_env = dict(f.env, MCPCLI_CONFIG=str(f.config))
     for extra in ([], ["--config", str(f.config)]):
-        proc = subprocess.run([str(f.binary), *extra, "catalog"], env=scoped_env, cwd=project_dir,
+        proc = subprocess.run([str(f.binary), *extra, "--json", "catalog"], env=scoped_env, cwd=project_dir,
                               text=True, encoding="utf-8", capture_output=True, timeout=5)
         assert proc.returncode == 0, proc.stderr
         catalog = json.loads(proc.stdout)
@@ -369,7 +375,7 @@ def global_agents(f):
         assert catalog["agents"]["content"] == raw_content
         assert "PROJECT_SCOPED_SENTINEL" not in proc.stdout
 
-    text_catalog = f.invoke("--text", "catalog").stdout
+    text_catalog = f.invoke("catalog").stdout
     assert "agents " in text_catalog
     assert "# Global MCP Guide\nAlways inspect tool schemas before calling.\nSpoof\\rGuard\\r" in text_catalog
     assert "server state\t" in text_catalog and "skill ops\t" in text_catalog
@@ -377,7 +383,7 @@ def global_agents(f):
     direct = f.value("agents")
     assert Path(direct["agents"]["path"]).samefile(agents_file)
     assert direct["agents"]["content"] == raw_content
-    assert f.invoke("--text", "agents").stdout == (
+    assert f.invoke("agents").stdout == (
         "# Global MCP Guide\nAlways inspect tool schemas before calling.\nSpoof\\rGuard\\r\n"
     )
 
@@ -389,9 +395,9 @@ def global_agents(f):
     for absent in ("absent-capability", "ancestor-path-only-token"):
         unmatched = f.value("search", absent)
         assert unmatched["agents"] is None and unmatched["servers"] == [] and unmatched["skills"] == []
-        assert f.invoke("--text", "search", absent).stdout == ""
+        assert f.invoke("search", absent).stdout == ""
 
-    for help_args in (["-h"], ["--help", "--timeout", "not-a-number", "--text", "--text"],
+    for help_args in (["-h"], ["--help", "--timeout", "not-a-number", "--json", "--json"],
                       ["--help", "catalog"], ["--help", "--version"], ["-hV"],
                       ["--help", "--unknown"]):
         help_with_agents = subprocess.run([str(f.binary), *help_args], env=scoped_env, cwd=project_dir,
@@ -419,7 +425,7 @@ def global_agents(f):
         }},
         "skills": ["../skills"],
     }), encoding="utf-8")
-    nested_cat = subprocess.run([str(f.binary), "--config", str(nested_cfg), "catalog"],
+    nested_cat = subprocess.run([str(f.binary), "--config", str(nested_cfg), "--json", "catalog"],
                                 env=f.env, text=True, encoding="utf-8", capture_output=True, timeout=5)
     assert nested_cat.returncode == 0, nested_cat.stderr
     nested_payload = json.loads(nested_cat.stdout)
@@ -534,7 +540,7 @@ def timeout_and_disconnect(f):
 
 
 def interrupted_stdin(f):
-    process = f.start("call", "state", "echo", "--stdin", open_stdin=True, signal_console=True)
+    process = f.start("--json", "call", "state", "echo", "--stdin", open_stdin=True, signal_console=True)
     process.stdin.write('{"unfinished":')
     process.stdin.flush()
 
@@ -562,7 +568,7 @@ def interrupted_stdin(f):
 
 def stdin_deadline(f):
     started = time.monotonic()
-    process = f.start("call", "state", "echo", "--stdin", timeout=1, open_stdin=True)
+    process = f.start("--json", "call", "state", "echo", "--stdin", timeout=1, open_stdin=True)
     process.stdin.write('{"unfinished":')
     process.stdin.flush()
     assert process.wait(timeout=5.5) == 5, "request timeout did not bound incomplete stdin"
@@ -585,7 +591,7 @@ def configure_events(f, discover_delay=0, list_delay=0, event_delay=0, payload_b
 
 def events_deadline_spans_bootstrap(f):
     configure_events(f, discover_delay=1.2, event_delay=1.2)
-    result = f.invoke("--oneshot", "events", "stream", "state", "test.event",
+    result = f.invoke("--json", "--oneshot", "events", "stream", "state", "test.event",
                       "--mode", "push", "--once", timeout=2000, code=5)
     assert not result.stdout and error_value(result)["kind"] == "timeout"
     assert f.events("active"), "deadline expired before reaching the stream"
@@ -599,7 +605,7 @@ def events_deadline_spans_bootstrap_and_callback(f):
     cursor.write_text("before", encoding="utf-8")
     callback = ("import pathlib,sys,time; sys.stdin.readline(); "
                 "pathlib.Path(sys.argv[1]).write_text('started'); time.sleep(1.2)")
-    result = f.invoke("--oneshot", "events", "stream", "state", "test.event",
+    result = f.invoke("--json", "--oneshot", "events", "stream", "state", "test.event",
                       "--mode", "push", "--once", "--cursor-file", str(cursor),
                       "--exec-timeout", "5000", "--", sys.executable, "-c", callback, str(marker),
                       timeout=2000, code=5)
@@ -616,7 +622,7 @@ def events_stdout_backpressure_is_interruptible(f):
     for signum, expected in [(None, 5), *signals]:
         cursor.write_text("before", encoding="utf-8")
         previous = len(f.events("delivered"))
-        process = f.start("--oneshot", "events", "stream", "state", "test.event",
+        process = f.start("--json", "--oneshot", "events", "stream", "state", "test.event",
                           "--mode", "push", "--once", "--cursor-file", str(cursor),
                           timeout=3000 if signum is None else 10000,
                           signal_console=signum is not None)
@@ -648,7 +654,7 @@ def events_stdout_preserves_unicode(f):
 
 def events_stdin_deadline(f):
     configure_events(f)
-    process = f.start("--oneshot", "events", "stream", "state", "test.event",
+    process = f.start("--json", "--oneshot", "events", "stream", "state", "test.event",
                       "--stdin", "--mode", "push", timeout=500, open_stdin=True)
     process.stdin.write('{"unfinished":')
     process.stdin.flush()
@@ -665,7 +671,7 @@ def events_interrupts_bootstrap_and_active(f):
             configure_events(f, discover_delay=3 if stage == "discover" else 0,
                              list_delay=3 if stage == "list" else 0, event_delay=30)
             previous = len(f.events(stage))
-            process = f.start("--oneshot", "events", "stream", "state", "test.event",
+            process = f.start("--json", "--oneshot", "events", "stream", "state", "test.event",
                               "--mode", "auto" if stage == "list" else "push",
                               timeout=10000, signal_console=True)
             observed = wait_for(lambda: f.events(stage)[-1] if len(f.events(stage)) > previous else None,
@@ -688,10 +694,14 @@ def configuration_errors_redact_values(f):
         "headers": "Bearer " + sentinel,
     }}
     f.save_config()
-    result = f.invoke("catalog", code=2)
+    result = f.invoke("--json", "catalog", code=2)
     assert not result.stdout
     assert sentinel not in result.stderr, "configuration error disclosed a credential value"
     assert error_value(result)["kind"] == "configuration"
+    text_result = f.invoke("catalog", code=2)
+    assert not text_result.stdout
+    assert sentinel not in text_result.stderr, "text configuration error disclosed a credential value"
+    assert text_result.stderr.startswith("error[configuration]: ")
     assert not f.runtime.exists()
 
 
@@ -770,7 +780,7 @@ def http_cleanup_failure(f, mode):
         "description": "Healthy sibling server",
     }
     f.save_config()
-    result = f.invoke("--oneshot", "call", "state", "get", code=1)
+    result = f.invoke("--json", "--oneshot", "call", "state", "get", code=1)
     assert json.loads(result.stdout)["result"]["structuredContent"] == {"name": "get"}
     assert error_value(result)["kind"] == "cleanup"
     assert "do not replay" in error_value(result)["message"]
@@ -784,7 +794,7 @@ def http_cleanup_failure(f, mode):
     assert f.fail("reset", "state", code=1)["kind"] == "cleanup", "cleanup failure was forgotten"
     assert log.read_text().splitlines().count("tools/call") == 2, "cleanup error replayed a tool call"
     # reset --force clears the unconfirmed remote HTTP slot while preserving sibling stdio state.
-    forced = f.invoke("reset", "--force", "state")
+    forced = f.invoke("--json", "reset", "--force", "state")
     forced_json = json.loads(forced.stdout)
     assert forced_json["reset"] is True and "cleanup_warning" in forced_json
     assert "unconfirmed remote cleanup" in forced.stderr
@@ -793,7 +803,7 @@ def http_cleanup_failure(f, mode):
     assert f.call("get")["result"]["structuredContent"] == {"name": "get"}
     # Active HTTP cleanup failure during daemon restart still brings up the replacement daemon.
     old_pid = f.value("daemon", "status")["pid"]
-    restarted = f.invoke("daemon", "restart")
+    restarted = f.invoke("--json", "daemon", "restart")
     restarted_status = json.loads(restarted.stdout)
     assert restarted_status["running"] is True and restarted_status["pid"] != old_pid
     assert "cleanup" in restarted.stderr
@@ -809,7 +819,7 @@ def http_cleanup_failure(f, mode):
 
 def http_delete_error_is_reported(f):
     redirect_log = f.use_http("delete_redirect")
-    redirect_result = f.invoke("--oneshot", "call", "state", "get", code=1)
+    redirect_result = f.invoke("--json", "--oneshot", "call", "state", "get", code=1)
     assert json.loads(redirect_result.stdout)["result"]["structuredContent"] == {"name": "get"}
     assert error_value(redirect_result)["kind"] == "cleanup"
     assert "do not replay" in error_value(redirect_result)["message"]
@@ -834,7 +844,7 @@ def http_without_ca_store_keeps_tls_validation(f):
     assert f.invoke("--oneshot", "call", "state", "get").returncode == 0
     assert log.read_text().splitlines().count("DELETE") == 1
     tls_log = f.use_http("untrusted_tls", tls=True)
-    result = f.invoke("--oneshot", "call", "state", "get", code=4)
+    result = f.invoke("--json", "--oneshot", "call", "state", "get", code=4)
     assert not result.stdout
     assert error_value(result)["kind"] == "mcp_transport"
     assert "tools/call" not in tls_log.read_text().splitlines(), "untrusted TLS was accepted"
@@ -844,7 +854,7 @@ def oneshot_unknown_inspect_closes_session(f):
     for mode in ("normal", "delete_hang"):
         log = f.use_http(mode)
         started = time.monotonic()
-        result = f.invoke("--oneshot", "inspect", "state", "nonexistent", code=2, wall_timeout=6)
+        result = f.invoke("--json", "--oneshot", "inspect", "state", "nonexistent", code=2, wall_timeout=6)
         elapsed = time.monotonic() - started
         failure = error_value(result)
         assert not result.stdout and failure["kind"] == "unknown_tool", (result.stdout, failure)
@@ -866,7 +876,7 @@ def oneshot_task_rejection_closes_session(f):
         log = f.use_http(mode)
         for index, command in enumerate(commands, 1):
             started = time.monotonic()
-            result = f.invoke("--oneshot", *command, code=4, wall_timeout=6)
+            result = f.invoke("--json", "--oneshot", *command, code=4, wall_timeout=6)
             elapsed = time.monotonic() - started
             failure = error_value(result)
             assert not result.stdout and failure["kind"] == "mcp_protocol", (result.stdout, failure)
@@ -882,7 +892,7 @@ def oneshot_task_rejection_closes_session(f):
 
 def oneshot_unknown_inspect_signal_preserves_error(f):
     log = f.use_http("delete_hang")
-    process = f.start("--oneshot", "inspect", "state", "nonexistent", timeout=20,
+    process = f.start("--json", "--oneshot", "inspect", "state", "nonexistent", timeout=20,
                       signal_console=True)
     wait_for(lambda: log.exists() and "DELETE" in log.read_text().splitlines(),
              "unknown inspect did not enter cleanup", seconds=8)
@@ -899,7 +909,7 @@ def oneshot_unknown_inspect_signal_preserves_error(f):
 
 def interrupt_after_result_preserves_known_outcome(f):
     log = f.use_http("delete_hang")
-    process = f.start("--oneshot", "call", "state", "get", timeout=20, signal_console=True)
+    process = f.start("--json", "--oneshot", "call", "state", "get", timeout=20, signal_console=True)
     wait_for(lambda: log.exists() and "DELETE" in log.read_text().splitlines(),
              "tool result did not enter remote cleanup", seconds=8)
     interrupt(process, signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGINT)
@@ -915,7 +925,7 @@ def interrupt_after_result_preserves_known_outcome(f):
 def http_optional_session_delete(f):
     for mode in ("delete_expired", "delete_unsupported"):
         log = f.use_http(mode)
-        result = f.invoke("--oneshot", "call", "state", "get")
+        result = f.invoke("--json", "--oneshot", "call", "state", "get")
         assert json.loads(result.stdout)["result"]["structuredContent"] == {"name": "get"}
         assert not result.stderr
         assert log.read_text().splitlines().count("DELETE") == 1
@@ -987,23 +997,23 @@ def insecure_unix_endpoint_rejected_before_write(f):
 
 
 def text_mode_crlf_and_empty_outputs(f):
-    assert f.invoke("--text", "search", "no-such-capability").stdout == ""
+    assert f.invoke("search", "no-such-capability").stdout == ""
     crlf_skill = f.root / "skills" / "crlf-doc"
     crlf_skill.mkdir(parents=True)
     (crlf_skill / "SKILL.md").write_bytes(
         b"---\r\nname: crlf-doc\r\ndescription: CRLF skill\r\n---\r\nLine 1\r\nSpoof\rCheck\r\n"
     )
-    assert f.invoke("--text", "skills", "files", "crlf-doc").stdout == ""
+    assert f.invoke("skills", "files", "crlf-doc").stdout == ""
     if not WINDOWS:
         for name in ("first\r", "second"):
             (crlf_skill / name).write_text("resource", encoding="utf-8")
         assert f.value("skills", "files", "crlf-doc")["files"] == ["first\r", "second"]
-        assert f.invoke("--text", "skills", "files", "crlf-doc").stdout == "first\\r\nsecond\n"
-    shown = f.invoke("--text", "skills", "show", "crlf-doc").stdout
+        assert f.invoke("skills", "files", "crlf-doc").stdout == "first\\r\nsecond\n"
+    shown = f.invoke("skills", "show", "crlf-doc").stdout
     assert "\\r\n" not in shown and "\r" not in shown
     assert "Line 1\nSpoof\\rCheck\n" in shown
     assert not shown.endswith("\n\n")
-    read_guide = f.invoke("--text", "skills", "read", "ops", "references/guide.md").stdout
+    read_guide = f.invoke("skills", "read", "ops", "references/guide.md").stdout
     assert read_guide == "Keep the session open.\n"
 
 
@@ -1104,7 +1114,7 @@ def multimodal_media_and_inline_flag(f):
         env = dict(f.env, XDG_CACHE_HOME=str(xdg_cache), XDG_RUNTIME_DIR=str(long_rt))
         env.pop("MCPCLI_RUNTIME_DIR", None)
         res = subprocess.run(
-            [str(f.binary), "--config", str(f.config), "--oneshot", "call", "state", "mixed", "--args", '{"ok":true}'],
+            [str(f.binary), "--config", str(f.config), "--json", "--oneshot", "call", "state", "mixed", "--args", '{"ok":true}'],
             env=env, text=True, encoding="utf-8", capture_output=True, timeout=15,
         )
         assert res.returncode == 0, res.stderr
@@ -1113,10 +1123,10 @@ def multimodal_media_and_inline_flag(f):
         assert saved_xdg.parent.samefile(xdg_cache / "mcpcli" / "media")
         assert saved_xdg.read_bytes() == b"\x01\x02\x03"
 
-    text_full = f.invoke("--text", "call", "state", "multimodal")
-    assert "non-text" not in text_full.stderr
+    text_full = f.invoke("call", "state", "multimodal")
+    assert text_full.stderr == "", text_full.stderr
     assert "Resource [text/plain] file:///readme.txt:\nkeep-text" in text_full.stdout
-    text_links = f.invoke("--text", "call", "state", "multimodal", "--args", '{"mode":"text_resources"}')
+    text_links = f.invoke("call", "state", "multimodal", "--args", '{"mode":"text_resources"}')
     assert not text_links.stderr
     assert "Resource [text/plain] file:///docs/guide.txt:\ninline resource body" in text_links.stdout
     assert "Resource link [text/markdown] ref.md: https://example.invalid/ref.md" in text_links.stdout
@@ -1210,7 +1220,7 @@ def events_clean_sep3415_and_transport_header_rules(f):
             "transport": "http", "url": f"http://127.0.0.1:{srv.server_port}/mcp",
         }
         f.save_config()
-        http_res = f.invoke("--oneshot", "events", "list", "http_ev")
+        http_res = f.invoke("--json", "--oneshot", "events", "list", "http_ev")
         http_events = json.loads(http_res.stdout)["events"]
         assert [ev["name"] for ev in http_events] == ["good.event"]
         assert "bad.header.event" in http_res.stderr and "x-mcp-header" in http_res.stderr
@@ -1513,7 +1523,7 @@ def oauth_cli_login_refresh_diagnostics_and_logout(f):
         assert err401["data"]["requiredScopes"] == ["mcp:read"]
         assert err401["data"]["hint"] == "run: mcpcli auth login oauth_srv"
 
-        login_proc = f.start("auth", "login", "oauth_srv", "--no-browser", timeout=15)
+        login_proc = f.start("--json", "auth", "login", "oauth_srv", "--no-browser", timeout=15)
         hdr_line = readline_with_timeout(login_proc.stderr, 5)
         assert "Authorize oauth_srv" in hdr_line
         auth_url = readline_with_timeout(login_proc.stderr, 5).strip()
@@ -1543,7 +1553,7 @@ def oauth_cli_login_refresh_diagnostics_and_logout(f):
         assert err403["data"]["requiredScopes"] == ["mcp:read", "mcp:admin"]
         assert "run: mcpcli auth login oauth_srv" in err403["message"]
 
-        bad_proc = f.start("auth", "login", "oauth_srv", "--client-id", "dyn_client_1",
+        bad_proc = f.start("--json", "auth", "login", "oauth_srv", "--client-id", "dyn_client_1",
                            "--no-browser", timeout=15, open_stdin=True)
         readline_with_timeout(bad_proc.stderr, 5)
         bad_auth_url = readline_with_timeout(bad_proc.stderr, 5).strip()
@@ -1555,7 +1565,7 @@ def oauth_cli_login_refresh_diagnostics_and_logout(f):
         assert "state" in error_value(subprocess.CompletedProcess([], 4, bad_out, bad_err))["message"]
         assert oauth_state["dcr_calls"] == 1
 
-        paste_proc = f.start("--text", "auth", "login", "oauth_srv", "--scope", "mcp:read",
+        paste_proc = f.start("auth", "login", "oauth_srv", "--scope", "mcp:read",
                              "--scope", "mcp:admin", "--no-browser", timeout=15, open_stdin=True)
         readline_with_timeout(paste_proc.stderr, 5)
         step_auth_url = readline_with_timeout(paste_proc.stderr, 5).strip()
@@ -1602,14 +1612,14 @@ def oauth_cli_login_refresh_diagnostics_and_logout(f):
         assert results == ["ok:ping"] * len(sessions)
         assert oauth_state["refresh_calls"] == 2, f"expected one refresh across daemon processes, got {oauth_state['refresh_calls']}"
 
-        st_one = f.invoke("auth", "status", "oauth_srv")
+        st_one = f.invoke("--json", "auth", "status", "oauth_srv")
         assert "SECRET_" not in st_one.stdout
         st_json = json.loads(st_one.stdout)
         assert st_json["authenticated"] is True and st_json["scopes"] == ["mcp:read", "mcp:admin"]
         st_all = f.value("auth", "status")
         assert len(st_all["servers"]) == 2
 
-        slow_call = f.start("call", "oauth_srv", "slow_ping")
+        slow_call = f.start("--json", "call", "oauth_srv", "slow_ping")
         assert slow_call_started.wait(5), "slow call did not reach the server"
         started = time.monotonic()
         logout_res = f.value("auth", "logout", "oauth_srv", timeout=1)
@@ -1671,7 +1681,7 @@ def v07_call_dual_clock_progress_and_force_reset(f):
     # reset --force interrupts an in-flight long call promptly.
     before_waiting = len(f.events("waiting"))
     inflight = f.start(
-        "call", "state", "progress_wait",
+        "--json", "call", "state", "progress_wait",
         "--args", json.dumps({"ticks": 60, "interval": 0.3}),
         timeout=2,
     )
@@ -1714,16 +1724,16 @@ def v07_config_validate_enabled_and_server_timeout(f):
     val = f.value("config", "validate", timeout=None)
     assert val == {"valid": True, "servers": 3, "enabledServers": 1, "skills": 1, "warnings": []}
     assert not f.runtime.exists(), "config validate must not create runtime dir or start daemon"
-    val_text = f.invoke("--text", "config", "validate", timeout=None).stdout
+    val_text = f.invoke("config", "validate", timeout=None).stdout
     assert "valid: true" in val_text and "servers: 3 (1 enabled)" in val_text and "skills: 1" in val_text
 
-    # Catalog and search expose enabled boolean and mark disabled servers in --text.
+    # Catalog and search expose enabled boolean and mark disabled servers in default text.
     cat = f.value("catalog", timeout=None)
     by_name = {srv["name"]: srv for srv in cat["servers"]}
     assert by_name["state"]["enabled"] is True
     assert by_name["disabled_stdio"]["enabled"] is False
     assert by_name["disabled_http"]["enabled"] is False
-    cat_text = f.invoke("--text", "catalog", timeout=None).stdout
+    cat_text = f.invoke("catalog", timeout=None).stdout
     assert "server disabled_stdio [disabled]\tDisabled local server" in cat_text
     assert "server state\tStateful acceptance fixture" in cat_text
 
@@ -1766,7 +1776,7 @@ def v07_config_validate_enabled_and_server_timeout(f):
     assert status["servers"]["disabled_http"]["state"] == "disabled"
 
     # Per-server timeout also governs --stdin argument reading when --timeout is omitted.
-    stdin_proc = f.start("call", "state", "echo", "--stdin", timeout=None, open_stdin=True)
+    stdin_proc = f.start("--json", "call", "state", "echo", "--stdin", timeout=None, open_stdin=True)
     started = time.monotonic()
     stdin_proc.stdin.write('{"unfinished":')
     stdin_proc.stdin.flush()
@@ -1814,8 +1824,8 @@ def v07_tools_filter_and_summary(f):
         "annotations": {"readOnlyHint": True},
     }]
 
-    # --text renders flattened --filter/--summary output cleanly.
-    text = f.invoke("--text", "tools", "state", "--filter", "progress_wait", "--summary").stdout
+    # Default text renders flattened --filter/--summary output cleanly.
+    text = f.invoke("tools", "state", "--filter", "progress_wait", "--summary").stdout
     assert text == "progress_wait\nProgress Wait Summary Line\n"
 
 
@@ -1911,7 +1921,7 @@ def v07_auth_login_flags_and_conflicts(f):
             cb_port = probe.getsockname()[1]
 
         proc = f.start(
-            "auth", "login", "dcr_srv",
+            "--json", "auth", "login", "dcr_srv",
             "--callback-port", str(cb_port),
             "--callback-path", "/custom/cb",
             "--client-name", "my-custom-cli",
@@ -2061,20 +2071,20 @@ def v09_cross_server_grep(f):
     cs = f.value("grep", "READ", "--server", "alpha", "--server", "beta", "--case-sensitive")
     assert [(m["server"], m["name"]) for m in cs["matches"]] == [("beta", "list_tables")]
 
-    # --text output: matches, multiline folding against row forgery, zero matches, and stderr error line.
-    txt = f.invoke("--text", "grep", "read_file", "--server", "alpha")
+    # Default text output: matches, multiline folding against row forgery, zero matches, and stderr error line.
+    txt = f.invoke("grep", "read_file", "--server", "alpha")
     assert txt.stdout == "alpha / read_file\tRead a UTF-8 file\nalpha / write_file\tWrite file; see read_file\n"
     assert txt.stderr == ""
 
-    fold_txt = f.invoke("--text", "grep", "Zeta_Read", "--server", "alpha")
+    fold_txt = f.invoke("grep", "Zeta_Read", "--server", "alpha")
     assert fold_txt.stdout == "alpha / Zeta_Read\tUppercase name forged_srv / forged_tool check\n"
     assert res["matches"][0]["description"] == "Uppercase name forged_srv / forged_tool check"
 
-    empty_txt = f.invoke("--text", "grep", "no_such_tool_xyz", "--server", "alpha")
+    empty_txt = f.invoke("grep", "no_such_tool_xyz", "--server", "alpha")
     assert empty_txt.stdout == ""
     assert empty_txt.stderr == ""
 
-    partial_txt = f.invoke("--text", "grep", "read_file", "--server", "alpha", "--server", "broken")
+    partial_txt = f.invoke("grep", "read_file", "--server", "alpha", "--server", "broken")
     assert "alpha / read_file\tRead a UTF-8 file\n" in partial_txt.stdout
     assert "broken" in partial_txt.stderr
 
@@ -2204,13 +2214,13 @@ def v09_cross_server_grep(f):
 
     # Exit code priority: 5 when 0 succeeded and all errors are timeout; 4 when 0 succeeded and non-timeout error.
     f.value("daemon", "start", session="timeout-only", timeout=None)
-    only_timeout = f.invoke("grep", "read", "--server", "slow", timeout=1, session="timeout-only", code=5)
+    only_timeout = f.invoke("--json", "grep", "read", "--server", "slow", timeout=1, session="timeout-only", code=5)
     timeout_json = json.loads(only_timeout.stdout)
     assert timeout_json["matches"] == []
     assert timeout_json["errors"][0]["server"] == "slow"
     assert timeout_json["errors"][0]["error"]["code"] == 5
 
-    non_timeout = f.invoke("grep", "read", "--server", "broken", timeout=5, session="broken-only", code=4)
+    non_timeout = f.invoke("--json", "grep", "read", "--server", "broken", timeout=5, session="broken-only", code=4)
     broken_json = json.loads(non_timeout.stdout)
     assert broken_json["matches"] == []
     assert broken_json["errors"][0]["server"] == "broken"
@@ -2466,7 +2476,7 @@ def v09_oauth_cimd_and_client_credentials(f):
         # CIMD supported by AS -> succeeds using CIMD URL as client_id without DCR.
         with lock:
             state["cimd_supported"] = True
-        proc = f.start("auth", "login", "cimd_srv", "--no-browser", timeout=15)
+        proc = f.start("--json", "auth", "login", "cimd_srv", "--no-browser", timeout=15)
         readline_with_timeout(proc.stderr, 5)
         auth_url = readline_with_timeout(proc.stderr, 5).strip()
         with urllib.request.urlopen(auth_url, timeout=5) as resp:
@@ -2597,18 +2607,18 @@ def v09_generic_resources(f):
     }
     f.save_config()
 
-    # Daemon path: list (2 pages), templates (via alias 'resource'), and --text output.
+    # Daemon path: list (2 pages), templates (via alias 'resource'), and default text output.
     listed = f.value("resources", "list", "res")
     assert len(listed["pages"]) == 2
     assert listed["pages"][0]["resources"][0]["uri"] == "file:///doc.txt"
     assert listed["pages"][1]["resources"][0]["uri"] == "file:///bundle.bin"
 
-    list_txt = f.invoke("--text", "resources", "list", "res").stdout
+    list_txt = f.invoke("resources", "list", "res").stdout
     assert list_txt == "file:///doc.txt\tdoc [text/plain]\nfile:///bundle.bin\tbundle\n"
 
     tmpls = f.value("resource", "templates", "res")
     assert tmpls["pages"][0]["resourceTemplates"][0]["uriTemplate"] == "file:///items/{id}"
-    tmpl_txt = f.invoke("--text", "resource", "templates", "res").stdout
+    tmpl_txt = f.invoke("resource", "templates", "res").stdout
     assert tmpl_txt == "file:///items/{id}\titem [application/json]\n"
 
     # Multi-item contents[] (text + 2 blobs): default atomic save -> {result, savedMedia}.
@@ -2619,10 +2629,16 @@ def v09_generic_resources(f):
     assert Path(read_saved["savedMedia"][0]["savedPath"]).read_bytes() == b"\x01\x02\x03"
     assert Path(read_saved["savedMedia"][1]["savedPath"]).read_bytes() == b"%PDF-1.4"
 
-    read_txt = f.invoke("--text", "resources", "read", "res", "file:///bundle.bin").stdout
+    read_txt = f.invoke("resources", "read", "res", "file:///bundle.bin").stdout
     assert "bundle header\n" in read_txt
     assert "Saved resource [image/png] (3 B): " in read_txt
     assert "Saved resource [application/pdf] (8 B): " in read_txt
+
+    read_inline_txt = f.invoke("resources", "read", "res", "file:///bundle.bin", "--inline-media")
+    assert read_inline_txt.stderr == "", read_inline_txt.stderr
+    assert "bundle header\n" in read_inline_txt.stdout
+    assert "[inline resource image/png (4 base64 chars); pass --json for raw payload]" in read_inline_txt.stdout
+    assert "[inline resource application/pdf (12 base64 chars); pass --json for raw payload]" in read_inline_txt.stdout
 
     # --inline-media returns raw lossless contents[] without writing new media files.
     media_dir = f.runtime / "media"
@@ -2760,7 +2776,7 @@ def daemon_reload_mismatch_and_pre_reload_upgrade(f):
         with alt_binary.open("ab") as out:
             out.write(b"\0")
         proc = subprocess.run(
-            [str(alt_binary), "--config", str(f.config), "--session", "default", "daemon", "reload"],
+            [str(alt_binary), "--config", str(f.config), "--session", "default", "--json", "daemon", "reload"],
             env=f.env, text=True, encoding="utf-8", capture_output=True, timeout=15,
         )
         assert proc.returncode == 6, f"expected exit 6, got {proc.returncode}: {proc.stderr}"
@@ -2851,6 +2867,257 @@ def daemon_reload_mismatch_and_pre_reload_upgrade(f):
             os.close(lock_fd)
 
 
+def agent_ergonomics_default_text_diagnostics_and_kv_operators(f):
+    # 1. Removed --text flag exits with usage code 2.
+    removed = f.invoke("--text", "catalog", code=2)
+    assert not removed.stdout
+    assert "--text" in removed.stderr
+
+    # Custom stdio server covering: compact vs complex inspect, -32602 on call vs resources/read,
+    # schema_mismatch, echo, mixed media + structuredContent, and a crashing server for stderr_tail.
+    ergo_script = f.root / "ergo_server.py"
+    ergo_script.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+
+TOOLS = [
+    {
+        "name": "compact_tool",
+        "description": "Compact schema tool",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query"},
+                "limit": {"type": "integer", "default": 10},
+                "mode": {"enum": ["fast", "deep"]},
+                "tags": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "complex_tool",
+        "description": "Complex schema tool",
+        "inputSchema": {
+            "type": "object",
+            "oneOf": [{"required": ["a"]}, {"required": ["b"]}],
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+        },
+    },
+    {
+        "name": "invalid_params_tool",
+        "description": "Always returns JSON-RPC -32602",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "echo",
+        "description": "Echo arguments",
+        "inputSchema": {"type": "object"},
+    },
+]
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    rid = req.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {"tools": {}, "resources": {}},
+            "serverInfo": {"name": "ergo-srv", "version": "1.2.3"},
+        }})
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}})
+    elif method == "tools/call":
+        name = req["params"]["name"]
+        args = req["params"].get("arguments", {})
+        if name == "invalid_params_tool":
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "bad param value"}})
+        else:
+            send({"jsonrpc": "2.0", "id": rid, "result": {
+                "content": [{"type": "text", "text": json.dumps(args, sort_keys=True)}],
+                "structuredContent": args,
+            }})
+    elif method == "resources/read":
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "bad resource uri"}})
+    elif rid is not None:
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "not found"}})
+""",
+        encoding="utf-8",
+    )
+
+    crash_script = f.root / "crash_server.py"
+    crash_script.write_text(
+        """#!/usr/bin/env python3
+import sys
+sys.stderr.write("fatal startup boom line 1\\nfatal startup boom line 2\\n")
+sys.stderr.flush()
+sys.exit(1)
+""",
+        encoding="utf-8",
+    )
+
+    f.settings["servers"]["ergo"] = {
+        "transport": "stdio",
+        "command": sys.executable,
+        "args": [str(ergo_script)],
+        "description": "Ergonomics test server",
+    }
+    f.settings["servers"]["crash"] = {
+        "transport": "stdio",
+        "command": sys.executable,
+        "args": [str(crash_script)],
+        "description": "Crashing stdio server",
+    }
+    f.save_config()
+
+    # 2. Default text output: catalog, server summary, inspect compact + complex fallback.
+    cat_txt = f.invoke("catalog")
+    assert cat_txt.stderr == ""
+    assert "server ergo\tErgonomics test server" in cat_txt.stdout
+    assert "skill ops\t" in cat_txt.stdout
+
+    srv_txt = f.invoke("server", "ergo")
+    assert srv_txt.stderr == ""
+    assert "ergo-srv 1.2.3 (protocol 2025-11-25)" in srv_txt.stdout
+    assert "Capabilities:" in srv_txt.stdout
+
+    compact_txt = f.invoke("inspect", "ergo", "compact_tool")
+    assert compact_txt.stderr == ""
+    assert compact_txt.stdout.startswith("compact_tool\n\nCompact schema tool\n\nParameters (additionalProperties: false):\n")
+    assert "- limit: integer = 10\n" in compact_txt.stdout
+    assert '- mode: enum("fast", "deep")\n' in compact_txt.stdout
+    assert "- query*: string - Search query\n" in compact_txt.stdout
+    assert "- tags: array<string>\n" in compact_txt.stdout
+
+    complex_txt = f.invoke("inspect", "ergo", "complex_tool")
+    assert complex_txt.stderr == ""
+    assert "Input schema:\n" in complex_txt.stdout
+    assert '"oneOf"' in complex_txt.stdout
+
+    # 3. Default text stderr diagnostics: error[<kind>], stderr_tail, hints (and non-call -32602).
+    crash_err = f.invoke("--oneshot", "tools", "crash", code=4)
+    assert not crash_err.stdout
+    assert crash_err.stderr.startswith("error[")
+    assert "stderr_tail:" in crash_err.stderr
+    assert "fatal startup boom line 2" in crash_err.stderr
+
+    unknown_err = f.invoke("inspect", "ergo", "does_not_exist", code=2)
+    assert not unknown_err.stdout
+    assert unknown_err.stderr.startswith("error[unknown_tool]: ")
+    assert "hint: run 'mcpcli tools ergo --summary' or 'mcpcli grep does_not_exist'" in unknown_err.stderr
+
+    bad_schema_file = f.root / "bad_schema.json"
+    bad_schema_file.write_text(
+        json.dumps({"type": "object", "properties": {"other": {"type": "string"}}, "required": ["other"]}),
+        encoding="utf-8",
+    )
+    mismatch_err = f.invoke(
+        "call", "ergo", "compact_tool",
+        "--schema", str(bad_schema_file),
+        "--schema-mode", "exact",
+        "query=hello",
+        code=2,
+    )
+    assert not mismatch_err.stdout
+    assert mismatch_err.stderr.startswith("error[schema_mismatch]: ")
+    assert "hint: run 'mcpcli inspect ergo compact_tool' to view the live schema" in mismatch_err.stderr
+
+    rpc_call_err = f.invoke("call", "ergo", "invalid_params_tool", code=4)
+    assert not rpc_call_err.stdout
+    assert rpc_call_err.stderr.startswith("error[mcp_protocol]: ")
+    assert "hint: check parameter names and types with 'mcpcli inspect ergo invalid_params_tool'" in rpc_call_err.stderr
+
+    rpc_res_err = f.invoke("resources", "read", "ergo", "file:///bad", code=4)
+    assert not rpc_res_err.stdout
+    assert rpc_res_err.stderr.startswith("error[mcp_protocol]: ")
+    assert "hint:" not in rpc_res_err.stderr
+
+    ev_err = f.invoke("events", "stream", "unknown_srv", "ev", code=2)
+    assert not ev_err.stdout
+    assert ev_err.stderr.startswith("error[unknown_server]: ")
+
+    # 4. Orthogonal positional KV operators: KEY=VALUE, KEY:=VALUE, KEY@=-, KEY@=PATH.
+    kv_res = f.value(
+        "call", "ergo", "echo",
+        "num=123", "flag=true", "handle=@octocat", "nil=null", "arr=[1,2]",
+        "count:=42", "enabled:=true", 'tags:=["a","b"]',
+    )["result"]["structuredContent"]
+    assert kv_res == {
+        "num": "123",
+        "flag": "true",
+        "handle": "@octocat",
+        "nil": "null",
+        "arr": "[1,2]",
+        "count": 42,
+        "enabled": True,
+        "tags": ["a", "b"],
+    }, kv_res
+
+    # KEY:=VALUE strict JSON rejects invalid or empty JSON with exit 2.
+    for bad_spec in ("bad:=notjson", "bad:="):
+        err = f.invoke("call", "ergo", "echo", bad_spec, code=2)
+        assert not err.stdout and err.stderr.startswith("error[arguments]: ")
+
+    # KEY@=- reads raw multiline UTF-8 from stdin (use raw bytes so Windows does not translate LF -> CRLF); empty stdin -> "".
+    multiline = "line 1\nline 2 中文\n"
+    raw_stdin_proc = subprocess.run(
+        f.command("--json", "call", "ergo", "echo", "body@=-"),
+        input=multiline.encode("utf-8"),
+        capture_output=True,
+        env=f.env,
+        timeout=15,
+        check=False,
+    )
+    assert raw_stdin_proc.returncode == 0, raw_stdin_proc.stderr.decode("utf-8", errors="replace")
+    stdin_res = json.loads(raw_stdin_proc.stdout.decode("utf-8"))["result"]["structuredContent"]
+    assert stdin_res == {"body": multiline}
+
+    empty_stdin_res = f.value("call", "ergo", "echo", "body@=-", input_text="")["result"]["structuredContent"]
+    assert empty_stdin_res == {"body": ""}
+
+    # Duplicate @=- rejected with exit 2.
+    dup_stdin = f.invoke("call", "ergo", "echo", "a@=-", "b@=-", input_text="hi", code=2)
+    assert not dup_stdin.stdout and dup_stdin.stderr.startswith("error[arguments]: ")
+
+    # KEY@=PATH reads regular UTF-8 file (write raw bytes so Windows preserves LF).
+    good_file = f.root / "note.txt"
+    good_file.write_bytes(b"hello\nworld\n")
+    file_res = f.value("call", "ergo", "echo", f"content@={good_file}")["result"]["structuredContent"]
+    assert file_res == {"content": "hello\nworld\n"}
+
+    # Non-UTF-8 file rejected with exit 2.
+    bad_utf8 = f.root / "bad_utf8.bin"
+    bad_utf8.write_bytes(b"\xff\xfe\xfd")
+    utf8_err = f.invoke("call", "ergo", "echo", f"content@={bad_utf8}", code=2)
+    assert not utf8_err.stdout and utf8_err.stderr.startswith("error[arguments]: ")
+
+    # Cumulative @=PATH > 1 MiB rejected with exit 2.
+    big_a = f.root / "big_a.txt"
+    big_b = f.root / "big_b.txt"
+    big_a.write_bytes(b"a" * (600 * 1024))
+    big_b.write_bytes(b"b" * (600 * 1024))
+    big_err = f.invoke("call", "ergo", "echo", f"a@={big_a}", f"b@={big_b}", code=2)
+    assert not big_err.stdout and big_err.stderr.startswith("error[arguments]: ")
+
+    # FIFO rejected on Unix with exit 2.
+    if not WINDOWS:
+        fifo = f.root / "pipe.fifo"
+        os.mkfifo(fifo)
+        fifo_err = f.invoke("call", "ergo", "echo", f"content@={fifo}", code=2)
+        assert not fifo_err.stdout and fifo_err.stderr.startswith("error[arguments]: ")
+
+
 CASES = [
     raw_semantic_disclosure, offline_skills, global_agents, state_and_discovery, json_inputs_and_outputs, multimodal_media_and_inline_flag, session_and_restart,
     changed_and_deleted_config, simultaneous_startup, timeout_and_disconnect,
@@ -2877,6 +3144,7 @@ CASES = [
     v09_generic_resources,
     daemon_reload_lifecycle_and_fail_closed,
     daemon_reload_mismatch_and_pre_reload_upgrade,
+    agent_ergonomics_default_text_diagnostics_and_kv_operators,
 ]
 
 
