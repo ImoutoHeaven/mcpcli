@@ -1,5 +1,6 @@
 use serde::ser::SerializeMap;
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
 use std::io::{self, Write};
 
 pub const BUILTIN_SKILL_NAME: &str = "mcpcli";
@@ -8,13 +9,13 @@ pub const BUILTIN_SKILL_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const BUILTIN_SKILL_MD: &str = concat!(
     "---\n",
     "name: mcpcli\n",
-    "description: Discover configured MCP servers and skills, search tools across servers, inspect tool schemas, call tools with typed KEY:=VALUE arguments, read MCP resources, manage async MCP tasks, and authenticate over OAuth.\n",
+    "description: Discover configured MCP servers and skills, search tools across servers, inspect tool schemas, call tools with KEY=VALUE, KEY:=VALUE, and KEY@= arguments, read MCP resources, manage async MCP tasks, and authenticate over OAuth.\n",
     "version: \"",
     env!("CARGO_PKG_VERSION"),
     "\"\n",
     "---\n\n",
     "# mcpcli\n\n",
-    "Default output is a single JSON value on stdout. Pass `--text` for escaped terminal text.\n\n",
+    "Default output is compact, terminal-safe text on stdout (except `events stream`, which emits NDJSON). Pass `--json` for strict JSON output and JSON stderr diagnostics.\n\n",
     "## Discovery\n\n",
     "1. Run `mcpcli catalog` to read the configured global `AGENTS.md`, local skills, and server list without starting or connecting to any server. Use `mcpcli search <query>` to filter that offline catalog.\n",
     "2. Run `mcpcli grep <pattern>` to search live tool names and descriptions across enabled servers.\n",
@@ -28,25 +29,27 @@ pub const BUILTIN_SKILL_MD: &str = concat!(
     "Pin an expected tool snapshot or raw input schema file with `--schema <file>` on `inspect` or `call`:\n\n",
     "```bash\n",
     "mcpcli inspect <server> <tool> --schema tool.json\n",
-    "mcpcli call <server> <tool> --schema tool.json --schema-mode exact query:=rust\n",
+    "mcpcli call <server> <tool> --schema tool.json --schema-mode exact query=rust\n",
     "```\n\n",
     "`--schema-mode` defaults to `compatible`, which allows backward-compatible changes such as new optional input fields or widening `integer` to `number`. Use `exact` for normalized deep equality. A mismatch exits with code `2` before sending `tools/call`.\n\n",
     "## Calling tools\n\n",
-    "Pass arguments as `KEY:=VALUE` pairs, `--args <json>`, `--args-file <path>`, or `--stdin`. Each `VALUE` parses as lossless JSON when valid and falls back to a string otherwise. Use `--` before keys that start with `-`:\n\n",
+    "Pass arguments as positional pairs (`KEY=VALUE` for literal strings, `KEY:=VALUE` for strict JSON values, `KEY@=-` for raw UTF-8 stdin, `KEY@=PATH` for a raw UTF-8 file), or pass a full JSON object via `--args <json>`, `--args-file <path>`, or `--stdin`. At most one `KEY@=-` binding is allowed per call. Use `--` before keys that start with `-`:\n\n",
     "```bash\n",
-    "mcpcli call <server> <tool> query:=mcpcli limit:=10 enabled:=true\n",
+    "mcpcli call <server> <tool> query=mcpcli limit:=10 enabled:=true\n",
+    "mcpcli call <server> <tool> body@=- < prompt.txt\n",
+    "mcpcli call <server> <tool> content@=README.md\n",
     "mcpcli call <server> <tool> -- -flag:=1\n",
     "```\n\n",
     "## Async MCP tasks\n\n",
     "`mcpcli call` polls `resultType: \"task\"` responses until completion by default. Use `--detach` to return the task handle immediately, then manage it with `tasks` (alias `task`):\n\n",
     "```bash\n",
-    "mcpcli call <server> <tool> --detach query:=long_job\n",
+    "mcpcli call <server> <tool> --detach query=long_job\n",
     "mcpcli tasks get <server> <task_id> --wait --max-timeout 60\n",
     "mcpcli tasks update <server> <task_id> --args '{\"confirm\":true}'\n",
     "mcpcli tasks cancel <server> <task_id>\n",
     "```\n\n",
     "## Resources\n\n",
-    "List and read MCP resources with `resources` (alias `resource`). Binary blobs are saved to the media cache by default; pass `--inline-media` to return the raw MCP payload:\n\n",
+    "List and read MCP resources with `resources` (alias `resource`). Binary blobs are saved to the media cache by default; pass `--inline-media` (with `--json` for raw base64 payloads) to keep media inline:\n\n",
     "```bash\n",
     "mcpcli resources list <server>\n",
     "mcpcli resources templates <server>\n",
@@ -99,6 +102,206 @@ impl serde::Serialize for ObjectWithout<'_> {
     }
 }
 
+fn is_primitive_schema_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "string" | "integer" | "number" | "boolean" | "null" | "array" | "object"
+    )
+}
+
+struct CompactInputSchema<'a> {
+    properties: Option<&'a Map<String, Value>>,
+    required: BTreeSet<&'a str>,
+    additional_properties_false: bool,
+}
+
+impl<'a> CompactInputSchema<'a> {
+    fn parse(schema: &'a Value) -> Option<Self> {
+        let obj = schema.as_object()?;
+        if !obj.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "type" | "properties" | "required" | "additionalProperties" | "$schema"
+            )
+        }) {
+            return None;
+        }
+        if obj.get("type").and_then(Value::as_str) != Some("object") {
+            return None;
+        }
+        let additional_properties_false = match obj.get("additionalProperties") {
+            None => false,
+            Some(Value::Bool(b)) => !*b,
+            Some(_) => return None,
+        };
+        let properties = match obj.get("properties") {
+            None => None,
+            Some(Value::Object(map)) => {
+                if map.keys().any(|key| {
+                    key.chars()
+                        .any(|c| matches!(c, '\r' | '\n' | '\t') || is_terminal_hazard(c))
+                }) {
+                    return None;
+                }
+                Some(map)
+            }
+            Some(_) => return None,
+        };
+        let mut required = BTreeSet::new();
+        if let Some(req_val) = obj.get("required") {
+            let req_arr = req_val.as_array()?;
+            for item in req_arr {
+                let name = item.as_str()?;
+                if !properties.is_some_and(|props| props.contains_key(name)) {
+                    return None;
+                }
+                required.insert(name);
+            }
+        }
+        Some(Self {
+            properties,
+            required,
+            additional_properties_false,
+        })
+    }
+}
+
+struct CompactProperty<'a> {
+    type_expr: String,
+    default: Option<&'a Value>,
+    description: Option<&'a str>,
+}
+
+impl<'a> CompactProperty<'a> {
+    fn parse(prop: &'a Value) -> Option<Self> {
+        let obj = prop.as_object()?;
+        if !obj.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "type" | "enum" | "default" | "description" | "items"
+            )
+        }) {
+            return None;
+        }
+
+        let type_val = obj.get("type");
+        let enum_val = obj.get("enum");
+        let items_val = obj.get("items");
+
+        let type_expr = match (type_val, enum_val) {
+            (Some(ty), None) => match ty {
+                Value::String(s) if is_primitive_schema_type(s) => {
+                    if let Some(items) = items_val {
+                        if s != "array" {
+                            return None;
+                        }
+                        let items_obj = items.as_object()?;
+                        if items_obj.len() != 1 {
+                            return None;
+                        }
+                        let item_ty = items_obj.get("type").and_then(Value::as_str)?;
+                        if !is_primitive_schema_type(item_ty) {
+                            return None;
+                        }
+                        format!("array<{item_ty}>")
+                    } else {
+                        s.clone()
+                    }
+                }
+                Value::Array(arr) if !arr.is_empty() => {
+                    if items_val.is_some() {
+                        return None;
+                    }
+                    let mut types: Vec<&str> = Vec::with_capacity(arr.len());
+                    for elem in arr {
+                        let s = elem.as_str()?;
+                        if !is_primitive_schema_type(s) || types.contains(&s) {
+                            return None;
+                        }
+                        types.push(s);
+                    }
+                    types.join("|")
+                }
+                _ => return None,
+            },
+            (None, Some(Value::Array(arr))) if !arr.is_empty() => {
+                if items_val.is_some() {
+                    return None;
+                }
+                let mut expr = String::from("enum(");
+                for (i, item) in arr.iter().enumerate() {
+                    if i > 0 {
+                        expr.push_str(", ");
+                    }
+                    let encoded = serde_json::to_string(item).ok()?;
+                    expr.push_str(&encoded);
+                }
+                expr.push(')');
+                expr
+            }
+            _ => return None,
+        };
+
+        let description = match obj.get("description") {
+            None => None,
+            Some(Value::String(s)) if !s.contains(['\n', '\r']) => Some(s.as_str()),
+            Some(_) => return None,
+        };
+
+        Some(Self {
+            type_expr,
+            default: obj.get("default"),
+            description,
+        })
+    }
+}
+
+fn write_compact_parameters(
+    stdout: &mut impl Write,
+    schema: &CompactInputSchema<'_>,
+) -> io::Result<()> {
+    let Some(properties) = schema.properties.filter(|props| !props.is_empty()) else {
+        stdout.write_all(b"Parameters: (none)")?;
+        if schema.additional_properties_false {
+            stdout.write_all(b" (additionalProperties: false)")?;
+        }
+        return stdout.write_all(b"\n");
+    };
+
+    if schema.additional_properties_false {
+        stdout.write_all(b"Parameters (additionalProperties: false):\n")?;
+    } else {
+        stdout.write_all(b"Parameters:\n")?;
+    }
+
+    let mut keys: Vec<&str> = properties.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    for key in keys {
+        let prop = &properties[key];
+        stdout.write_all(b"- ")?;
+        write_single_line(stdout, key)?;
+        if schema.required.contains(key) {
+            stdout.write_all(b"*")?;
+        }
+        stdout.write_all(b": ")?;
+        if let Some(compact) = CompactProperty::parse(prop) {
+            write_single_line(stdout, &compact.type_expr)?;
+            if let Some(default) = compact.default {
+                stdout.write_all(b" = ")?;
+                write_compact_text_json(stdout, default)?;
+            }
+            if let Some(description) = compact.description.filter(|d| !d.trim().is_empty()) {
+                stdout.write_all(b" - ")?;
+                write_single_line(stdout, description)?;
+            }
+        } else {
+            write_compact_text_json(stdout, prop)?;
+        }
+        stdout.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
 /// Inspect exact schemas while retaining their existing owned payload.
 pub fn write_tool(stdout: &mut impl Write, tool: &Value) -> io::Result<()> {
     let Some(object) = tool.as_object() else {
@@ -115,22 +318,41 @@ pub fn write_tool(stdout: &mut impl Write, tool: &Value) -> io::Result<()> {
     stdout.write_all(title.as_bytes())?;
     let mut emitted = !title.is_empty();
     let mut ends_with_lf = false;
-    if let Some(description) = object.get("description").and_then(Value::as_str) {
+    if let Some(description) = object
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         stdout.write_all(b"\n\n")?;
         write_safe_text(stdout, description)?;
         emitted = true;
-        ends_with_lf = description.is_empty() || description.ends_with('\n');
+        ends_with_lf = description.ends_with('\n');
     }
     if let Some(schema) = object.get("inputSchema") {
-        stdout.write_all(b"\n\nInput schema:\n")?;
-        write_text_json(stdout, schema)?;
+        stdout.write_all(if ends_with_lf { b"\n" } else { b"\n\n" })?;
+        if let Some(compact) = CompactInputSchema::parse(schema) {
+            write_compact_parameters(stdout, &compact)?;
+            emitted = true;
+            ends_with_lf = true;
+        } else {
+            stdout.write_all(b"Input schema:\n")?;
+            write_compact_text_json(stdout, schema)?;
+            emitted = true;
+            ends_with_lf = false;
+        }
+    }
+    if let Some(output_schema) = object.get("outputSchema") {
+        stdout.write_all(if ends_with_lf { b"\n" } else { b"\n\n" })?;
+        stdout.write_all(b"Output schema:\n")?;
+        write_compact_text_json(stdout, output_schema)?;
         emitted = true;
         ends_with_lf = false;
     }
-    let excluded = ["name", "description", "inputSchema"];
+    let excluded = ["name", "description", "inputSchema", "outputSchema"];
     if object.keys().any(|key| !excluded.contains(&key.as_str())) {
-        stdout.write_all(b"\n\nMetadata:\n")?;
-        write_text_json(stdout, &ObjectWithout(object, &excluded))?;
+        stdout.write_all(if ends_with_lf { b"\n" } else { b"\n\n" })?;
+        stdout.write_all(b"Metadata:\n")?;
+        write_compact_text_json(stdout, &ObjectWithout(object, &excluded))?;
         emitted = true;
         ends_with_lf = false;
     }
@@ -284,20 +506,30 @@ pub fn write_text_parts<'a>(
     Ok(())
 }
 
-pub fn write_text_json(stdout: &mut impl Write, value: &impl serde::Serialize) -> io::Result<()> {
-    struct SafeWriter<'a, W>(&'a mut W);
-    impl<W: Write> Write for SafeWriter<'_, W> {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            // Serde JSON writes complete UTF-8 string fragments and ASCII syntax.
-            let text = std::str::from_utf8(bytes).map_err(io::Error::other)?;
-            write_safe_text(self.0, text)?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            self.0.flush()
-        }
+struct SafeWriter<'a, W>(&'a mut W);
+
+impl<W: Write> Write for SafeWriter<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        // Serde JSON writes complete UTF-8 string fragments and ASCII syntax.
+        let text = std::str::from_utf8(bytes).map_err(io::Error::other)?;
+        write_safe_text(self.0, text)?;
+        Ok(bytes.len())
     }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+pub fn write_text_json(stdout: &mut impl Write, value: &impl serde::Serialize) -> io::Result<()> {
     serde_json::to_writer_pretty(SafeWriter(stdout), value).map_err(io::Error::other)
+}
+
+pub fn write_compact_text_json<T: serde::Serialize + ?Sized>(
+    out: &mut impl Write,
+    value: &T,
+) -> io::Result<()> {
+    serde_json::to_writer(SafeWriter(out), value).map_err(io::Error::other)
 }
 
 pub fn safe_text(text: &str) -> String {
@@ -632,11 +864,245 @@ mod tests {
         let schema = json!({"type":"object","properties":{"fooBar":{"$ref":"#/$defs/item"},"foo_bar":{"type":["string","null"]}},"$defs":{"item":{"oneOf":[{"type":"integer"},{"type":"string"}]}}});
         let tool = json!({"name":"complex","description":"Works with complex values.","inputSchema":schema,"outputSchema":{"type":"object"},"annotations":{"readOnlyHint":true},"_meta":{"vendor":"value"}});
         let rendered = render_tool(&tool);
-        assert!(rendered.contains(&serde_json::to_string_pretty(&schema).unwrap()));
-        assert!(rendered.contains("outputSchema"));
+        assert!(rendered.contains(&format!(
+            "\n\nInput schema:\n{}\n\nOutput schema:\n{{\"type\":\"object\"}}\n\nMetadata:\n",
+            serde_json::to_string(&schema).unwrap()
+        )));
         assert!(rendered.contains("readOnlyHint"));
         assert!(rendered.contains("vendor"));
         assert!(!rendered.contains("--foo-bar"));
+        // outputSchema is rendered in its own section, not duplicated in Metadata.
+        let metadata_section = rendered.split("\n\nMetadata:\n").nth(1).unwrap();
+        assert!(!metadata_section.contains("outputSchema"));
+    }
+
+    #[test]
+    fn write_compact_text_json_is_single_line_and_escapes_hazards() {
+        let value = json!({
+            "text": "line1\nline2\u{1b}[31m\u{85}\u{202e}rtl",
+            "n": 42
+        });
+        let mut out = Vec::new();
+        write_compact_text_json(&mut out, &value).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(!rendered.contains('\n'));
+        assert!(!rendered.contains('\r'));
+        assert!(!rendered.contains('\u{1b}'));
+        assert!(!rendered.contains('\u{85}'));
+        assert!(!rendered.contains('\u{202e}'));
+        assert!(rendered.contains("\\u001b[31m"));
+        assert!(rendered.contains("\\u{85}"));
+        assert!(rendered.contains("\\u{202e}"));
+        assert!(rendered.contains("\"n\":42"));
+    }
+
+    #[test]
+    fn inspect_renders_compact_parameters_and_property_variants() {
+        let tool = json!({
+            "name": "search_docs",
+            "description": "Search indexed documents.\n",
+            "inputSchema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["query", "tags"],
+                "properties": {
+                    "z_mode": {
+                        "enum": ["fast", "accurate", 2, null],
+                        "default": "fast",
+                        "description": "Search\tmode\u{202e}!"
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Search query"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "default": 10
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Filter tags"
+                    },
+                    "raw_list": {
+                        "type": "array"
+                    },
+                    "cursor": {
+                        "type": ["string", "null"],
+                        "default": null,
+                        "description": ""
+                    }
+                }
+            },
+            "outputSchema": {"type": "object", "properties": {"count": {"type": "integer"}}}
+        });
+        let rendered = render_tool(&tool);
+        let expected = concat!(
+            "search_docs\n\n",
+            "Search indexed documents.\n\n",
+            "Parameters (additionalProperties: false):\n",
+            "- cursor: string|null = null\n",
+            "- limit: integer = 10\n",
+            "- query*: string - Search query\n",
+            "- raw_list: array\n",
+            "- tags*: array<string> - Filter tags\n",
+            "- z_mode: enum(\"fast\", \"accurate\", 2, null) = \"fast\" - Search mode\\u{202e}!\n\n",
+            "Output schema:\n",
+            "{\"properties\":{\"count\":{\"type\":\"integer\"}},\"type\":\"object\"}\n",
+        );
+        assert_eq!(rendered, expected);
+    }
+
+    #[test]
+    fn inspect_renders_empty_parameters_and_omits_empty_description() {
+        let tool = json!({
+            "name": "ping",
+            "description": "",
+            "inputSchema": {"type": "object"}
+        });
+        assert_eq!(render_tool(&tool), "ping\n\nParameters: (none)\n");
+
+        let strict_empty = json!({
+            "name": "ping_strict",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }
+        });
+        assert_eq!(
+            render_tool(&strict_empty),
+            "ping_strict\n\nParameters: (none) (additionalProperties: false)\n"
+        );
+
+        let open_empty = json!({
+            "name": "ping_open",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": true
+            }
+        });
+        assert_eq!(
+            render_tool(&open_empty),
+            "ping_open\n\nParameters: (none)\n"
+        );
+    }
+
+    #[test]
+    fn inspect_falls_back_to_input_schema_when_top_level_ineligible() {
+        let ineligible_schemas = [
+            json!({"type": "string"}),
+            json!({"properties": {"a": {"type": "string"}}}),
+            json!({"type": "object", "additionalProperties": {"type": "string"}}),
+            json!({"type": "object", "properties": "not-an-object"}),
+            json!({"type": "object", "required": ["ghost"]}),
+            json!({"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a", "ghost"]}),
+            json!({"type": "object", "properties": {"a": {"type": "string"}}, "required": [123]}),
+            json!({"type": "object", "title": "SearchInput", "properties": {}}),
+            json!({"type": "object", "oneOf": [{"required": ["a"]}]}),
+            json!({"type": "object", "minProperties": 1}),
+            json!({"type": "object", "properties": {"bad\tkey": {"type": "string"}}}),
+            json!({"type": "object", "properties": {"bad\nkey": {"type": "string"}}}),
+            json!({"type": "object", "properties": {"bad\rkey": {"type": "string"}}}),
+            json!({"type": "object", "properties": {"bad\u{1b}key": {"type": "string"}}}),
+        ];
+        for schema in ineligible_schemas {
+            let tool = json!({"name": "t", "inputSchema": schema});
+            let rendered = render_tool(&tool);
+            assert_eq!(
+                rendered,
+                format!(
+                    "t\n\nInput schema:\n{}\n",
+                    serde_json::to_string(&schema).unwrap()
+                ),
+                "expected fallback for schema {schema}"
+            );
+        }
+
+        let bidi_schema =
+            json!({"type": "object", "properties": {"bad\u{202e}key": {"type": "string"}}});
+        let bidi_tool = json!({"name": "t", "inputSchema": bidi_schema});
+        assert_eq!(
+            render_tool(&bidi_tool),
+            "t\n\nInput schema:\n{\"properties\":{\"bad\\u{202e}key\":{\"type\":\"string\"}},\"type\":\"object\"}\n"
+        );
+    }
+
+    #[test]
+    fn inspect_omits_separator_for_tab_and_whitespace_only_descriptions() {
+        let tool = json!({
+            "name": "tabs",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab_only": {"type": "string", "description": "\t"},
+                    "tabs_and_spaces": {"type": "integer", "default": 5, "description": " \t  \t "}
+                }
+            }
+        });
+        assert_eq!(
+            render_tool(&tool),
+            concat!(
+                "tabs\n\n",
+                "Parameters:\n",
+                "- tab_only: string\n",
+                "- tabs_and_spaces: integer = 5\n",
+            )
+        );
+    }
+
+    #[test]
+    fn inspect_falls_back_per_property_when_property_ineligible() {
+        let tool = json!({
+            "name": "mixed",
+            "inputSchema": {
+                "type": "object",
+                "required": ["constrained", "multiline"],
+                "properties": {
+                    "ok": {"type": "boolean", "default": false},
+                    "constrained": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "both_type_and_enum": {"type": "string", "enum": ["a", "b"]},
+                    "neither": {"description": "untyped"},
+                    "empty_enum": {"enum": []},
+                    "dup_union": {"type": ["string", "string"]},
+                    "bad_items_on_str": {"type": "string", "items": {"type": "string"}},
+                    "bad_items_on_union": {"type": ["array", "null"], "items": {"type": "string"}},
+                    "extra_items_key": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                    "multiline": {"type": "string", "description": "line 1\nline 2"},
+                    "cr_desc": {"type": "string", "description": "line 1\rline 2"}
+                }
+            }
+        });
+        let rendered = render_tool(&tool);
+        assert!(rendered.starts_with("mixed\n\nParameters:\n"));
+        assert!(rendered.contains("- ok: boolean = false\n"));
+        assert!(
+            rendered
+                .contains("- constrained*: {\"maximum\":100,\"minimum\":1,\"type\":\"integer\"}\n")
+        );
+        assert!(
+            rendered
+                .contains("- both_type_and_enum: {\"enum\":[\"a\",\"b\"],\"type\":\"string\"}\n")
+        );
+        assert!(rendered.contains("- neither: {\"description\":\"untyped\"}\n"));
+        assert!(rendered.contains("- empty_enum: {\"enum\":[]}\n"));
+        assert!(rendered.contains("- dup_union: {\"type\":[\"string\",\"string\"]}\n"));
+        assert!(rendered.contains(
+            "- bad_items_on_str: {\"items\":{\"type\":\"string\"},\"type\":\"string\"}\n"
+        ));
+        assert!(rendered.contains("- bad_items_on_union: {\"items\":{\"type\":\"string\"},\"type\":[\"array\",\"null\"]}\n"));
+        assert!(rendered.contains("- extra_items_key: {\"items\":{\"minLength\":1,\"type\":\"string\"},\"type\":\"array\"}\n"));
+        assert!(
+            rendered.contains(
+                "- multiline*: {\"description\":\"line 1\\nline 2\",\"type\":\"string\"}\n"
+            )
+        );
+        assert!(
+            rendered
+                .contains("- cr_desc: {\"description\":\"line 1\\rline 2\",\"type\":\"string\"}\n")
+        );
     }
 
     #[test]
@@ -750,7 +1216,11 @@ mod tests {
             "tools <server> --summary",
             "--filter",
             "inspect <server> <tool> --schema",
+            "--json",
+            "KEY=VALUE",
             "KEY:=VALUE",
+            "KEY@=-",
+            "KEY@=PATH",
             "--detach",
             "tasks get",
             "tasks update",
@@ -770,6 +1240,8 @@ mod tests {
         ] {
             assert!(BUILTIN_SKILL_MD.contains(needle), "missing {needle}");
         }
+        assert!(!BUILTIN_SKILL_MD.contains("--text"));
+        assert!(BUILTIN_SKILL_MD.is_ascii());
         assert!(!BUILTIN_SKILL_MD.contains('—'));
         assert!(!BUILTIN_SKILL_MD.contains('–'));
     }

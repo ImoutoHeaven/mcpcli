@@ -854,7 +854,13 @@ pub(super) async fn run_online(
                 (None, None)
             };
             let args = if !kv_args.is_empty() {
-                parse_kv_cli_arguments(kv_args, ByteBudget::global())?
+                parse_kv_cli_arguments(
+                    kv_args,
+                    Duration::from_secs(timeout_secs),
+                    ByteBudget::global(),
+                    interrupt,
+                )
+                .await?
             } else {
                 arguments_cancellable(
                     args,

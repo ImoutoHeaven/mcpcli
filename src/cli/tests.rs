@@ -3,8 +3,8 @@ use super::args::{
     EventsCommand, ResourcesCommand, TopLevelHelpProbe, validate_call_max_timeout,
 };
 use super::input::{
-    MAX_CLIENT_SECRET_BYTES, arguments, read_argument_bytes, read_client_secret_line,
-    retain_cli_input,
+    MAX_CLIENT_SECRET_BYTES, arguments, parse_kv_cli_arguments_with_stdin, read_argument_bytes,
+    read_client_secret_line, retain_cli_input,
 };
 use super::offline::catalog;
 use super::output::{
@@ -491,7 +491,7 @@ fn noncall_text_keeps_control_and_separator_semantics() {
     let text = String::from_utf8(text).unwrap();
     assert!(text.starts_with("name part\n\ndescription\\r\n\nInput schema:\n"));
     assert!(text.contains("é\\u{9b}"));
-    assert!(text.contains("\"extra\": null"));
+    assert!(text.contains("\"extra\":null"));
     assert_eq!(tool["inputSchema"]["title"], "é\u{9b}");
 }
 
@@ -1504,4 +1504,411 @@ async fn daemon_reload_status_probe_detects_build_and_protocol_mismatch() {
         assert_eq!(err.kind, expected_kind);
         listener = server.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn kv_cli_arguments_support_all_four_operators_and_release_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_path = dir.path().join("payload.txt");
+    std::fs::write(&file_path, "file line 1\nfile line 2\n").unwrap();
+
+    let budget = ByteBudget::new(1 << 20);
+    let items: Vec<String> = vec![
+        "id=12345".into(),
+        "flag=true".into(),
+        "user=@octocat".into(),
+        "blank=".into(),
+        "expr=a:=b@=c".into(),
+        "-dash=ok".into(),
+        "count:=42".into(),
+        "ok:=true".into(),
+        "empty:=null".into(),
+        "list:=[1, 2]".into(),
+        r#"obj:={"k":"v=1"}"#.into(),
+        "stdin_body@=-".into(),
+        format!("file_body@={}", file_path.display()),
+    ];
+    let stdin_data = b"hello from stdin\nline 2\n";
+    let parsed = parse_kv_cli_arguments_with_stdin(
+        &items,
+        &stdin_data[..],
+        Duration::from_secs(1),
+        &budget,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(parsed["id"], json!("12345"));
+    assert_eq!(parsed["flag"], json!("true"));
+    assert_eq!(parsed["user"], json!("@octocat"));
+    assert_eq!(parsed["blank"], json!(""));
+    assert_eq!(parsed["expr"], json!("a:=b@=c"));
+    assert_eq!(parsed["-dash"], json!("ok"));
+    assert_eq!(parsed["count"], json!(42));
+    assert_eq!(parsed["ok"], json!(true));
+    assert_eq!(parsed["empty"], json!(null));
+    assert_eq!(parsed["list"], json!([1, 2]));
+    assert_eq!(parsed["obj"], json!({"k": "v=1"}));
+    assert_eq!(parsed["stdin_body"], json!("hello from stdin\nline 2\n"));
+    assert_eq!(parsed["file_body"], json!("file line 1\nfile line 2\n"));
+    assert!(budget.used() > 0);
+    drop(parsed);
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn kv_cli_arguments_reject_invalid_json_duplicates_and_multiple_stdin() {
+    let budget = ByteBudget::new(1 << 20);
+
+    for bad_items in [
+        vec!["no_sep".to_string()],
+        vec!["=v".to_string()],
+        vec![":=1".to_string()],
+        vec!["@=-".to_string()],
+        vec!["k:=".to_string()],
+        vec!["k@=".to_string()],
+        vec!["k:=plain_unquoted".to_string()],
+        vec!["k:=18446744073709551616".to_string()],
+        vec![r#"k:={"a":1,"a":2}"#.to_string()],
+        vec!["k=1".to_string(), "k:=2".to_string()],
+        vec!["a@=-".to_string(), "b@=-".to_string()],
+    ] {
+        let err = parse_kv_cli_arguments_with_stdin(
+            &bad_items,
+            tokio::io::empty(),
+            Duration::from_secs(1),
+            &budget,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .downcast::<Failure>()
+        .unwrap();
+        assert_eq!(err.code, 2, "for {bad_items:?}");
+        assert_eq!(err.kind, "arguments", "for {bad_items:?}");
+        assert_eq!(budget.used(), 0, "budget leaked for {bad_items:?}");
+    }
+
+    // Duplicate @=- must fail immediately even when stdin never sends EOF.
+    let (_tx, rx) = tokio::io::duplex(64);
+    let err = parse_kv_cli_arguments_with_stdin(
+        &["a@=-".to_string(), "b@=-".to_string()],
+        rx,
+        Duration::from_secs(5),
+        &budget,
+        None,
+    )
+    .await
+    .unwrap_err()
+    .downcast::<Failure>()
+    .unwrap();
+    assert_eq!(err.code, 2);
+    assert_eq!(err.kind, "arguments");
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn kv_cli_arguments_handle_empty_stdin_non_utf8_timeout_and_cancellation() {
+    let budget = ByteBudget::new(1 << 20);
+
+    // Empty stdin -> ""
+    let parsed = parse_kv_cli_arguments_with_stdin(
+        &["body@=-".to_string()],
+        tokio::io::empty(),
+        Duration::from_secs(1),
+        &budget,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(parsed["body"], json!(""));
+    drop(parsed);
+    assert_eq!(budget.used(), 0);
+
+    // Non-UTF-8 stdin -> exit 2
+    let invalid_utf8: &[u8] = &[0xff, 0xfe, 0x00];
+    let err = parse_kv_cli_arguments_with_stdin(
+        &["body@=-".to_string()],
+        invalid_utf8,
+        Duration::from_secs(1),
+        &budget,
+        None,
+    )
+    .await
+    .unwrap_err()
+    .downcast::<Failure>()
+    .unwrap();
+    assert_eq!(err.code, 2);
+    assert_eq!(err.kind, "arguments");
+    assert_eq!(budget.used(), 0);
+
+    // Timeout reading stdin -> exit 5
+    let (_tx, rx) = tokio::io::duplex(64);
+    let err = parse_kv_cli_arguments_with_stdin(
+        &["body@=-".to_string()],
+        rx,
+        Duration::from_millis(20),
+        &budget,
+        None,
+    )
+    .await
+    .unwrap_err()
+    .downcast::<Failure>()
+    .unwrap();
+    assert_eq!(err.code, 5);
+    assert_eq!(err.kind, "timeout");
+    assert_eq!(budget.used(), 0);
+
+    // Cancelled via CancellationToken -> exit 130
+    let (_tx, rx) = tokio::io::duplex(64);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    let err = parse_kv_cli_arguments_with_stdin(
+        &["body@=-".to_string()],
+        rx,
+        Duration::from_secs(5),
+        &budget,
+        Some(&cancel),
+    )
+    .await
+    .unwrap_err()
+    .downcast::<Failure>()
+    .unwrap();
+    assert_eq!(err.code, 130);
+    assert_eq!(err.kind, "cancelled");
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn kv_cli_arguments_reject_non_regular_files_and_non_utf8_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = ByteBudget::new(1 << 20);
+
+    // Directory rejected
+    let err = parse_kv_cli_arguments_with_stdin(
+        &[format!("d@={}", dir.path().display())],
+        tokio::io::empty(),
+        Duration::from_secs(1),
+        &budget,
+        None,
+    )
+    .await
+    .unwrap_err()
+    .downcast::<Failure>()
+    .unwrap();
+    assert_eq!(err.code, 2);
+    assert_eq!(err.kind, "arguments");
+    assert_eq!(budget.used(), 0);
+
+    // Non-UTF-8 regular file rejected
+    let bin_path = dir.path().join("bad.bin");
+    std::fs::write(&bin_path, [0x80u8, 0xff, 0xfe]).unwrap();
+    let err = parse_kv_cli_arguments_with_stdin(
+        &[format!("f@={}", bin_path.display())],
+        tokio::io::empty(),
+        Duration::from_secs(1),
+        &budget,
+        None,
+    )
+    .await
+    .unwrap_err()
+    .downcast::<Failure>()
+    .unwrap();
+    assert_eq!(err.code, 2);
+    assert_eq!(err.kind, "arguments");
+    assert_eq!(budget.used(), 0);
+
+    // FIFO rejected without blocking (Unix)
+    #[cfg(unix)]
+    {
+        let fifo_path = dir.path().join("pipe.fifo");
+        let c_path = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+        let err = parse_kv_cli_arguments_with_stdin(
+            &[format!("p@={}", fifo_path.display())],
+            tokio::io::empty(),
+            Duration::from_secs(1),
+            &budget,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .downcast::<Failure>()
+        .unwrap();
+        assert_eq!(err.code, 2);
+        assert_eq!(err.kind, "arguments");
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+#[tokio::test]
+async fn kv_cli_arguments_enforce_cumulative_cap_and_allow_whitespace_heavy_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = ByteBudget::new(4 << 20);
+
+    // Two 600 KiB files exceed cumulative 1 MiB cap -> rejected with exit 2.
+    let f1 = dir.path().join("a.txt");
+    let f2 = dir.path().join("b.txt");
+    let chunk = "a".repeat(600 * 1024);
+    std::fs::write(&f1, &chunk).unwrap();
+    std::fs::write(&f2, &chunk).unwrap();
+    let err = parse_kv_cli_arguments_with_stdin(
+        &[
+            format!("a@={}", f1.display()),
+            format!("b@={}", f2.display()),
+        ],
+        tokio::io::empty(),
+        Duration::from_secs(1),
+        &budget,
+        None,
+    )
+    .await
+    .unwrap_err()
+    .downcast::<Failure>()
+    .unwrap();
+    assert_eq!(err.code, 2);
+    assert_eq!(err.kind, "arguments");
+    assert_eq!(budget.used(), 0);
+
+    // Whitespace-heavy KEY:=VALUE whose serialized form is tiny must NOT be falsely rejected,
+    // even when combined with a 600 KiB file (raw sum > 1 MiB, serialized sum < 1 MiB).
+    let padded_json = format!("a:={}1{}", " ".repeat(600 * 1024), " ".repeat(100));
+    let parsed = parse_kv_cli_arguments_with_stdin(
+        &[padded_json, format!("b@={}", f1.display())],
+        tokio::io::empty(),
+        Duration::from_secs(1),
+        &budget,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(parsed["a"], json!(1));
+    assert_eq!(parsed["b"].as_str().unwrap().len(), 600 * 1024);
+    drop(parsed);
+    assert_eq!(budget.used(), 0);
+
+    // Tight ByteBudget returns memory_limit_exceeded and leaks zero bytes.
+    let tiny = ByteBudget::new(16);
+    let err = parse_kv_cli_arguments_with_stdin(
+        &[format!("b@={}", f1.display())],
+        tokio::io::empty(),
+        Duration::from_secs(1),
+        &tiny,
+        None,
+    )
+    .await
+    .unwrap_err()
+    .downcast::<Failure>()
+    .unwrap();
+    assert_eq!(err.code, 1);
+    assert_eq!(err.kind, "memory_limit_exceeded");
+    assert_eq!(tiny.used(), 0);
+
+    // Oversized KEY=VALUE must exit 2 (arguments) even under a tight ByteBudget.
+    let oversized_kv = format!("k={}", "x".repeat(mcpcli::ipc::ARGUMENT_LIMIT));
+    let err = parse_kv_cli_arguments_with_stdin(
+        &[oversized_kv],
+        tokio::io::empty(),
+        Duration::from_secs(1),
+        &tiny,
+        None,
+    )
+    .await
+    .unwrap_err()
+    .downcast::<Failure>()
+    .unwrap();
+    assert_eq!(err.code, 2);
+    assert_eq!(err.kind, "arguments");
+    assert_eq!(tiny.used(), 0);
+}
+
+#[tokio::test]
+async fn kv_cli_json_enforces_peak_budget_during_parse_and_shrinks_after() {
+    let key = "payload";
+    let compact = serde_json::to_string(&json!({"text": "x".repeat(512)})).unwrap();
+    let raw = format!("{}{}", " ".repeat(256), compact);
+    let item = format!("{key}:={raw}");
+    let peak = key.len() + raw.len() + input::scratch_bytes(raw.as_bytes());
+    let expected_retained = key.len() + compact.len();
+
+    let below_peak = ByteBudget::new(peak - 1);
+    let err = parse_kv_cli_arguments_with_stdin(
+        std::slice::from_ref(&item),
+        tokio::io::empty(),
+        Duration::from_secs(1),
+        &below_peak,
+        None,
+    )
+    .await
+    .unwrap_err()
+    .downcast::<Failure>()
+    .unwrap();
+    assert_eq!(err.code, 1);
+    assert_eq!(err.kind, "memory_limit_exceeded");
+    assert_eq!(below_peak.used(), 0);
+
+    let at_peak = ByteBudget::new(peak);
+    let parsed = parse_kv_cli_arguments_with_stdin(
+        &[item],
+        tokio::io::empty(),
+        Duration::from_secs(1),
+        &at_peak,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(parsed[key], json!({"text": "x".repeat(512)}));
+    assert_eq!(at_peak.used(), expected_retained);
+    drop(parsed);
+    assert_eq!(at_peak.used(), 0);
+}
+
+#[tokio::test]
+async fn kv_cli_duplicate_key_with_stdin_fails_immediately_without_waiting() {
+    let budget = ByteBudget::new(1 << 20);
+    let (_tx, rx) = tokio::io::duplex(64);
+    let err = timeout(
+        Duration::from_millis(200),
+        parse_kv_cli_arguments_with_stdin(
+            &["a@=-".to_string(), "a=1".to_string()],
+            rx,
+            Duration::from_secs(5),
+            &budget,
+            None,
+        ),
+    )
+    .await
+    .expect("duplicate key check must not wait on stdin")
+    .unwrap_err()
+    .downcast::<Failure>()
+    .unwrap();
+    assert_eq!(err.code, 2);
+    assert_eq!(err.kind, "arguments");
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn kv_cli_json_escaping_expansion_exceeding_argument_limit_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_path = dir.path().join("quotes.txt");
+    // 600 KiB of '"' fits under the 1 MiB raw cap, but expands to > 1.2 MiB once JSON-escaped.
+    std::fs::write(&file_path, "\"".repeat(600 * 1024)).unwrap();
+
+    let budget = ByteBudget::new(4 << 20);
+    let err = parse_kv_cli_arguments_with_stdin(
+        &[format!("q@={}", file_path.display())],
+        tokio::io::empty(),
+        Duration::from_secs(1),
+        &budget,
+        None,
+    )
+    .await
+    .unwrap_err()
+    .downcast::<Failure>()
+    .unwrap();
+    assert_eq!(err.code, 2);
+    assert_eq!(err.kind, "arguments");
+    assert_eq!(budget.used(), 0);
 }

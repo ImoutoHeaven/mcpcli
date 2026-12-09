@@ -529,14 +529,11 @@ enum StreamReply {
 }
 
 fn is_broken_pipe(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::BrokenPipe {
-        return true;
-    }
     #[cfg(windows)]
-    if matches!(err.raw_os_error(), Some(109 | 232)) {
-        return true;
-    }
-    false
+    let windows_broken_pipe = matches!(err.raw_os_error(), Some(109 | 232));
+    #[cfg(not(windows))]
+    let windows_broken_pipe = false;
+    err.kind() == io::ErrorKind::BrokenPipe || windows_broken_pipe
 }
 
 fn format_ndjson_line(event_json: &str) -> Result<std::borrow::Cow<'_, str>, ExecError> {
