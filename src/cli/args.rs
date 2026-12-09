@@ -15,7 +15,7 @@ use std::time::Duration;
 #[command(
     version,
     about = "Call MCP tools and read global AGENTS.md and local Agent Skills",
-    after_help = "Agent skill guide: mcpcli --text skills builtin",
+    after_help = "Agent skill guide: mcpcli skills builtin",
     disable_help_subcommand = true
 )]
 pub(crate) struct Cli {
@@ -45,9 +45,9 @@ pub(crate) struct Cli {
     #[arg(
         long,
         global = true,
-        help = "Print readable text instead of the default JSON"
+        help = "Print strict JSON instead of the default text"
     )]
-    pub(crate) text: bool,
+    pub(crate) json: bool,
     #[command(subcommand)]
     pub(crate) command: Command,
 }
@@ -155,10 +155,110 @@ pub(crate) struct TopLevelHelpProbe {
     _timeout: Option<std::ffi::OsString>,
     #[arg(long = "oneshot", action = clap::ArgAction::Count)]
     _oneshot: u8,
-    #[arg(long = "text", action = clap::ArgAction::Count)]
-    _text: u8,
+    #[arg(long = "json", action = clap::ArgAction::Count)]
+    _json: u8,
     #[arg(short = 'h', long = "help", action = clap::ArgAction::Count)]
     pub(crate) help: u8,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct DiagnosticContext {
+    pub(crate) server: Option<String>,
+    pub(crate) tool: Option<String>,
+    pub(crate) is_call: bool,
+}
+
+impl Command {
+    pub(crate) fn diagnostic_context(&self) -> DiagnosticContext {
+        match self {
+            Self::Call { server, tool, .. } => DiagnosticContext {
+                server: Some(server.clone()),
+                tool: Some(tool.clone()),
+                is_call: true,
+            },
+            Self::Inspect { server, tool, .. } => DiagnosticContext {
+                server: Some(server.clone()),
+                tool: Some(tool.clone()),
+                is_call: false,
+            },
+            Self::Server { server } | Self::Tools { server, .. } | Self::Reset { server, .. } => {
+                DiagnosticContext {
+                    server: Some(server.clone()),
+                    tool: None,
+                    is_call: false,
+                }
+            }
+            Self::Resources { command } => {
+                let server = match command {
+                    ResourcesCommand::List { server }
+                    | ResourcesCommand::Templates { server }
+                    | ResourcesCommand::Read { server, .. } => server,
+                };
+                DiagnosticContext {
+                    server: Some(server.clone()),
+                    tool: None,
+                    is_call: false,
+                }
+            }
+            Self::Tasks { command } => {
+                let server = match command {
+                    TasksCommand::Get { server, .. }
+                    | TasksCommand::Update { server, .. }
+                    | TasksCommand::Cancel { server, .. } => server,
+                };
+                DiagnosticContext {
+                    server: Some(server.clone()),
+                    tool: None,
+                    is_call: false,
+                }
+            }
+            Self::Events { command } => {
+                let server = match command {
+                    EventsCommand::List { server }
+                    | EventsCommand::Poll { server, .. }
+                    | EventsCommand::Stream { server, .. } => server,
+                };
+                DiagnosticContext {
+                    server: Some(server.clone()),
+                    tool: None,
+                    is_call: false,
+                }
+            }
+            Self::Skills { command } => {
+                let server = match command {
+                    SkillCommand::List { server }
+                    | SkillCommand::Show { server, .. }
+                    | SkillCommand::Files { server, .. }
+                    | SkillCommand::Read { server, .. } => server.clone(),
+                    SkillCommand::Builtin => None,
+                };
+                DiagnosticContext {
+                    server,
+                    tool: None,
+                    is_call: false,
+                }
+            }
+            Self::Auth { command } => {
+                let server = match command {
+                    AuthCommand::Login { server, .. } | AuthCommand::Logout { server } => {
+                        Some(server.clone())
+                    }
+                    AuthCommand::Status { server } => server.clone(),
+                };
+                DiagnosticContext {
+                    server,
+                    tool: None,
+                    is_call: false,
+                }
+            }
+            Self::Catalog
+            | Self::Agents
+            | Self::Search { .. }
+            | Self::Grep { .. }
+            | Self::Config { .. }
+            | Self::Daemon { .. } => DiagnosticContext::default(),
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -242,7 +342,7 @@ pub(crate) enum Command {
         )]
         refresh: bool,
     },
-    /// Invoke one tool. Arguments must be a JSON object or KEY:=VALUE pairs.
+    /// Invoke one tool. Arguments must be a JSON object or positional KEY=VALUE / KEY:=VALUE / KEY@=- / KEY@=PATH pairs.
     Call {
         server: String,
         tool: String,
@@ -285,7 +385,8 @@ pub(crate) enum Command {
         #[arg(long, help = "Bypass the in-memory tool catalog cache before invoking")]
         refresh: bool,
         #[arg(
-            value_name = "KEY:=VALUE",
+            value_name = "KEY=VALUE|KEY:=JSON|KEY@=-|KEY@=PATH",
+            help = "Positional argument bindings: KEY=VALUE (literal string), KEY:=VALUE (strict JSON), KEY@=- (raw UTF-8 stdin), KEY@=PATH (raw UTF-8 file)",
             conflicts_with_all = ["args", "args_file", "stdin"]
         )]
         kv_args: Vec<String>,

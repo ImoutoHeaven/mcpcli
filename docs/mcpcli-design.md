@@ -136,7 +136,7 @@ that upstream state.
 | `server SERVER` | Lifecycle metadata, negotiated version, capabilities, and upstream instructions | If needed |
 | `tools [--filter SUBSTR] [--summary] [--refresh] SERVER` | Paginated tool definitions (cached 60s unless `--refresh`), with optional client-side filtering and summary projection | If needed |
 | `inspect [--schema FILE] [--schema-mode exact\|compatible] [--refresh] SERVER TOOL` | Complete definition and schemas for one tool, with optional contract check | If needed |
-| `call [--detach] [--schema FILE] [--schema-mode exact\|compatible] [--inline-media] [--refresh] [--max-timeout SECS] SERVER TOOL [KEY:=VALUE...]` | One tool call (default polls `resultType: "task"` to completion; `--detach` returns the task handle) | If needed |
+| `call [--detach] [--schema FILE] [--schema-mode exact\|compatible] [--inline-media] [--refresh] [--max-timeout SECS] SERVER TOOL [KEY=VALUE \| KEY:=VALUE \| KEY@=- \| KEY@=PATH]...` | One tool call (default polls `resultType: "task"` to completion; `--detach` returns the task handle) | If needed |
 | `resources` (`resource`) `list SERVER` | Paginated resource listing from `resources/list` | If needed |
 | `resources` (`resource`) `templates SERVER` | Paginated resource URI template listing from `resources/templates/list` | If needed |
 | `resources` (`resource`) `read [--inline-media] SERVER URI` | Lossless `resources/read` with atomic multi-blob media caching by default | If needed |
@@ -278,26 +278,35 @@ in both daemon and `--oneshot` modes (`src/mcp/resources.rs` and
 match on tool `name` or `description` (an empty string fails with exit `2`),
 and `--summary` projects each matched tool to `name`, optional single-line
 `description` (normalized with `safe_text` and truncated to 256 Unicode scalar
-values with `…`), and optional `annotations`. Without `--filter` or `--summary`,
-JSON output stays `{"pages":[...]}` with raw pagination cursors and tool
-objects. With either flag, JSON output flattens to `{"tools":[...]}` without
-stale cursors, and `--text` prints each tool's name and first-line description.
+values with `…`), and optional `annotations`. Under `--json`, output stays
+`{"pages":[...]}` with raw pagination cursors and tool objects when neither
+flag is passed, and flattens to `{"tools":[...]}` without stale cursors when
+either flag is passed. Default text prints each tool's name and first-line
+description.
 
 `config validate` runs offline without starting the daemon or opening MCP
 connections. It loads and validates `mcpcli.json`, reads `AGENTS.md` when
-configured, and discovers configured `skills`, printing
+configured, and discovers configured `skills`, printing readable lines by
+default (or
 `{"valid":true,"servers":N,"enabledServers":E,"skills":M,"warnings":[...]}`
-(or readable lines with `--text`) and exiting `0`, or exiting `2` on validation
-errors.
+under `--json`) and exiting `0`, or exiting `2` on validation errors.
 
 Tool and event filter arguments are passed as one JSON object through
 `--args JSON`, `--args-file PATH`, or `--stdin` (`call` defaults to `{}`).
-`call` also accepts trailing `KEY:=VALUE` positional arguments (`parse_kv_arguments`,
-mutually exclusive with `--args`, `--args-file`, and `--stdin`), splitting each
-item on the first `:=`, parsing valid lossless JSON literals, and falling back
-to strings otherwise. Keys starting with `-` pass after `--`. Property names,
-including distinct spellings such as `fooBar` and `foo_bar`, nested objects,
-arrays, and union shapes pass straight through in JSON.
+`call` also accepts trailing positional arguments (mutually exclusive with
+`--args`, `--args-file`, and `--stdin`). `L1 json` parses each item without
+allocating or performing I/O via `parse_kv_spec<'a>(item: &'a str)` by scanning
+for the first `=`, returning `KvSpec::String(&'a str)` (`KEY=VALUE`, always a
+literal string), `KvSpec::Json(&'a str)` (`KEY:=VALUE`, strict lossless JSON
+with empty or invalid JSON exiting `2`), `KvSpec::Stdin` (`KEY@=-`, raw UTF-8
+stdin), or `KvSpec::File(&'a Path)` (`KEY@=PATH`, raw UTF-8 regular file).
+`L8 cli/input` resolves those specs asynchronously in `parse_kv_cli_arguments`
+with `timeout` and `CancellationToken`, enforcing at most one `@=-` per `call`,
+`metadata()?.is_file()` via `platform::open_input` for `@=PATH`, duplicate-key
+rejection, a shared 1 MiB cumulative cap (`read_argument_bytes_capped`), and
+`ByteBudget` lease transfers. Keys starting with `-` pass after `--`. Property
+names, including distinct spellings such as `fooBar` and `foo_bar`, nested
+objects, arrays, and union shapes pass straight through in JSON.
 
 `inspect` and `call` accept `--schema FILE` (up to 1 MiB, max depth 64) and
 `--schema-mode exact|compatible` (default `compatible`). Snapshots containing
@@ -1098,20 +1107,47 @@ nesting levels, with unique keys at every level. Integer tokens must fit `i64`
 or `u64`, and other numbers must preserve their exact decimal value when
 round-tripped through `serde_json` (`float_roundtrip`).
 
-Default stdout is JSON (or NDJSON for `events stream`). `server SERVER` outputs
+Default `stdout` is lossless, terminal-safe text for all commands except
+`events stream`, which always emits unmodified SEP-3415 `EventOccurrence`
+NDJSON (`--json` is a no-op on `events stream` `stdout`). Output format never
+switches on `isatty(stdout)`. Global `--json` switches `stdout` and `stderr` to
+strict JSON (`--text` is removed). Command handlers attach a typed `RenderKind`
+to `Output` in `src/cli/output.rs`, and `src/main.rs` delegates rendering to
+`Output::write_stdout`. All text output passes through
+`discovery::write_safe_text`, `discovery::write_single_line`,
+`discovery::write_text_json`, or `discovery::write_compact_text_json` to
+neutralize ASCII/C1 control sequences and Unicode bidi overrides.
+
+Under `--json`, `server SERVER` outputs the raw
 `{"source":"initialize"|"server/discover","protocolVersion":...,"result":{...}}`
-from the initial handshake without re-running negotiation on later calls.
+payload from the initial handshake without re-running negotiation on later
+calls. In default text mode, `server SERVER` validates that `result` is an
+object, resolves `serverInfo` from `result.serverInfo` (falling back to
+`result._meta["io.modelcontextprotocol/serverInfo"]`) and `protocolVersion`
+from top-level or `result.protocolVersion`, prints
+`<name>[ <version>][ (protocol <protocolVersion>)]`, sorted top-level
+`Capabilities:` keys when non-empty, and `Instructions:` when present.
 Upstream server instructions remain distinct from the local `AGENTS.md` file.
 Server descriptions, instructions, and tool or event metadata are untrusted
 data and never authorize tool execution or data disclosure.
 
-`tools SERVER` outputs `{"pages":[...]}` with raw cursors and metadata intact
-(or flattened `{"tools":[...]}` when `--filter` or `--summary` is passed),
-`inspect SERVER TOOL` outputs the matching raw tool object, and `call` projects
-directly from the ingress-verified raw `serde_json::Value` so unknown fields
-and explicit `null` members survive intact. Upstream JSON-RPC errors go to
-stderr in the diagnostic's `rpc_error` field, which is omitted on locally
-generated errors.
+Under `--json`, `tools SERVER` outputs `{"pages":[...]}` with raw cursors and
+metadata intact (or flattened `{"tools":[...]}` when `--filter` or `--summary`
+is passed), `inspect SERVER TOOL` outputs the matching raw tool object, and
+`call` projects directly from the ingress-verified raw `serde_json::Value` so
+unknown fields and explicit `null` members survive intact. In default text
+mode, `inspect SERVER TOOL` prints `<name>`, optional non-empty `<description>`,
+a lossless compact `Parameters:` list when `inputSchema` satisfies the strict
+object-schema predicate (falling back to `Input schema:` + compact JSON on
+combinators, `$defs`, `$ref`, non-boolean `additionalProperties`, or unknown
+keywords, and falling back per property to `- <name>[*]: <compact JSON>` when
+extra constraints or multiline descriptions are present), optional
+`Output schema:` + compact JSON, and optional `Metadata:` + compact JSON for
+remaining top-level fields. Administrative commands
+(`daemon status|start|stop|restart|reload`, `reset`, `events list|poll`) render
+via `RenderKind::JsonFallback` (`write_text_json`) in default mode and standard
+JSON under `--json`. Upstream JSON-RPC errors are preserved in `rpc_error`
+(omitted on locally generated errors).
 
 By default, `call` removes Base64 `data` and `blob` strings in place from
 `image`, `audio`, and binary `resource` blocks in `result.content` (preserving
@@ -1168,19 +1204,28 @@ without emitting a second response frame. Only a missing index starts an empty
 cache index. Other index read errors stop GC, and both index reads and atomic
 writes use the same 4 MiB limit.
 
-`--text` renders `text` blocks, inline text `resource` blocks (`type: "resource"`
-carrying `resource.text`), `resource_link` blocks (`type: "resource_link"` with
-URI and optional metadata), and `Saved <kind> [<mimeType>] (<bytes> B): <path>`
-lines for saved binary media (including completed `tasks get` responses via
-`extract_task_result_media`, which extracts `result.content` media in place
-without double-wrapping `"result"`). Inline binary blocks retained via
-`--inline-media` or unrecognized non-text blocks emit a summary notice on
-stderr, and `structuredContent` JSON prints to stdout when no content blocks
-were emitted (otherwise noting its presence on stderr). Text output normalizes
-`CRLF` to `LF`, escapes bare `CR` and control characters, and emits nothing for
-empty text blocks. If `--oneshot` cleanup fails or is interrupted after a tool
-result arrives, the result is still written to stdout before reporting the
-cleanup failure on stderr.
+In default text mode, `call` and completed `tasks get` share one lossless inner
+renderer (after `tasks get` prints `task <taskId> [<status>]` and any
+`statusMessage`). It emits `text` blocks, inline text `resource` blocks
+(`type: "resource"` carrying `resource.text`), `resource_link` lines
+(`type: "resource_link"` with URI and optional metadata), and
+`Saved <kind> [<mimeType>] (<bytes> B): <path>` lines for saved binary media
+(including completed `tasks get` responses via `extract_task_result_media`,
+which extracts `result.content` media in place without double-wrapping
+`"result"`). Under `--inline-media`, non-text binary blocks (`image`, `audio`,
+and blob `resource` items across `call`, `tasks get`, `resources read`, and
+`skills read --server`) emit
+`[inline <type> <mime> (<N> base64 chars); pass --json for raw payload]`
+directly on `stdout` instead of dropping them. Unknown content block types or
+`resource` blocks lacking both `text` and `blob` emit compact terminal-safe
+JSON inline via `write_compact_text_json`. `structuredContent` always renders
+via `write_text_json` under `Structured content:` whenever present and non-null
+(and as `Structured content:\nnull` when explicitly `null` with no other
+content). Text output normalizes `CRLF` to `LF`, escapes bare `CR`, C0/C1
+controls, and bidi overrides, and emits nothing for empty text blocks. If
+`--oneshot` cleanup fails or is interrupted after a tool result arrives, the
+result is still written to stdout before reporting the cleanup failure on
+stderr.
 
 | Exit | Meaning |
 | --- | --- |
@@ -1194,10 +1239,20 @@ cleanup failure on stderr.
 | 130 | Interrupted by `SIGINT` or `Ctrl-C` |
 | 143 | Interrupted by `SIGTERM` or `Ctrl-Break` |
 
-Operational errors emit `{"error":{"code":...,"kind":...,"message":...}}` on
-stderr (with `outcome_unknown: true` when dispatch already occurred). Top-level
-`--help` appends the configured global `AGENTS.md` when valid. Check
-`outcome_unknown` alongside the exit status before retrying a failed command.
+`src/main.rs` captures `json_output` and `DiagnosticContext` (`server`, `tool`,
+`is_call`) before moving `Cli` into `retain_cli_input` so early argument and
+memory errors honor the active output mode. Under `--json`, operational errors
+emit `{"error":{"code":...,"kind":...,"message":...}}` on `stderr` (with
+`outcome_unknown: true` when dispatch already occurred). In default text mode,
+`stderr` prints `error[<kind>]: <message>` (appending `(code=<code>)`,
+`(outcome_unknown=true)`, and `(taskId=<id>)` when present), followed by
+`stderr_tail:` and `input_requests:` blocks when present and a targeted
+single-line `hint:` for `unknown_tool`, `schema_mismatch`, and `call`-scoped
+`mcp_protocol` `-32602` errors; all interpolated fields pass through
+`discovery::write_single_line`. Top-level `--help` (including
+`mcpcli --json --help`) appends the configured global `AGENTS.md` when valid.
+Check `outcome_unknown` alongside the exit status before retrying a failed
+command.
 
 ## 10. Global AGENTS.md and Agent Skills
 

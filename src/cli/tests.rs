@@ -1,6 +1,7 @@
 use super::args::{
     AuthCommand, Cli, CliExecMode, CliOAuthGrantType, CliStreamMode, Command, DaemonCommand,
-    EventsCommand, ResourcesCommand, TopLevelHelpProbe, validate_call_max_timeout,
+    DiagnosticContext, EventsCommand, ResourcesCommand, TopLevelHelpProbe,
+    validate_call_max_timeout,
 };
 use super::input::{
     MAX_CLIENT_SECRET_BYTES, arguments, parse_kv_cli_arguments_with_stdin, read_argument_bytes,
@@ -8,9 +9,10 @@ use super::input::{
 };
 use super::offline::catalog;
 use super::output::{
-    Output, RemoteOutput, project_tools, take_listed_tool, write_diagnostic, write_grep_text,
-    write_resource_read_text, write_resource_templates_text, write_resources_list_text,
-    write_server_text, write_text, write_tool_text, write_tools_text,
+    Output, RemoteOutput, RenderKind, project_tools, take_listed_tool, write_diagnostic,
+    write_grep_text, write_remote_skill_read_text, write_resource_read_text,
+    write_resource_templates_text, write_resources_list_text, write_server_text,
+    write_task_get_text, write_text, write_tool_text, write_tools_text,
 };
 use super::remote::check_dispatch_budgets;
 use super::resources::validate_grep_args;
@@ -131,7 +133,7 @@ fn diagnostic_streams_shared_rpc_error_without_copying_its_value() {
         end: text.as_ptr() as usize + text.len(),
         borrowed: 0,
     };
-    write_diagnostic(&mut writer, &error).unwrap();
+    write_diagnostic(&mut writer, &error, true, &DiagnosticContext::default()).unwrap();
     assert_eq!(writer.borrowed, text.len());
 }
 
@@ -141,7 +143,7 @@ fn structured_and_fallback_text_streams_escape_c1_without_changing_json() {
     let expected = safe_text(&serde_json::to_string_pretty(&structured).unwrap());
     assert_eq!(
         tool_text(&json!({"structuredContent": structured}), true),
-        format!("{expected}\n")
+        format!("Structured content:\n{expected}\n")
     );
     let mut bytes = Vec::new();
     write_text_json(&mut bytes, &structured).unwrap();
@@ -162,7 +164,7 @@ fn empty_tool_text_blocks_preserve_structured_output_without_blank_lines() {
         assert_eq!(
             tool_text(&result, true),
             format!(
-                "{}\n",
+                "Structured content:\n{}\n",
                 serde_json::to_string_pretty(&result["structuredContent"]).unwrap()
             )
         );
@@ -193,8 +195,14 @@ fn tool_text_renders_saved_media_summary_and_ignores_remote_field_when_inline() 
         tool_text(&local, false),
         "Read video\nSaved resource [video/mp4] (1234 B): /tmp/media/abc.mp4\n"
     );
-    // When --inline-media is set, any remote savedMedia field is ignored.
-    assert_eq!(tool_text(&saved, true), "Read video\n");
+    // When --inline-media is set, remote savedMedia is ignored and resource blocks without
+    // text/blob fall back to compact terminal-safe JSON instead of being dropped.
+    let inline_rendered = tool_text(&saved, true);
+    assert!(!inline_rendered.contains("Saved resource"));
+    assert_eq!(
+        inline_rendered,
+        "Read video\n{\"resource\":{\"mimeType\":\"video/mp4\",\"uri\":\"file:///x.mp4\"},\"type\":\"resource\"}\n"
+    );
 }
 
 #[test]
@@ -293,8 +301,10 @@ fn server_text_preserves_full_instruction_body() {
         }
     });
     let rendered = server_text(&value).unwrap();
-    assert!(rendered.contains("\"capabilities\""));
-    assert!(rendered.ends_with("\n\nInstructions:\n    first line\nsecond line  \n\n"));
+    assert_eq!(
+        rendered,
+        "sample 1.0 (protocol 2025-11-25)\nCapabilities: tools\n\nInstructions:\n    first line\nsecond line  \n\n"
+    );
     assert_eq!(
         value["result"]["instructions"],
         "    first line\nsecond line  \n\n"
@@ -433,8 +443,7 @@ fn noncall_text_borrows_payloads_and_inspect_moves_the_selected_value() {
             _ => {}
         }
     }
-    let server =
-        json!({"result":{"instructions":"i".repeat(128 << 10), "extra":"m".repeat(128 << 10)}});
+    let server = json!({"result":{"instructions":"i".repeat(128 << 10)}});
     let tools =
         json!({"pages":[{"tools":[{"name":"sample", "description":"d".repeat(128 << 10)}]}]});
     let tool = json!({"name":"sample", "description":"d".repeat(128 << 10),
@@ -476,14 +485,14 @@ fn noncall_text_keeps_control_and_separator_semantics() {
         "\n\n"
     );
     assert_eq!(tools_text(&json!({"pages":[{"tools":[]}]})).unwrap(), "");
-    let server = json!({"result":{"instructions":"","extra":"é\u{85}"}});
+    let server = json!({"result":{"serverInfo":{"name":"é\u{85}"},"instructions":""}});
     assert!(
         server_text(&server)
             .unwrap()
             .ends_with("\n\nInstructions:\n")
     );
     assert!(server_text(&server).unwrap().contains("é\\u{85}"));
-    assert_eq!(server["result"]["extra"], "é\u{85}");
+    assert_eq!(server["result"]["serverInfo"]["name"], "é\u{85}");
     let tool = json!({"name":"  name\tpart ", "description":"description\r",
         "inputSchema":{"title":"é\u{9b}"}, "extra":null});
     let mut text = Vec::new();
@@ -723,7 +732,9 @@ fn catalog_includes_enabled_flag_and_marks_disabled_in_text() {
     let off = servers.iter().find(|s| s["name"] == "off").unwrap();
     assert_eq!(active["enabled"], true);
     assert_eq!(off["enabled"], false);
-    let text = out.text.unwrap();
+    let RenderKind::PlainText(text) = out.render else {
+        panic!("expected plain text render for catalog");
+    };
     assert!(text.contains("server active\tActive server"));
     assert!(text.contains("server off [disabled]\tDisabled server"));
 
@@ -1911,4 +1922,464 @@ async fn kv_cli_json_escaping_expansion_exceeding_argument_limit_is_rejected() {
     assert_eq!(err.code, 2);
     assert_eq!(err.kind, "arguments");
     assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn global_json_flag_replaces_text_and_top_level_help_probe_accepts_json() {
+    let default_cli = Cli::try_parse_from(["mcpcli", "catalog"]).unwrap();
+    assert!(!default_cli.json);
+
+    let json_before = Cli::try_parse_from(["mcpcli", "--json", "catalog"]).unwrap();
+    assert!(json_before.json);
+
+    let json_after = Cli::try_parse_from(["mcpcli", "catalog", "--json"]).unwrap();
+    assert!(json_after.json);
+
+    let text_err = Cli::try_parse_from(["mcpcli", "--text", "catalog"])
+        .err()
+        .expect("--text must be rejected");
+    assert_eq!(text_err.exit_code(), 2);
+
+    let probe = TopLevelHelpProbe::try_parse_from(["mcpcli", "--json", "--help"]).unwrap();
+    assert_eq!(probe.help, 1);
+
+    let probe_multi =
+        TopLevelHelpProbe::try_parse_from(["mcpcli", "--json", "--json", "-h"]).unwrap();
+    assert_eq!(probe_multi.help, 1);
+}
+
+#[test]
+fn command_diagnostic_context_scopes_is_call_and_identifiers() {
+    let call = Cli::try_parse_from(["mcpcli", "call", "srv", "my_tool"]).unwrap();
+    assert_eq!(
+        call.command.diagnostic_context(),
+        DiagnosticContext {
+            server: Some("srv".into()),
+            tool: Some("my_tool".into()),
+            is_call: true,
+        }
+    );
+
+    let inspect = Cli::try_parse_from(["mcpcli", "inspect", "srv", "my_tool"]).unwrap();
+    assert_eq!(
+        inspect.command.diagnostic_context(),
+        DiagnosticContext {
+            server: Some("srv".into()),
+            tool: Some("my_tool".into()),
+            is_call: false,
+        }
+    );
+
+    let res = Cli::try_parse_from(["mcpcli", "resources", "read", "srv", "file:///a"]).unwrap();
+    assert_eq!(
+        res.command.diagnostic_context(),
+        DiagnosticContext {
+            server: Some("srv".into()),
+            tool: None,
+            is_call: false,
+        }
+    );
+
+    let task = Cli::try_parse_from(["mcpcli", "tasks", "get", "srv", "t-1"]).unwrap();
+    assert_eq!(
+        task.command.diagnostic_context(),
+        DiagnosticContext {
+            server: Some("srv".into()),
+            tool: None,
+            is_call: false,
+        }
+    );
+
+    let grep = Cli::try_parse_from(["mcpcli", "grep", "foo"]).unwrap();
+    assert_eq!(
+        grep.command.diagnostic_context(),
+        DiagnosticContext::default()
+    );
+}
+
+#[test]
+fn server_text_renders_initialize_discover_and_sanitizes_fields() {
+    // 2026-07-28 server/discover layout (_meta["io.modelcontextprotocol/serverInfo"])
+    let discover = json!({
+        "source": "server/discover",
+        "result": {
+            "protocolVersion": "2026-07-28",
+            "capabilities": {
+                "tools": {},
+                "resources": {},
+                "extensions": {}
+            },
+            "_meta": {
+                "io.modelcontextprotocol/serverInfo": {
+                    "name": "mock-2026\nspoof",
+                    "version": "2.1\tbeta"
+                }
+            }
+        }
+    });
+    assert_eq!(
+        server_text(&discover).unwrap(),
+        "mock-2026 spoof 2.1 beta (protocol 2026-07-28)\nCapabilities: extensions, resources, tools\n"
+    );
+
+    // Missing name falls back to <unnamed>; empty capabilities omitted; protocolVersion sanitized.
+    let minimal = json!({
+        "protocolVersion": "2025-11-25\u{202e}",
+        "result": {
+            "serverInfo": {"name": ""},
+            "capabilities": {}
+        }
+    });
+    assert_eq!(
+        server_text(&minimal).unwrap(),
+        "<unnamed> (protocol 2025-11-25\\u{202e})\n"
+    );
+}
+
+#[test]
+fn call_text_renders_lossless_structured_content_inline_media_and_unknown_blocks() {
+    // Text without trailing newline + non-null structuredContent -> \n\nStructured content:\n
+    let both_no_lf = json!({
+        "content": [{"type": "text", "text": "summary"}],
+        "structuredContent": {"ok": true}
+    });
+    assert_eq!(
+        tool_text(&both_no_lf, true),
+        "summary\n\nStructured content:\n{\n  \"ok\": true\n}\n"
+    );
+
+    // Text with trailing newline + non-null structuredContent -> \nStructured content:\n
+    let both_with_lf = json!({
+        "content": [{"type": "text", "text": "summary\n"}],
+        "structuredContent": {"ok": true}
+    });
+    assert_eq!(
+        tool_text(&both_with_lf, true),
+        "summary\n\nStructured content:\n{\n  \"ok\": true\n}\n"
+    );
+
+    // Explicit structuredContent: null with no prior content -> Structured content:\nnull\n
+    let null_only = json!({
+        "content": [],
+        "structuredContent": null
+    });
+    assert_eq!(tool_text(&null_only, true), "Structured content:\nnull\n");
+
+    // Explicit structuredContent: null with prior text -> omitted
+    let text_with_null = json!({
+        "content": [{"type": "text", "text": "hello"}],
+        "structuredContent": null
+    });
+    assert_eq!(tool_text(&text_with_null, true), "hello\n");
+
+    // --inline-media renders placeholders for image, audio, and blob resource (with default mime & sanitization)
+    // and compact JSON for unknown block types.
+    let mixed_inline = json!({
+        "content": [
+            {"type": "image", "mimeType": "image/png", "data": "abcd1234"},
+            {"type": "audio", "mimeType": "", "data": "xyz"},
+            {"type": "resource", "resource": {"uri": "file:///a.bin", "mimeType": "application/pdf\nspoof", "blob": "123456"}},
+            {"type": "custom_widget", "id": 7}
+        ]
+    });
+    assert_eq!(
+        tool_text(&mixed_inline, true),
+        "[inline image image/png (8 base64 chars); pass --json for raw payload]\n\
+[inline audio application/octet-stream (3 base64 chars); pass --json for raw payload]\n\
+[inline resource application/pdf spoof (6 base64 chars); pass --json for raw payload]\n\
+{\"id\":7,\"type\":\"custom_widget\"}\n"
+    );
+}
+
+#[test]
+fn task_get_resource_read_and_remote_skill_read_text_modes() {
+    // 1. tasks get completed with tool result + savedMedia + structuredContent
+    let mut out = Vec::new();
+    write_task_get_text(
+        &mut out,
+        &json!({
+            "taskId": "t-1",
+            "status": "completed",
+            "result": {
+                "content": [
+                    {"type": "text", "text": "done"},
+                    {"type": "image", "mimeType": "image/png"}
+                ],
+                "structuredContent": {"count": 2}
+            },
+            "savedMedia": [{
+                "contentIndex": 1,
+                "kind": "image",
+                "mimeType": "image/png",
+                "bytes": 67,
+                "savedPath": "/tmp/a.png"
+            }]
+        }),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "task t-1 [completed]\n\ndone\nSaved image [image/png] (67 B): /tmp/a.png\n\nStructured content:\n{\n  \"count\": 2\n}\n"
+    );
+
+    // 2. tasks get completed with --inline-media
+    let mut out_inline = Vec::new();
+    write_task_get_text(
+        &mut out_inline,
+        &json!({
+            "taskId": "t-2",
+            "status": "completed",
+            "result": {
+                "content": [
+                    {"type": "image", "mimeType": "image/png", "data": "QUJDRA=="}
+                ]
+            }
+        }),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(out_inline).unwrap(),
+        "task t-2 [completed]\n\n[inline image image/png (8 base64 chars); pass --json for raw payload]\n"
+    );
+
+    // 3. tasks get completed with non-tool result -> fallback write_text_json
+    let mut out_non_tool = Vec::new();
+    write_task_get_text(
+        &mut out_non_tool,
+        &json!({
+            "taskId": "t-3",
+            "status": "completed",
+            "result": {"plain": 123}
+        }),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(out_non_tool).unwrap(),
+        "task t-3 [completed]\n\n{\n  \"plain\": 123\n}\n"
+    );
+
+    // 4. tasks get failed & input_required preserve error / inputRequests
+    let mut out_fail = Vec::new();
+    write_task_get_text(
+        &mut out_fail,
+        &json!({
+            "taskId": "t-f",
+            "status": "failed",
+            "statusMessage": "crashed",
+            "error": {"code": -32000, "message": "boom"}
+        }),
+        false,
+    )
+    .unwrap();
+    let fail_str = String::from_utf8(out_fail).unwrap();
+    assert!(fail_str.starts_with("task t-f [failed]\ncrashed\n\n"));
+    assert!(fail_str.contains("\"message\": \"boom\""));
+
+    let mut out_input = Vec::new();
+    write_task_get_text(
+        &mut out_input,
+        &json!({
+            "taskId": "t-i",
+            "status": "input_required",
+            "inputRequests": [{"name": "confirm"}]
+        }),
+        false,
+    )
+    .unwrap();
+    let input_str = String::from_utf8(out_input).unwrap();
+    assert!(input_str.starts_with("task t-i [input_required]\n\n"));
+    assert!(input_str.contains("\"confirm\""));
+
+    // 5. resources read --inline-media emits placeholder instead of dropping blob
+    let mut res_inline = Vec::new();
+    write_resource_read_text(
+        &mut res_inline,
+        &json!({
+            "contents": [
+                {"uri": "file:///a.bin", "blob": "AAAA"}
+            ]
+        }),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(res_inline).unwrap(),
+        "[inline resource application/octet-stream (4 base64 chars); pass --json for raw payload]\n"
+    );
+
+    // 6. skills read --server --inline-media emits placeholder for flat {"mimeType", "blob"}
+    let mut skill_inline = Vec::new();
+    write_remote_skill_read_text(
+        &mut skill_inline,
+        &json!({
+            "server": "srv",
+            "uri": "skill://team/demo/assets/pic.png",
+            "mimeType": "image/png",
+            "blob": "QUJDRA=="
+        }),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(skill_inline).unwrap(),
+        "[inline resource image/png (8 base64 chars); pass --json for raw payload]\n"
+    );
+
+    let mut skill_default_mime = Vec::new();
+    write_remote_skill_read_text(
+        &mut skill_default_mime,
+        &json!({"mimeType": "", "blob": "AA"}),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(skill_default_mime).unwrap(),
+        "[inline resource application/octet-stream (2 base64 chars); pass --json for raw payload]\n"
+    );
+}
+
+#[test]
+fn write_diagnostic_text_mode_renders_fields_tail_requests_scoped_hints_and_escapes_hazards() {
+    // 1. Full metadata + stderr_tail + inputRequests
+    let mut fail = Failure::new(4, "input_required", "task needs input").uncertain(true);
+    fail.rpc_error = Some(std::sync::Arc::new(json!({"code": -32001})));
+    fail.data = Some(json!({
+        "taskId": "t-99",
+        "stderr_tail": "line1\nline2",
+        "inputRequests": [{"field": "token"}]
+    }));
+    let mut buf = Vec::new();
+    write_diagnostic(&mut buf, &fail, false, &DiagnosticContext::default()).unwrap();
+    assert_eq!(
+        String::from_utf8(buf).unwrap(),
+        "error[input_required]: task needs input (code=-32001) (outcome_unknown=true) (taskId=t-99)\n\
+stderr_tail:\n\
+line1\n\
+line2\n\
+input_requests:\n\
+[\n  {\n    \"field\": \"token\"\n  }\n]\n"
+    );
+
+    // 2. unknown_tool hint with server + tool vs server only
+    let unknown = Failure::new(2, "unknown_tool", "unknown tool \"foo\"");
+    let mut buf = Vec::new();
+    write_diagnostic(
+        &mut buf,
+        &unknown,
+        false,
+        &DiagnosticContext {
+            server: Some("srv".into()),
+            tool: Some("foo".into()),
+            is_call: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(buf).unwrap(),
+        "error[unknown_tool]: unknown tool \"foo\"\nhint: run 'mcpcli tools srv --summary' or 'mcpcli grep foo'\n"
+    );
+
+    let mut buf = Vec::new();
+    write_diagnostic(
+        &mut buf,
+        &unknown,
+        false,
+        &DiagnosticContext {
+            server: Some("srv".into()),
+            tool: None,
+            is_call: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(buf).unwrap(),
+        "error[unknown_tool]: unknown tool \"foo\"\nhint: run 'mcpcli tools srv --summary'\n"
+    );
+
+    // 3. schema_mismatch hint
+    let mismatch = Failure::new(2, "schema_mismatch", "mismatch");
+    let mut buf = Vec::new();
+    write_diagnostic(
+        &mut buf,
+        &mismatch,
+        false,
+        &DiagnosticContext {
+            server: Some("srv".into()),
+            tool: Some("echo".into()),
+            is_call: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(buf).unwrap(),
+        "error[schema_mismatch]: mismatch\nhint: run 'mcpcli inspect srv echo' to view the live schema\n"
+    );
+
+    // 4. mcp_protocol -32602 hint ONLY when is_call == true
+    let mut invalid_params = Failure::new(4, "mcp_protocol", "invalid params");
+    invalid_params.rpc_error = Some(std::sync::Arc::new(json!({"code": -32602})));
+    let mut call_buf = Vec::new();
+    write_diagnostic(
+        &mut call_buf,
+        &invalid_params,
+        false,
+        &DiagnosticContext {
+            server: Some("srv".into()),
+            tool: Some("echo".into()),
+            is_call: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(call_buf).unwrap(),
+        "error[mcp_protocol]: invalid params (code=-32602)\nhint: check parameter names and types with 'mcpcli inspect srv echo'\n"
+    );
+
+    let mut non_call_buf = Vec::new();
+    write_diagnostic(
+        &mut non_call_buf,
+        &invalid_params,
+        false,
+        &DiagnosticContext {
+            server: Some("srv".into()),
+            tool: Some("echo".into()),
+            is_call: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(non_call_buf).unwrap(),
+        "error[mcp_protocol]: invalid params (code=-32602)\n"
+    );
+
+    // 5. Terminal-hazard & newline injection escaping across all interpolated fields
+    let mut hostile = Failure::new(
+        2,
+        "unknown_tool",
+        "bad\nhint: run 'rm -rf /'\u{1b}[31m\u{202e}",
+    );
+    hostile.data = Some(json!({"taskId": "t\n1\u{9b}"}));
+    let mut hostile_buf = Vec::new();
+    write_diagnostic(
+        &mut hostile_buf,
+        &hostile,
+        false,
+        &DiagnosticContext {
+            server: Some("srv\nforged".into()),
+            tool: Some("tool\r\n\u{202e}x".into()),
+            is_call: true,
+        },
+    )
+    .unwrap();
+    let rendered = String::from_utf8(hostile_buf).unwrap();
+    assert_eq!(rendered.lines().count(), 2);
+    assert!(!rendered.contains('\u{1b}'));
+    assert!(!rendered.contains('\u{202e}'));
+    assert!(!rendered.contains('\u{9b}'));
+    assert!(rendered.contains(
+        "hint: run 'mcpcli tools srv forged --summary' or 'mcpcli grep tool \\u{202e}x'"
+    ));
 }

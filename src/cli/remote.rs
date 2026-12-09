@@ -8,7 +8,8 @@ use super::input::{
 };
 use super::offline;
 use super::output::{
-    Output, RemoteOutput, listed_tools, project_tools, server_view, take_listed_tool,
+    Output, RemoteOutput, RenderKind, listed_tools, project_tools, take_listed_tool,
+    validate_server_result,
 };
 use anyhow::{Context, Result};
 use mcpcli::{
@@ -747,10 +748,10 @@ pub(super) async fn run_online(
             });
             let remote = remote(cli, loaded, op, None, uncertain, interrupt).await?;
             Ok(remote.into_output(|value| {
-                if cli.text {
-                    server_view(&value)?;
+                if !cli.json {
+                    validate_server_result(&value)?;
                 }
-                Ok(Output::json(value))
+                Ok(Output::with_render(value, RenderKind::Server))
             }))
         }
         Command::Tools {
@@ -774,12 +775,12 @@ pub(super) async fn run_online(
                     let (value, lease) =
                         project_tools(value, filter.as_deref(), *summary, ByteBudget::global())?
                             .into_parts();
-                    Ok(Output::json(value).with_lease(Some(lease)))
+                    Ok(Output::with_render(value, RenderKind::Tools).with_lease(Some(lease)))
                 } else {
-                    if cli.text {
+                    if !cli.json {
                         let _ = listed_tools(&value)?;
                     }
-                    Ok(Output::json(value))
+                    Ok(Output::with_render(value, RenderKind::Tools))
                 }
             }))
         }
@@ -816,7 +817,7 @@ pub(super) async fn run_online(
                         .into());
                     }
                 }
-                Ok(Output::json(live_tool))
+                Ok(Output::with_render(live_tool, RenderKind::Inspect))
             }))
         }
         Command::Call {
@@ -912,10 +913,15 @@ pub(super) async fn run_online(
                     0
                 }
             };
-            let mut out = Output::json(remote.value)
-                .with_connection(remote.connection)
-                .with_inflight(remote.inflight)
-                .with_lease(remote.lease);
+            let mut out = Output::with_render(
+                remote.value,
+                RenderKind::Call {
+                    inline_media: *inline_media,
+                },
+            )
+            .with_connection(remote.connection)
+            .with_inflight(remote.inflight)
+            .with_lease(remote.lease);
             out.code = code;
             Ok(out)
         }
@@ -951,10 +957,15 @@ pub(super) async fn run_online(
                 } else {
                     0
                 };
-                let mut out = Output::json(remote.value)
-                    .with_connection(remote.connection)
-                    .with_inflight(remote.inflight)
-                    .with_lease(remote.lease);
+                let mut out = Output::with_render(
+                    remote.value,
+                    RenderKind::TaskGet {
+                        inline_media: *inline_media,
+                    },
+                )
+                .with_connection(remote.connection)
+                .with_inflight(remote.inflight)
+                .with_lease(remote.lease);
                 out.code = code;
                 Ok(out)
             }
@@ -999,7 +1010,8 @@ pub(super) async fn run_online(
                     input_lease,
                 );
                 let remote = remote(cli, loaded, op, None, uncertain, interrupt).await?;
-                Ok(remote.into_output(|value| Ok(Output::json(value))))
+                let render = RenderKind::TaskAck(task_id.clone());
+                Ok(remote.into_output(|value| Ok(Output::with_render(value, render))))
             }
             TasksCommand::Cancel { server, task_id } => {
                 validate_task_id(task_id)?;
@@ -1008,7 +1020,8 @@ pub(super) async fn run_online(
                     task_id: task_id.clone(),
                 });
                 let remote = remote(cli, loaded, op, None, uncertain, interrupt).await?;
-                Ok(remote.into_output(|value| Ok(Output::json(value))))
+                let render = RenderKind::TaskCancelled(task_id.clone());
+                Ok(remote.into_output(|value| Ok(Output::with_render(value, render))))
             }
         },
         Command::Reset { server, force } => {
@@ -1036,17 +1049,23 @@ pub(super) async fn run_online(
             let Some(server) = remote_server else {
                 return offline::run_local_skills(loaded, command);
             };
-            let op = match command {
-                SkillCommand::List { .. } => Operation::SkillsList {
-                    server: server.to_owned(),
-                },
+            let (op, render) = match command {
+                SkillCommand::List { .. } => (
+                    Operation::SkillsList {
+                        server: server.to_owned(),
+                    },
+                    RenderKind::RemoteSkillsList,
+                ),
                 SkillCommand::Show { name, .. } => {
                     mcpcli::mcp::skills::validate_selector(name)
                         .map_err(|e| daemon::mcp_op_error(e, Some(server)))?;
-                    Operation::SkillsGet {
-                        server: server.to_owned(),
-                        selector: name.clone(),
-                    }
+                    (
+                        Operation::SkillsGet {
+                            server: server.to_owned(),
+                            selector: name.clone(),
+                        },
+                        RenderKind::RemoteSkillShow,
+                    )
                 }
                 SkillCommand::Files { name, dir, .. } => {
                     mcpcli::mcp::skills::validate_selector(name)
@@ -1058,11 +1077,14 @@ pub(super) async fn run_online(
                         skills::validate_clean_skill_rel_path(d)
                             .map_err(|err| usage("invalid_skill_path", err))?;
                     }
-                    Operation::SkillsFiles {
-                        server: server.to_owned(),
-                        selector: name.clone(),
-                        dir: dir.clone(),
-                    }
+                    (
+                        Operation::SkillsFiles {
+                            server: server.to_owned(),
+                            selector: name.clone(),
+                            dir: dir.clone(),
+                        },
+                        RenderKind::RemoteSkillFiles,
+                    )
                 }
                 SkillCommand::Read {
                     name,
@@ -1086,17 +1108,22 @@ pub(super) async fn run_online(
                     }
                     skills::validate_clean_skill_rel_path(&rel_path)
                         .map_err(|err| usage("invalid_skill_path", err))?;
-                    Operation::SkillsRead {
-                        server: server.to_owned(),
-                        selector: name.clone(),
-                        path: rel_path,
-                        inline_media: *inline_media,
-                    }
+                    (
+                        Operation::SkillsRead {
+                            server: server.to_owned(),
+                            selector: name.clone(),
+                            path: rel_path,
+                            inline_media: *inline_media,
+                        },
+                        RenderKind::RemoteSkillRead {
+                            inline_media: *inline_media,
+                        },
+                    )
                 }
                 SkillCommand::Builtin => unreachable!(),
             };
             let remote = remote(cli, loaded, empty_leased(op), None, uncertain, interrupt).await?;
-            Ok(remote.into_output(|value| Ok(Output::json(value))))
+            Ok(remote.into_output(|value| Ok(Output::with_render(value, render))))
         }
         Command::Auth { command } => match command {
             AuthCommand::Status { server } => {

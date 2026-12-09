@@ -58,7 +58,7 @@ cli() {
     ./mcpcli --config "$PWD/mcpcli.json" daemon "$1"
 }
 status_is() {
-    status=$(cli status)
+    status=$(./mcpcli --config "$PWD/mcpcli.json" --json daemon status)
     printf '%s\n' "$status"
     printf '%s\n' "$status" | grep -Eq '"running"[[:space:]]*:[[:space:]]*'"$1"
 }

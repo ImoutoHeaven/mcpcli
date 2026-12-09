@@ -1,35 +1,30 @@
 mod cli;
 
-use crate::cli::args::{
-    Cli, Command, DaemonCommand, EventsCommand, ResourcesCommand, SkillCommand, TasksCommand,
-    TopLevelHelpProbe,
-};
+use crate::cli::args::{Cli, Command, DaemonCommand, EventsCommand, TopLevelHelpProbe};
 use crate::cli::events::run_events_stream;
 use crate::cli::input::retain_cli_input;
-use crate::cli::output::{
-    Output, write_diagnostic, write_grep_text, write_resource_read_text,
-    write_resource_templates_text, write_resources_list_text, write_server_text, write_text,
-    write_tool_text, write_tools_text,
-};
+use crate::cli::output::{Output, write_diagnostic};
 use crate::cli::run;
 use clap::Parser;
 use mcpcli::{
-    agents,
-    budget::ByteBudget,
-    config::LoadedConfig,
-    discovery::{self, safe_text, write_saved_media, write_text_json},
-    ipc::Failure,
+    agents, budget::ByteBudget, config::LoadedConfig, discovery::safe_text, ipc::Failure,
 };
-use serde_json::Value;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 async fn entry(cli: Cli) -> i32 {
+    let json_output = cli.json;
+    let diag_ctx = cli.command.diagnostic_context();
     let cli = match retain_cli_input(cli, ByteBudget::global()) {
         Ok(cli) => cli,
         Err(error) => {
-            let _ = write_diagnostic(&mut std::io::stderr().lock(), &error);
+            let _ = write_diagnostic(
+                &mut std::io::stderr().lock(),
+                &error,
+                json_output,
+                &diag_ctx,
+            );
             return error.code;
         }
     };
@@ -206,9 +201,9 @@ async fn entry(cli: Cli) -> i32 {
     }
     if let Some(error) = &output.diagnostic {
         let mut stderr = std::io::stderr().lock();
-        let _ = write_diagnostic(&mut stderr, error);
+        let _ = write_diagnostic(&mut stderr, error, json_output, &diag_ctx);
     }
-    let Some(value) = output.value else {
+    if output.value.is_none() {
         drop(output.lease.take());
         if let Some(inflight) = output.inflight.take()
             && let Err(error) = inflight.abort().await
@@ -217,7 +212,7 @@ async fn entry(cli: Cli) -> i32 {
             return 1;
         }
         return output.code;
-    };
+    }
     if let Some(inflight) = &output.inflight
         && let Err(error) = inflight.begin_writeback()
     {
@@ -231,121 +226,12 @@ async fn entry(cli: Cli) -> i32 {
     }
     let written = {
         let mut stdout = std::io::stdout().lock();
-        let res = if cli.text {
-            match &cli.command {
-                Command::Call { inline_media, .. } => {
-                    if value.get("resultType").and_then(Value::as_str) == Some("task") {
-                        let task = value.get("task").unwrap_or(&value);
-                        let task_id = task.get("taskId").and_then(Value::as_str).unwrap_or("");
-                        let status = task.get("status").and_then(Value::as_str).unwrap_or("");
-                        let msg = task.get("statusMessage").and_then(Value::as_str);
-                        discovery::write_task_status(&mut stdout, task_id, status, msg)
-                    } else {
-                        write_tool_text(&mut stdout, &value, *inline_media)
-                    }
-                }
-                Command::Tasks { command } => match command {
-                    TasksCommand::Get { .. } => discovery::write_task_get(&mut stdout, &value),
-                    TasksCommand::Update { task_id, .. } => {
-                        discovery::write_task_ack(&mut stdout, task_id)
-                    }
-                    TasksCommand::Cancel { task_id, .. } => {
-                        discovery::write_task_cancelled(&mut stdout, task_id)
-                    }
-                },
-                Command::Skills { command } => match command {
-                    SkillCommand::List { server: Some(_) } => {
-                        let items = value
-                            .get("skills")
-                            .and_then(Value::as_array)
-                            .map_or(&[][..], Vec::as_slice);
-                        discovery::write_remote_skills_list(&mut stdout, items)
-                    }
-                    SkillCommand::Show {
-                        server: Some(_), ..
-                    } => {
-                        let srv = value.get("server").and_then(Value::as_str).unwrap_or("");
-                        let uri = value.get("uri").and_then(Value::as_str).unwrap_or("");
-                        let dynamic = value
-                            .get("dynamic")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let content = value.get("content").and_then(Value::as_str).unwrap_or("");
-                        discovery::write_remote_skill_show(&mut stdout, srv, uri, dynamic, content)
-                    }
-                    SkillCommand::Files {
-                        server: Some(_), ..
-                    } => {
-                        let entries = value
-                            .get("resources")
-                            .and_then(Value::as_array)
-                            .map_or(&[][..], Vec::as_slice);
-                        discovery::write_remote_skill_files(&mut stdout, entries)
-                    }
-                    SkillCommand::Read {
-                        server: Some(_), ..
-                    } => {
-                        if let Some(content) = value.get("content").and_then(Value::as_str) {
-                            write_text(&mut stdout, content)
-                        } else if let Some(saved) = value
-                            .get("savedMedia")
-                            .and_then(Value::as_array)
-                            .and_then(|arr| arr.first())
-                        {
-                            let kind = saved["kind"].as_str().unwrap_or("media");
-                            let mime = saved["mimeType"]
-                                .as_str()
-                                .unwrap_or("application/octet-stream");
-                            let bytes = saved["bytes"].as_u64().unwrap_or(0);
-                            let path = saved["savedPath"].as_str().unwrap_or("");
-                            write_saved_media(&mut stdout, kind, mime, bytes, path)
-                                .and_then(|()| stdout.write_all(b"\n"))
-                        } else {
-                            write_text_json(&mut stdout, &value).and_then(|_| writeln!(stdout))
-                        }
-                    }
-                    SkillCommand::Builtin => {
-                        stdout.write_all(discovery::BUILTIN_SKILL_MD.as_bytes())
-                    }
-                    _ => {
-                        if let Some(text) = output.text {
-                            write_text(&mut stdout, &text)
-                        } else {
-                            write_text_json(&mut stdout, &value).and_then(|_| writeln!(stdout))
-                        }
-                    }
-                },
-                Command::Server { .. } => write_server_text(&mut stdout, &value),
-                Command::Tools { .. } => write_tools_text(&mut stdout, &value),
-                Command::Inspect { .. } => discovery::write_tool(&mut stdout, &value),
-                Command::Grep { .. } => {
-                    write_grep_text(&mut stdout, &mut std::io::stderr().lock(), &value)
-                }
-                Command::Resources { command } => match command {
-                    ResourcesCommand::List { .. } => write_resources_list_text(&mut stdout, &value),
-                    ResourcesCommand::Templates { .. } => {
-                        write_resource_templates_text(&mut stdout, &value)
-                    }
-                    ResourcesCommand::Read { inline_media, .. } => {
-                        write_resource_read_text(&mut stdout, &value, *inline_media)
-                    }
-                },
-                _ => {
-                    if let Some(text) = output.text {
-                        write_text(&mut stdout, &text)
-                    } else {
-                        write_text_json(&mut stdout, &value).and_then(|_| writeln!(stdout))
-                    }
-                }
-            }
-        } else {
-            serde_json::to_writer(&mut stdout, &value)
-                .map_err(std::io::Error::other)
-                .and_then(|_| writeln!(stdout))
-        };
-        res.and_then(|()| stdout.flush())
+        let mut stderr = std::io::stderr().lock();
+        output
+            .write_stdout(&mut stdout, &mut stderr, json_output)
+            .and_then(|()| stdout.flush())
     };
-    drop(value);
+    drop(output.value.take());
     drop(output.lease.take());
     let finalized = if let Some(inflight) = output.inflight.take() {
         if written.is_ok() {

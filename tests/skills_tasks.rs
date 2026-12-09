@@ -824,8 +824,13 @@ async fn skills_remote_full_pipeline_list_show_files_dir_read_media_and_self_hea
     let (_tmp, cfg, run_dir) = make_temp_env("skills");
     write_http_config(&cfg, &url);
 
-    // 1. skills list --server srv (JSON & --text)
-    let out = run_cli(&cfg, &run_dir, "sk", &["skills", "list", "--server", "srv"]);
+    // 1. skills list --server srv (--json & default text)
+    let out = run_cli(
+        &cfg,
+        &run_dir,
+        "sk",
+        &["--json", "skills", "list", "--server", "srv"],
+    );
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -836,12 +841,7 @@ async fn skills_remote_full_pipeline_list_show_files_dir_read_media_and_self_hea
     assert_eq!(val["server"], "srv");
     assert_eq!(val["skills"].as_array().unwrap().len(), 4);
 
-    let out_txt = run_cli(
-        &cfg,
-        &run_dir,
-        "sk",
-        &["--text", "skills", "list", "--server", "srv"],
-    );
+    let out_txt = run_cli(&cfg, &run_dir, "sk", &["skills", "list", "--server", "srv"]);
     assert_eq!(out_txt.status.code(), Some(0));
     let txt = String::from_utf8(out_txt.stdout).unwrap();
     assert!(txt.contains("demo\tskill://team/demo/SKILL.md\tDemo remote skill"));
@@ -852,7 +852,7 @@ async fn skills_remote_full_pipeline_list_show_files_dir_read_media_and_self_hea
             &cfg,
             &run_dir,
             "sk",
-            &["skills", "show", "--server", "srv", sel],
+            &["--json", "skills", "show", "--server", "srv", sel],
         );
         assert_eq!(
             out.status.code(),
@@ -877,7 +877,7 @@ async fn skills_remote_full_pipeline_list_show_files_dir_read_media_and_self_hea
         &cfg,
         &run_dir,
         "sk",
-        &["skills", "show", "--server", "srv", "dup"],
+        &["--json", "skills", "show", "--server", "srv", "dup"],
     );
     assert_eq!(amb.status.code(), Some(2));
     let amb_err: Value = serde_json::from_slice(&amb.stderr).unwrap();
@@ -895,7 +895,7 @@ async fn skills_remote_full_pipeline_list_show_files_dir_read_media_and_self_hea
         &cfg,
         &run_dir,
         "sk",
-        &["skills", "files", "--server", "srv", "demo"],
+        &["--json", "skills", "files", "--server", "srv", "demo"],
     );
     assert_eq!(files.status.code(), Some(0));
     let files_val: Value = serde_json::from_slice(&files.stdout).unwrap();
@@ -906,7 +906,7 @@ async fn skills_remote_full_pipeline_list_show_files_dir_read_media_and_self_hea
         &run_dir,
         "sk",
         &[
-            "skills", "files", "--server", "srv", "--dir", "refs", "demo",
+            "--json", "skills", "files", "--server", "srv", "--dir", "refs", "demo",
         ],
     );
     assert_eq!(dir_files.status.code(), Some(0));
@@ -921,6 +921,7 @@ async fn skills_remote_full_pipeline_list_show_files_dir_read_media_and_self_hea
         &run_dir,
         "sk",
         &[
+            "--json",
             "skills",
             "read",
             "--server",
@@ -943,7 +944,7 @@ async fn skills_remote_full_pipeline_list_show_files_dir_read_media_and_self_hea
         &cfg,
         &run_dir,
         "sk",
-        &["skills", "show", "--server", "srv", "heal"],
+        &["--json", "skills", "show", "--server", "srv", "heal"],
     );
     assert_eq!(
         healed.status.code(),
@@ -955,12 +956,13 @@ async fn skills_remote_full_pipeline_list_show_files_dir_read_media_and_self_hea
     assert_eq!(healed_val["verified"], true);
     assert!(state.skills_get_calls.load(Ordering::SeqCst) > before_gets);
 
-    // 7. Binary resource read: MediaStore persistence vs --inline-media
+    // 7. Binary resource read: MediaStore persistence vs --inline-media (--json & default text)
     let saved = run_cli(
         &cfg,
         &run_dir,
         "sk",
         &[
+            "--json",
             "skills",
             "read",
             "--server",
@@ -984,6 +986,7 @@ async fn skills_remote_full_pipeline_list_show_files_dir_read_media_and_self_hea
         &run_dir,
         "sk",
         &[
+            "--json",
             "skills",
             "read",
             "--server",
@@ -996,6 +999,30 @@ async fn skills_remote_full_pipeline_list_show_files_dir_read_media_and_self_hea
     assert_eq!(inline.status.code(), Some(0));
     let inline_val: Value = serde_json::from_slice(&inline.stdout).unwrap();
     assert_eq!(inline_val["blob"], tiny_png_b64());
+
+    let inline_text = run_cli(
+        &cfg,
+        &run_dir,
+        "sk",
+        &[
+            "skills",
+            "read",
+            "--server",
+            "srv",
+            "--inline-media",
+            "demo",
+            "assets/pic.png",
+        ],
+    );
+    assert_eq!(inline_text.status.code(), Some(0));
+    let inline_text_out = String::from_utf8(inline_text.stdout).unwrap();
+    assert_eq!(
+        inline_text_out,
+        format!(
+            "[inline resource image/png ({} base64 chars); pass --json for raw payload]\n",
+            tiny_png_b64().len()
+        )
+    );
 
     stop_daemon(&cfg, &run_dir, "sk");
     server.abort();
@@ -1015,6 +1042,7 @@ async fn skills_read_over_32mib_frame_fails_fast_with_exit_4() {
         &run_dir,
         "sk32",
         &[
+            "--json",
             "--oneshot",
             "skills",
             "read",
@@ -1047,7 +1075,7 @@ async fn tasks_call_transparent_poll_detach_update_cancel_custom_result_and_medi
     write_http_config(&cfg, &url);
 
     // 1. call transparent polling -> completed with media extraction (wrap_saved_media)
-    let ok = run_cli(&cfg, &run_dir, "tk", &["call", "srv", "task_ok"]);
+    let ok = run_cli(&cfg, &run_dir, "tk", &["--json", "call", "srv", "task_ok"]);
     assert_eq!(
         ok.status.code(),
         Some(0),
@@ -1064,7 +1092,12 @@ async fn tasks_call_transparent_poll_detach_update_cancel_custom_result_and_medi
     assert_eq!(is_err.status.code(), Some(3));
 
     // 3. call transparent polling -> failed -> exit 4, outcome_unknown: true, rpc_error, data.taskId
-    let failed = run_cli(&cfg, &run_dir, "tk", &["call", "srv", "task_fail"]);
+    let failed = run_cli(
+        &cfg,
+        &run_dir,
+        "tk",
+        &["--json", "call", "srv", "task_fail"],
+    );
     assert_eq!(failed.status.code(), Some(4));
     let fail_err: Value = serde_json::from_slice(&failed.stderr).unwrap();
     assert_eq!(fail_err["error"]["kind"], "task_failed");
@@ -1073,7 +1106,12 @@ async fn tasks_call_transparent_poll_detach_update_cancel_custom_result_and_medi
     assert_eq!(fail_err["error"]["rpc_error"]["message"], "job crashed");
 
     // 4. call transparent polling -> cancelled -> exit 4, outcome_unknown: true, data.taskId
-    let cancelled = run_cli(&cfg, &run_dir, "tk", &["call", "srv", "task_cancel"]);
+    let cancelled = run_cli(
+        &cfg,
+        &run_dir,
+        "tk",
+        &["--json", "call", "srv", "task_cancel"],
+    );
     assert_eq!(cancelled.status.code(), Some(4));
     let can_err: Value = serde_json::from_slice(&cancelled.stderr).unwrap();
     assert_eq!(can_err["error"]["kind"], "cancelled");
@@ -1082,7 +1120,12 @@ async fn tasks_call_transparent_poll_detach_update_cancel_custom_result_and_medi
 
     // 5. call transparent polling -> input_required -> exit 4, outcome_unknown: true, NO tasks/cancel
     let before_cancels = state.tasks_cancel_calls.load(Ordering::SeqCst);
-    let inp = run_cli(&cfg, &run_dir, "tk", &["call", "srv", "task_input"]);
+    let inp = run_cli(
+        &cfg,
+        &run_dir,
+        "tk",
+        &["--json", "call", "srv", "task_input"],
+    );
     assert_eq!(inp.status.code(), Some(4));
     let inp_err: Value = serde_json::from_slice(&inp.stderr).unwrap();
     assert_eq!(inp_err["error"]["kind"], "input_required");
@@ -1095,7 +1138,12 @@ async fn tasks_call_transparent_poll_detach_update_cancel_custom_result_and_medi
     );
 
     // 6. Initial completed with ttlMs: 0 where follow-up tasks/get fails -> outcome_unknown: true + taskId
-    let ttl0 = run_cli(&cfg, &run_dir, "tk", &["call", "srv", "task_ttl0"]);
+    let ttl0 = run_cli(
+        &cfg,
+        &run_dir,
+        "tk",
+        &["--json", "call", "srv", "task_ttl0"],
+    );
     assert_eq!(ttl0.status.code(), Some(4));
     let ttl0_err: Value = serde_json::from_slice(&ttl0.stderr).unwrap();
     assert_eq!(ttl0_err["error"]["outcome_unknown"], true);
@@ -1106,7 +1154,7 @@ async fn tasks_call_transparent_poll_detach_update_cancel_custom_result_and_medi
         &cfg,
         &run_dir,
         "tk",
-        &["call", "srv", "task_slow", "--detach"],
+        &["--json", "call", "srv", "task_slow", "--detach"],
     );
     assert_eq!(det_task.status.code(), Some(0));
     let det_val: Value = serde_json::from_slice(&det_task.stdout).unwrap();
@@ -1117,7 +1165,7 @@ async fn tasks_call_transparent_poll_detach_update_cancel_custom_result_and_medi
         &cfg,
         &run_dir,
         "tk",
-        &["call", "srv", "echo", "--detach", "label:=hi"],
+        &["--json", "call", "srv", "echo", "--detach", "label=hi"],
     );
     assert_eq!(det_sync.status.code(), Some(0));
     let det_sync_val: Value = serde_json::from_slice(&det_sync.stdout).unwrap();
@@ -1129,7 +1177,12 @@ async fn tasks_call_transparent_poll_detach_update_cancel_custom_result_and_medi
     );
 
     // 8. tasks get (no --wait) on completed task with image: in-place media extraction, no double wrap!
-    let tget = run_cli(&cfg, &run_dir, "tk", &["tasks", "get", "srv", "t-ok"]);
+    let tget = run_cli(
+        &cfg,
+        &run_dir,
+        "tk",
+        &["--json", "tasks", "get", "srv", "t-ok"],
+    );
     assert_eq!(
         tget.status.code(),
         Some(0),
@@ -1144,12 +1197,28 @@ async fn tasks_call_transparent_poll_detach_update_cancel_custom_result_and_medi
     let tget_saved = tget_val["savedMedia"][0]["savedPath"].as_str().unwrap();
     assert_eq!(std::fs::read(tget_saved).unwrap(), TINY_PNG);
 
+    // Default text for tasks get --inline-media emits status, text, and inline image placeholder
+    let tget_inline_txt = run_cli(
+        &cfg,
+        &run_dir,
+        "tk",
+        &["tasks", "get", "srv", "t-ok", "--inline-media"],
+    );
+    assert_eq!(tget_inline_txt.status.code(), Some(0));
+    let tget_inline_out = String::from_utf8(tget_inline_txt.stdout).unwrap();
+    assert!(tget_inline_out.starts_with("task t-ok [completed]\n"));
+    assert!(tget_inline_out.contains("task done"));
+    assert!(tget_inline_out.contains(&format!(
+        "[inline image image/png ({} base64 chars); pass --json for raw payload]",
+        tiny_png_b64().len()
+    )));
+
     // 9. task alias + --wait
     let twait = run_cli(
         &cfg,
         &run_dir,
         "tk",
-        &["task", "get", "srv", "t-wait-then-ok", "--wait"],
+        &["--json", "task", "get", "srv", "t-wait-then-ok", "--wait"],
     );
     assert_eq!(twait.status.code(), Some(0));
     let twait_val: Value = serde_json::from_slice(&twait.stdout).unwrap();
@@ -1162,6 +1231,7 @@ async fn tasks_call_transparent_poll_detach_update_cancel_custom_result_and_medi
         &run_dir,
         "tk",
         &[
+            "--json",
             "tasks",
             "update",
             "srv",
@@ -1180,7 +1250,12 @@ async fn tasks_call_transparent_poll_detach_update_cancel_custom_result_and_medi
     assert_eq!(tupd_val["taskId"], "t-input");
     assert_eq!(tupd_val["acknowledged"], true);
 
-    let tcan = run_cli(&cfg, &run_dir, "tk", &["tasks", "cancel", "srv", "t-slow"]);
+    let tcan = run_cli(
+        &cfg,
+        &run_dir,
+        "tk",
+        &["--json", "tasks", "cancel", "srv", "t-slow"],
+    );
     assert_eq!(
         tcan.status.code(),
         Some(0),
@@ -1219,6 +1294,7 @@ async fn tasks_max_timeout_grace_window_delivers_cancel_and_task_id() {
         &run_dir,
         "gr",
         &[
+            "--json",
             "--timeout",
             "1",
             "call",
@@ -1257,13 +1333,14 @@ async fn tasks_daemon_reset_during_poll_sleep_conn_id_zero_pollution() {
         .args(["--config"])
         .arg(&cfg)
         .args([
+            "--json",
             "--session",
             "cid",
             "call",
             "srv",
             "task_slow",
             "poll_ms:=800",
-            "task_id:=t-reset-a",
+            "task_id=t-reset-a",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1294,7 +1371,7 @@ async fn tasks_daemon_reset_during_poll_sleep_conn_id_zero_pollution() {
     assert_eq!(err_a["error"]["outcome_unknown"], true);
     assert_eq!(err_a["error"]["data"]["taskId"], "t-reset-a");
 
-    let status_a = run_cli(&cfg, &run_dir, "cid", &["daemon", "status"]);
+    let status_a = run_cli(&cfg, &run_dir, "cid", &["--json", "daemon", "status"]);
     let status_a_val: Value = serde_json::from_slice(&status_a.stdout).unwrap();
     assert_eq!(status_a_val["servers"]["srv"]["state"], "lazy");
 
@@ -1305,13 +1382,14 @@ async fn tasks_daemon_reset_during_poll_sleep_conn_id_zero_pollution() {
         .args(["--config"])
         .arg(&cfg)
         .args([
+            "--json",
             "--session",
             "cid",
             "call",
             "srv",
             "task_slow",
             "poll_ms:=800",
-            "task_id:=t-reset-b",
+            "task_id=t-reset-b",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1342,7 +1420,7 @@ async fn tasks_daemon_reset_during_poll_sleep_conn_id_zero_pollution() {
     );
 
     // New connection must NOT have been marked lost!
-    let status_b = run_cli(&cfg, &run_dir, "cid", &["daemon", "status"]);
+    let status_b = run_cli(&cfg, &run_dir, "cid", &["--json", "daemon", "status"]);
     let status_b_val: Value = serde_json::from_slice(&status_b.stdout).unwrap();
     assert_eq!(status_b_val["servers"]["srv"]["state"], "connected");
     let after = run_cli(&cfg, &run_dir, "cid", &["server", "srv"]);
@@ -1377,12 +1455,13 @@ async fn sigint_oneshot_and_daemon_tasks_and_sync_immediate_exit() {
         .args(["--config"])
         .arg(&cfg)
         .args([
+            "--json",
             "--oneshot",
             "call",
             "srv",
             "task_slow",
             "poll_ms:=400",
-            "task_id:=t-sig-one",
+            "task_id=t-sig-one",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1418,13 +1497,14 @@ async fn sigint_oneshot_and_daemon_tasks_and_sync_immediate_exit() {
         .args(["--config"])
         .arg(&cfg)
         .args([
+            "--json",
             "--session",
             "sig",
             "call",
             "srv",
             "task_slow",
             "poll_ms:=400",
-            "task_id:=t-sig-d",
+            "task_id=t-sig-d",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1460,6 +1540,7 @@ async fn sigint_oneshot_and_daemon_tasks_and_sync_immediate_exit() {
         .args(["--config"])
         .arg(&cfg)
         .args([
+            "--json",
             "--session",
             "sig",
             "tasks",
@@ -1569,7 +1650,7 @@ async fn cli_builtin_kv_args_and_schema_gate_e2e() {
     let builtin_json = Command::new(bin())
         .args(["--config"])
         .arg(&missing_cfg)
-        .args(["skills", "builtin"])
+        .args(["--json", "skills", "builtin"])
         .output()
         .unwrap();
     assert_eq!(builtin_json.status.code(), Some(0));
@@ -1586,7 +1667,7 @@ async fn cli_builtin_kv_args_and_schema_gate_e2e() {
     let builtin_text = Command::new(bin())
         .args(["--config"])
         .arg(&missing_cfg)
-        .args(["--text", "skills", "builtin"])
+        .args(["skills", "builtin"])
         .output()
         .unwrap();
     assert_eq!(builtin_text.status.code(), Some(0));
@@ -1596,18 +1677,23 @@ async fn cli_builtin_kv_args_and_schema_gate_e2e() {
             .starts_with("---\nname: mcpcli\n")
     );
 
-    // --help includes Agent skill guide line
+    // Removed --text flag exits with clap usage error 2
+    let removed_text_flag = Command::new(bin())
+        .args(["--text", "skills", "builtin"])
+        .output()
+        .unwrap();
+    assert_eq!(removed_text_flag.status.code(), Some(2));
+
+    // --help includes Agent skill guide line (without --text)
     let help = Command::new(bin()).arg("--help").output().unwrap();
     assert_eq!(help.status.code(), Some(0));
-    assert!(
-        String::from_utf8(help.stdout)
-            .unwrap()
-            .contains("Agent skill guide: mcpcli --text skills builtin")
-    );
+    let help_out = String::from_utf8(help.stdout).unwrap();
+    assert!(help_out.contains("Agent skill guide: mcpcli skills builtin"));
+    assert!(!help_out.contains("--text"));
 
     write_http_config(&cfg, &url);
 
-    // 2. call KEY:=VALUE including -- -dash:=42
+    // 2. call KEY=VALUE / KEY:=VALUE including -- -dash:=42
     let kv = run_cli(
         &cfg,
         &run_dir,
@@ -1619,7 +1705,7 @@ async fn cli_builtin_kv_args_and_schema_gate_e2e() {
             "echo",
             "count:=3",
             "flag:=true",
-            "label:=hello",
+            "label=hello",
             "--",
             "-dash:=42",
         ],
@@ -1681,6 +1767,7 @@ async fn cli_builtin_kv_args_and_schema_gate_e2e() {
         &run_dir,
         "cl",
         &[
+            "--json",
             "--oneshot",
             "call",
             "srv",
@@ -1689,13 +1776,36 @@ async fn cli_builtin_kv_args_and_schema_gate_e2e() {
             compat_schema.to_str().unwrap(),
             "--schema-mode",
             "exact",
-            "label:=hi",
+            "label=hi",
         ],
     );
     assert_eq!(call_bad.status.code(), Some(2));
     let bad_err: Value = serde_json::from_slice(&call_bad.stderr).unwrap();
     assert_eq!(bad_err["error"]["kind"], "schema_mismatch");
     assert_eq!(bad_err["error"].get("outcome_unknown"), None);
+    assert_eq!(state.tools_call_calls.load(Ordering::SeqCst), calls_before);
+
+    // Default text stderr diagnostic includes schema_mismatch and targeted inspect hint
+    let call_bad_txt = run_cli(
+        &cfg,
+        &run_dir,
+        "cl",
+        &[
+            "--oneshot",
+            "call",
+            "srv",
+            "echo",
+            "--schema",
+            compat_schema.to_str().unwrap(),
+            "--schema-mode",
+            "exact",
+            "label=hi",
+        ],
+    );
+    assert_eq!(call_bad_txt.status.code(), Some(2));
+    let bad_txt_err = String::from_utf8(call_bad_txt.stderr).unwrap();
+    assert!(bad_txt_err.contains("error[schema_mismatch]:"));
+    assert!(bad_txt_err.contains("hint: run 'mcpcli inspect srv echo' to view the live schema"));
     assert_eq!(state.tools_call_calls.load(Ordering::SeqCst), calls_before);
 
     // 4. Usage rejections (exit 2)

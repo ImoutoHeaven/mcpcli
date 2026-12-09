@@ -1,5 +1,5 @@
 use super::args::{Cli, ResourcesCommand, usage};
-use super::output::Output;
+use super::output::{Output, RenderKind};
 use anyhow::{Context, Result};
 use futures_util::stream::{self, StreamExt};
 use mcpcli::{
@@ -93,6 +93,14 @@ pub(super) async fn run_resources(
     let started = Instant::now();
     let deadline = started + budget;
 
+    let render = match command {
+        ResourcesCommand::List { .. } => RenderKind::ResourcesList,
+        ResourcesCommand::Templates { .. } => RenderKind::ResourceTemplates,
+        ResourcesCommand::Read { inline_media, .. } => RenderKind::ResourceRead {
+            inline_media: *inline_media,
+        },
+    };
+
     if !cli.oneshot {
         let op = match command {
             ResourcesCommand::List { server } => Operation::ResourcesList {
@@ -112,7 +120,7 @@ pub(super) async fn run_resources(
             },
         };
         let (value, lease) = send_daemon_op(cli, loaded, op, budget, started, uncertain).await?;
-        return Ok(Output::json(value).with_lease(Some(lease)));
+        return Ok(Output::with_render(value, render).with_lease(Some(lease)));
     }
 
     let oneshot_fut = async {
@@ -173,7 +181,7 @@ pub(super) async fn run_resources(
         match exec_res {
             Ok((value, lease, inflight)) => {
                 uncertain.store(false, Ordering::Release);
-                Ok(Output::json(value)
+                Ok(Output::with_render(value, render)
                     .with_connection(Some(connection))
                     .with_inflight(inflight)
                     .with_lease(Some(lease)))
@@ -283,7 +291,7 @@ pub(super) async fn run_grep(
             refresh: args.refresh,
         };
         let (value, lease) = send_daemon_op(cli, loaded, op, budget, started, uncertain).await?;
-        let mut out = Output::json(value).with_lease(Some(lease));
+        let mut out = Output::with_render(value, RenderKind::Grep).with_lease(Some(lease));
         out.code = grep_exit_code(out.value.as_ref().expect("grep output value"));
         return Ok(out);
     }
@@ -437,7 +445,7 @@ pub(super) async fn run_grep(
 
         let (value, lease) = build_grep_response(pattern, limit, outcomes, process_budget)?;
         let code = grep_exit_code(&value);
-        let mut out = Output::json(value).with_lease(Some(lease));
+        let mut out = Output::with_render(value, RenderKind::Grep).with_lease(Some(lease));
         out.code = code;
         Ok(out)
     };

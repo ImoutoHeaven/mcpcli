@@ -217,15 +217,7 @@ pub(crate) async fn run_events_stream(
         .await;
         let connection = transport.into_connection();
         return match outcome {
-            Ok(()) => Ok(Output {
-                value: None,
-                text: None,
-                code: 0,
-                diagnostic: None,
-                connection: Some(connection),
-                inflight: None,
-                lease: None,
-            }),
+            Ok(()) => Ok(Output::empty().with_connection(Some(connection))),
             Err(error) => Ok(Output::failure(error).with_connection(Some(connection))),
         };
     }
@@ -247,13 +239,5 @@ pub(crate) async fn run_events_stream(
         None,
     )
     .await?;
-    Ok(Output {
-        value: None,
-        text: None,
-        code: 0,
-        diagnostic: None,
-        connection: None,
-        inflight: None,
-        lease: None,
-    })
+    Ok(Output::empty())
 }

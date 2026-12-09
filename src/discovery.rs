@@ -717,83 +717,6 @@ pub fn write_task_status(
     Ok(())
 }
 
-pub fn write_task_get(stdout: &mut impl Write, value: &Value) -> io::Result<()> {
-    let task = value.get("task").filter(|v| v.is_object()).unwrap_or(value);
-    let task_id = task.get("taskId").and_then(Value::as_str).unwrap_or("");
-    let status = task.get("status").and_then(Value::as_str).unwrap_or("");
-    let status_message = task.get("statusMessage").and_then(Value::as_str);
-    write_task_status(stdout, task_id, status, status_message)?;
-
-    match status {
-        "completed" => {
-            let saved_media = value
-                .get("savedMedia")
-                .and_then(Value::as_array)
-                .filter(|entries| !entries.is_empty());
-            let mut body_started = false;
-            if let Some(result) = value.get("result").or_else(|| task.get("result")) {
-                if let Some(content) = result.get("content").and_then(Value::as_array) {
-                    let texts: Vec<&str> = content
-                        .iter()
-                        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-                        .filter_map(|b| b.get("text").and_then(Value::as_str))
-                        .collect();
-                    if !texts.is_empty() {
-                        stdout.write_all(b"\n")?;
-                        write_text_parts(stdout, texts)?;
-                        body_started = true;
-                    } else if saved_media.is_none() {
-                        stdout.write_all(b"\n")?;
-                        write_text_json(stdout, result)?;
-                        stdout.write_all(b"\n")?;
-                        body_started = true;
-                    }
-                } else {
-                    stdout.write_all(b"\n")?;
-                    write_text_json(stdout, result)?;
-                    stdout.write_all(b"\n")?;
-                    body_started = true;
-                }
-            }
-            if let Some(entries) = saved_media {
-                if !body_started {
-                    stdout.write_all(b"\n")?;
-                }
-                for saved in entries {
-                    let kind = saved.get("kind").and_then(Value::as_str).unwrap_or("media");
-                    let mime = saved
-                        .get("mimeType")
-                        .and_then(Value::as_str)
-                        .unwrap_or("application/octet-stream");
-                    let bytes = saved.get("bytes").and_then(Value::as_u64).unwrap_or(0);
-                    let path = saved.get("savedPath").and_then(Value::as_str).unwrap_or("");
-                    write_saved_media(stdout, kind, mime, bytes, path)?;
-                    stdout.write_all(b"\n")?;
-                }
-            }
-        }
-        "failed" => {
-            if let Some(error) = value.get("error").or_else(|| task.get("error")) {
-                stdout.write_all(b"\n")?;
-                write_text_json(stdout, error)?;
-                stdout.write_all(b"\n")?;
-            }
-        }
-        "input_required" => {
-            if let Some(requests) = value
-                .get("inputRequests")
-                .or_else(|| task.get("inputRequests"))
-            {
-                stdout.write_all(b"\n")?;
-                write_text_json(stdout, requests)?;
-                stdout.write_all(b"\n")?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 pub fn write_task_ack(stdout: &mut impl Write, task_id: &str) -> io::Result<()> {
     writeln!(stdout, "acknowledged {}", single_line(task_id, 512))
 }
@@ -1289,20 +1212,11 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        write_task_get(
-            &mut out,
-            &json!({
-                "taskId": "t-1",
-                "status": "failed",
-                "statusMessage": "boom\u{1b}[31m",
-                "error": {"code": -32000, "message": "err\u{1b}[0m\u{85}"}
-            }),
-        )
-        .unwrap();
-        let rendered = String::from_utf8(out).unwrap();
-        assert!(rendered.starts_with("task t-1 [failed]\nboom\\u{1b}[31m\n\n"));
-        assert!(!rendered.contains('\u{1b}'));
-        assert!(rendered.contains("\\u001b[0m\\u{85}"));
+        write_task_status(&mut out, "t-1", "failed", Some("boom\u{1b}[31m")).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "task t-1 [failed]\nboom\\u{1b}[31m\n"
+        );
 
         let mut out = Vec::new();
         write_task_ack(&mut out, "t-1").unwrap();
@@ -1310,60 +1224,6 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "acknowledged t-1\ncancelled t-2\n"
-        );
-    }
-
-    #[test]
-    fn write_task_get_renders_saved_media_for_binary_and_mixed_completed_tasks() {
-        // Pure-binary completed task with extracted savedMedia.
-        let mut out = Vec::new();
-        write_task_get(
-            &mut out,
-            &json!({
-                "taskId": "t-bin",
-                "status": "completed",
-                "result": {
-                    "content": [{"type": "image", "mimeType": "image/png", "savedPath": "/tmp/media/img.png"}]
-                },
-                "savedMedia": [{
-                    "kind": "image",
-                    "mimeType": "image/png",
-                    "bytes": 256,
-                    "savedPath": "/tmp/media/img\u{1b}[31m.png"
-                }]
-            }),
-        )
-        .unwrap();
-        assert_eq!(
-            String::from_utf8(out).unwrap(),
-            "task t-bin [completed]\n\nSaved image [image/png] (256 B): /tmp/media/img\\u{1b}[31m.png\n"
-        );
-
-        // Mixed text + savedMedia completed task emits text followed by Saved lines.
-        let mut out = Vec::new();
-        write_task_get(
-            &mut out,
-            &json!({
-                "taskId": "t-mix",
-                "status": "completed",
-                "result": {
-                    "content": [
-                        {"type": "text", "text": "Done"},
-                        {"type": "resource", "resource": {"uri": "file:///a.mp4"}}
-                    ]
-                },
-                "savedMedia": [{
-                    "kind": "resource",
-                    "mimeType": "video/mp4",
-                    "bytes": 1234,
-                    "savedPath": "/tmp/media/abc.mp4"
-                }]
-            }),
-        )
-        .unwrap();
-        assert_eq!(
-            String::from_utf8(out).unwrap(),
-            "task t-mix [completed]\n\nDone\nSaved resource [video/mp4] (1234 B): /tmp/media/abc.mp4\n"
         );
     }
 

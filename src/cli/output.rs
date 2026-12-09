@@ -1,8 +1,11 @@
-use super::args::usage;
+use super::args::{DiagnosticContext, usage};
 use anyhow::{Context, Result};
 use mcpcli::{
     budget::{ByteBudget, Leased},
-    discovery::{self, write_safe_text, write_saved_media, write_single_line, write_text_json},
+    discovery::{
+        self, write_compact_text_json, write_safe_text, write_saved_media, write_single_line,
+        write_text_json,
+    },
     ipc::Failure,
     mcp::McpConnection,
     media::InflightBatch,
@@ -11,9 +14,30 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::io::Write;
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum RenderKind {
+    PlainText(String),
+    JsonFallback,
+    Server,
+    Tools,
+    Inspect,
+    Grep,
+    Call { inline_media: bool },
+    ResourcesList,
+    ResourceTemplates,
+    ResourceRead { inline_media: bool },
+    TaskGet { inline_media: bool },
+    TaskAck(String),
+    TaskCancelled(String),
+    RemoteSkillsList,
+    RemoteSkillShow,
+    RemoteSkillFiles,
+    RemoteSkillRead { inline_media: bool },
+}
+
 pub(crate) struct Output {
     pub(crate) value: Option<Value>,
-    pub(crate) text: Option<String>,
+    pub(crate) render: RenderKind,
     pub(crate) code: i32,
     pub(crate) diagnostic: Option<Failure>,
     pub(crate) connection: Option<McpConnection>,
@@ -22,9 +46,12 @@ pub(crate) struct Output {
 }
 impl Output {
     pub(crate) fn json(value: Value) -> Self {
+        Self::with_render(value, RenderKind::JsonFallback)
+    }
+    pub(crate) fn with_render(value: Value, render: RenderKind) -> Self {
         Self {
             value: Some(value),
-            text: None,
+            render,
             code: 0,
             diagnostic: None,
             connection: None,
@@ -33,9 +60,12 @@ impl Output {
         }
     }
     pub(crate) fn with_text(value: Value, text: String) -> Self {
+        Self::with_render(value, RenderKind::PlainText(text))
+    }
+    pub(crate) fn empty() -> Self {
         Self {
-            value: Some(value),
-            text: Some(text),
+            value: None,
+            render: RenderKind::JsonFallback,
             code: 0,
             diagnostic: None,
             connection: None,
@@ -49,12 +79,85 @@ impl Output {
             .unwrap_or_else(|error| Failure::new(1, "runtime", format!("{error:#}")));
         Self {
             value: None,
-            text: None,
+            render: RenderKind::JsonFallback,
             code: failure.code,
             diagnostic: Some(failure),
             connection: None,
             inflight: None,
             lease: None,
+        }
+    }
+    pub(crate) fn write_stdout(
+        &self,
+        stdout: &mut impl Write,
+        stderr: &mut impl Write,
+        json_output: bool,
+    ) -> std::io::Result<()> {
+        let Some(value) = &self.value else {
+            return Ok(());
+        };
+        if json_output {
+            serde_json::to_writer(&mut *stdout, value).map_err(std::io::Error::other)?;
+            return writeln!(stdout);
+        }
+        match &self.render {
+            RenderKind::PlainText(text) => write_text(stdout, text),
+            RenderKind::JsonFallback => {
+                write_text_json(stdout, value)?;
+                writeln!(stdout)
+            }
+            RenderKind::Server => write_server_text(stdout, value),
+            RenderKind::Tools => write_tools_text(stdout, value),
+            RenderKind::Inspect => discovery::write_tool(stdout, value),
+            RenderKind::Grep => write_grep_text(stdout, stderr, value),
+            RenderKind::Call { inline_media } => {
+                if value.get("resultType").and_then(Value::as_str) == Some("task") {
+                    let task = value.get("task").unwrap_or(value);
+                    let task_id = task.get("taskId").and_then(Value::as_str).unwrap_or("");
+                    let status = task.get("status").and_then(Value::as_str).unwrap_or("");
+                    let msg = task.get("statusMessage").and_then(Value::as_str);
+                    discovery::write_task_status(stdout, task_id, status, msg)
+                } else {
+                    write_tool_text(stdout, value, *inline_media)
+                }
+            }
+            RenderKind::ResourcesList => write_resources_list_text(stdout, value),
+            RenderKind::ResourceTemplates => write_resource_templates_text(stdout, value),
+            RenderKind::ResourceRead { inline_media } => {
+                write_resource_read_text(stdout, value, *inline_media)
+            }
+            RenderKind::TaskGet { inline_media } => {
+                write_task_get_text(stdout, value, *inline_media)
+            }
+            RenderKind::TaskAck(task_id) => discovery::write_task_ack(stdout, task_id),
+            RenderKind::TaskCancelled(task_id) => discovery::write_task_cancelled(stdout, task_id),
+            RenderKind::RemoteSkillsList => {
+                let items = value
+                    .get("skills")
+                    .and_then(Value::as_array)
+                    .map_or(&[][..], Vec::as_slice);
+                discovery::write_remote_skills_list(stdout, items)
+            }
+            RenderKind::RemoteSkillShow => {
+                let srv = value.get("server").and_then(Value::as_str).unwrap_or("");
+                let uri = value.get("uri").and_then(Value::as_str).unwrap_or("");
+                let dynamic = value
+                    .get("dynamic")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let content = value.get("content").and_then(Value::as_str).unwrap_or("");
+                discovery::write_remote_skill_show(stdout, srv, uri, dynamic, content)
+            }
+            RenderKind::RemoteSkillFiles => {
+                let entries = value
+                    .get("resources")
+                    .and_then(Value::as_array)
+                    .map_or(&[][..], Vec::as_slice);
+                discovery::write_remote_skill_files(stdout, entries)
+            }
+            RenderKind::RemoteSkillRead { inline_media } => {
+                write_remote_skill_read_text(stdout, value, *inline_media)
+            }
         }
     }
     pub(crate) fn with_connection(mut self, connection: Option<McpConnection>) -> Self {
@@ -114,52 +217,80 @@ pub(crate) fn brief(value: &str) -> String {
     result
 }
 
-pub(crate) struct ServerView<'a> {
-    root: &'a Map<String, Value>,
-    result: &'a Map<String, Value>,
-}
-
-impl serde::Serialize for ServerView<'_> {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(self.root.len()))?;
-        for (key, value) in self.root {
-            if key == "result" {
-                map.serialize_entry(
-                    key,
-                    &discovery::ObjectWithout(self.result, &["instructions"]),
-                )?;
-            } else {
-                map.serialize_entry(key, value)?;
-            }
-        }
-        map.end()
-    }
-}
-
-pub(crate) fn server_view(value: &Value) -> Result<ServerView<'_>> {
+pub(crate) fn validate_server_result(value: &Value) -> Result<&Map<String, Value>> {
     let root = value.as_object().context("invalid server information")?;
-    let result = root
-        .get("result")
+    root.get("result")
         .and_then(Value::as_object)
-        .context("invalid MCP server result")?;
-    Ok(ServerView { root, result })
+        .context("invalid MCP server result")
 }
 
 pub(crate) fn write_server_text(stdout: &mut impl Write, value: &Value) -> std::io::Result<()> {
-    let view = server_view(value).map_err(std::io::Error::other)?;
-    write_text_json(stdout, &view)?;
-    if let Some(instructions) = view.result.get("instructions").and_then(Value::as_str) {
-        stdout.write_all(b"\n\nInstructions:\n")?;
+    let result = validate_server_result(value).map_err(std::io::Error::other)?;
+    let root = value.as_object().expect("validated server root");
+    let server_info = result
+        .get("serverInfo")
+        .and_then(Value::as_object)
+        .or_else(|| {
+            result
+                .get("_meta")
+                .and_then(|meta| meta.get("io.modelcontextprotocol/serverInfo"))
+                .and_then(Value::as_object)
+        });
+    let protocol_version = root
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            result
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        });
+    let name = server_info
+        .and_then(|info| info.get("name"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("<unnamed>");
+    let version = server_info
+        .and_then(|info| info.get("version"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+
+    write_single_line(stdout, name)?;
+    if let Some(version) = version {
+        stdout.write_all(b" ")?;
+        write_single_line(stdout, version)?;
+    }
+    if let Some(protocol_version) = protocol_version {
+        stdout.write_all(b" (protocol ")?;
+        write_single_line(stdout, protocol_version)?;
+        stdout.write_all(b")")?;
+    }
+    stdout.write_all(b"\n")?;
+
+    if let Some(caps) = result
+        .get("capabilities")
+        .and_then(Value::as_object)
+        .filter(|c| !c.is_empty())
+    {
+        let mut keys: Vec<&str> = caps.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        stdout.write_all(b"Capabilities: ")?;
+        for (index, key) in keys.iter().enumerate() {
+            if index > 0 {
+                stdout.write_all(b", ")?;
+            }
+            write_single_line(stdout, key)?;
+        }
+        stdout.write_all(b"\n")?;
+    }
+
+    if let Some(instructions) = result.get("instructions").and_then(Value::as_str) {
+        stdout.write_all(b"\nInstructions:\n")?;
         write_safe_text(stdout, instructions)?;
         if !instructions.is_empty() && !instructions.ends_with('\n') {
             stdout.write_all(b"\n")?;
         }
-    } else {
-        stdout.write_all(b"\n")?;
     }
     Ok(())
 }
@@ -299,24 +430,40 @@ pub(crate) fn take_listed_tool(value: &mut Value, name: &str) -> Result<Value> {
     Err(usage("unknown_tool", format!("unknown tool {name:?}")))
 }
 
-pub(crate) fn write_tool_text(
+fn write_inline_media_placeholder(
     stdout: &mut impl Write,
-    result: &Value,
+    kind: &str,
+    mime: Option<&str>,
+    b64_len: usize,
+) -> std::io::Result<()> {
+    let mime = mime
+        .filter(|m| !m.is_empty())
+        .unwrap_or("application/octet-stream");
+    stdout.write_all(b"[inline ")?;
+    write_single_line(stdout, kind)?;
+    stdout.write_all(b" ")?;
+    write_single_line(stdout, mime)?;
+    write!(
+        stdout,
+        " ({b64_len} base64 chars); pass --json for raw payload]"
+    )
+}
+
+fn write_tool_result_inner(
+    stdout: &mut impl Write,
+    remote: &Value,
+    saved_media: Option<&[Value]>,
     inline_media: bool,
+    leading_blank_line: bool,
 ) -> std::io::Result<()> {
     let mut saved_by_index = BTreeMap::new();
-    if !inline_media && let Some(entries) = result.get("savedMedia").and_then(Value::as_array) {
+    if !inline_media && let Some(entries) = saved_media {
         for entry in entries {
             if let Some(index) = entry.get("contentIndex").and_then(Value::as_u64) {
                 saved_by_index.insert(index as usize, entry);
             }
         }
     }
-    let remote = if inline_media {
-        result
-    } else {
-        &result["result"]
-    };
     enum Part<'a> {
         Text(&'a str),
         ResourceText {
@@ -330,8 +477,13 @@ pub(crate) fn write_tool_text(
             uri: &'a str,
         },
         Saved(&'a Value),
+        InlineMedia {
+            kind: &'a str,
+            mime: Option<&'a str>,
+            b64_len: usize,
+        },
+        UnknownJson(&'a Value),
     }
-    let mut omitted = 0;
     let mut emitted = false;
     let mut ends_with_lf = false;
     let content = remote
@@ -342,29 +494,59 @@ pub(crate) fn write_tool_text(
         .iter()
         .enumerate()
         .filter_map(|(index, block)| {
-            if block["type"] == "text" {
+            let block_type = block.get("type").and_then(Value::as_str);
+            if block_type == Some("text") {
                 block["text"]
                     .as_str()
                     .filter(|text| !text.is_empty())
                     .map(Part::Text)
             } else if let Some(saved) = saved_by_index.get(&index) {
                 Some(Part::Saved(saved))
-            } else if block["type"] == "resource"
-                && let Some(res) = block.get("resource").and_then(Value::as_object)
-                && res.get("blob").is_none_or(Value::is_null)
-                && let Some(text) = res.get("text").and_then(Value::as_str)
-            {
-                let uri = res.get("uri").and_then(Value::as_str).unwrap_or("");
-                let mime = res
-                    .get("mimeType")
+            } else if inline_media && matches!(block_type, Some("image" | "audio")) {
+                let kind = block_type.unwrap();
+                let mime = block.get("mimeType").and_then(Value::as_str);
+                let b64_len = block
+                    .get("data")
                     .and_then(Value::as_str)
-                    .filter(|m| !m.is_empty());
-                if uri.is_empty() && text.is_empty() {
-                    None
+                    .map_or(0, str::len);
+                Some(Part::InlineMedia {
+                    kind,
+                    mime,
+                    b64_len,
+                })
+            } else if block_type == Some("resource") {
+                if let Some(res) = block.get("resource").and_then(Value::as_object) {
+                    if let Some(blob) = res.get("blob").and_then(Value::as_str) {
+                        if inline_media {
+                            let mime = res.get("mimeType").and_then(Value::as_str);
+                            Some(Part::InlineMedia {
+                                kind: "resource",
+                                mime,
+                                b64_len: blob.len(),
+                            })
+                        } else {
+                            Some(Part::UnknownJson(block))
+                        }
+                    } else if res.get("blob").is_none_or(Value::is_null)
+                        && let Some(text) = res.get("text").and_then(Value::as_str)
+                    {
+                        let uri = res.get("uri").and_then(Value::as_str).unwrap_or("");
+                        let mime = res
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .filter(|m| !m.is_empty());
+                        if uri.is_empty() && text.is_empty() {
+                            None
+                        } else {
+                            Some(Part::ResourceText { uri, mime, text })
+                        }
+                    } else {
+                        Some(Part::UnknownJson(block))
+                    }
                 } else {
-                    Some(Part::ResourceText { uri, mime, text })
+                    Some(Part::UnknownJson(block))
                 }
-            } else if block["type"] == "resource_link"
+            } else if block_type == Some("resource_link")
                 && let Some(uri) = block
                     .get("uri")
                     .and_then(Value::as_str)
@@ -380,13 +562,12 @@ pub(crate) fn write_tool_text(
                     .filter(|m| !m.is_empty());
                 Some(Part::ResourceLink { name, mime, uri })
             } else {
-                omitted += 1;
-                None
+                Some(Part::UnknownJson(block))
             }
         })
         .peekable();
     while let Some(part) = parts.next() {
-        if emitted {
+        if emitted || leading_blank_line {
             stdout.write_all(b"\n")?;
         }
         emitted = true;
@@ -437,6 +618,18 @@ pub(crate) fn write_tool_text(
                 write_saved_media(stdout, kind, mime, bytes, path)?;
                 ""
             }
+            Part::InlineMedia {
+                kind,
+                mime,
+                b64_len,
+            } => {
+                write_inline_media_placeholder(stdout, kind, mime, b64_len)?;
+                ""
+            }
+            Part::UnknownJson(block) => {
+                write_compact_text_json(stdout, block)?;
+                ""
+            }
         };
         // Joining text blocks inserts LF. Preserve CRLF normalization even when
         // the CR belongs to the preceding block and the LF is the separator.
@@ -448,24 +641,137 @@ pub(crate) fn write_tool_text(
         write_safe_text(stdout, tail)?;
         ends_with_lf = tail.ends_with('\n');
     }
-    if omitted > 0 {
-        eprintln!(
-            "mcpcli: {omitted} non-text content block(s) are available in default JSON output"
-        );
-    }
     if let Some(structured) = remote.get("structuredContent") {
-        if !emitted {
+        let should_emit = !structured.is_null() || !emitted;
+        if should_emit {
+            if !emitted {
+                if leading_blank_line {
+                    stdout.write_all(b"\n")?;
+                }
+                stdout.write_all(b"Structured content:\n")?;
+            } else if ends_with_lf {
+                stdout.write_all(b"\nStructured content:\n")?;
+            } else {
+                stdout.write_all(b"\n\nStructured content:\n")?;
+            }
             write_text_json(stdout, structured)?;
+            stdout.write_all(b"\n")?;
             emitted = true;
-            ends_with_lf = false;
-        } else {
-            eprintln!("mcpcli: structuredContent is available in default JSON output");
+            ends_with_lf = true;
         }
     }
     if emitted && !ends_with_lf {
         stdout.write_all(b"\n")?;
     }
     Ok(())
+}
+
+pub(crate) fn write_tool_text(
+    stdout: &mut impl Write,
+    result: &Value,
+    inline_media: bool,
+) -> std::io::Result<()> {
+    let saved_media = if inline_media {
+        None
+    } else {
+        result
+            .get("savedMedia")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+    };
+    let remote = if inline_media {
+        result
+    } else {
+        &result["result"]
+    };
+    write_tool_result_inner(stdout, remote, saved_media, inline_media, false)
+}
+
+pub(crate) fn write_task_get_text(
+    stdout: &mut impl Write,
+    value: &Value,
+    inline_media: bool,
+) -> std::io::Result<()> {
+    let task = value.get("task").filter(|v| v.is_object()).unwrap_or(value);
+    let task_id = task.get("taskId").and_then(Value::as_str).unwrap_or("");
+    let status = task.get("status").and_then(Value::as_str).unwrap_or("");
+    let status_message = task.get("statusMessage").and_then(Value::as_str);
+    discovery::write_task_status(stdout, task_id, status, status_message)?;
+
+    match status {
+        "completed" => {
+            if let Some(result) = value.get("result").or_else(|| task.get("result")) {
+                let is_tool_result = result.as_object().is_some_and(|obj| {
+                    obj.contains_key("content") || obj.contains_key("structuredContent")
+                });
+                if is_tool_result {
+                    let saved_media = if inline_media {
+                        None
+                    } else {
+                        value
+                            .get("savedMedia")
+                            .and_then(Value::as_array)
+                            .map(Vec::as_slice)
+                    };
+                    write_tool_result_inner(stdout, result, saved_media, inline_media, true)?;
+                } else {
+                    stdout.write_all(b"\n")?;
+                    write_text_json(stdout, result)?;
+                    stdout.write_all(b"\n")?;
+                }
+            }
+        }
+        "failed" => {
+            if let Some(error) = value.get("error").or_else(|| task.get("error")) {
+                stdout.write_all(b"\n")?;
+                write_text_json(stdout, error)?;
+                stdout.write_all(b"\n")?;
+            }
+        }
+        "input_required" => {
+            if let Some(requests) = value
+                .get("inputRequests")
+                .or_else(|| task.get("inputRequests"))
+            {
+                stdout.write_all(b"\n")?;
+                write_text_json(stdout, requests)?;
+                stdout.write_all(b"\n")?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn write_remote_skill_read_text(
+    stdout: &mut impl Write,
+    value: &Value,
+    inline_media: bool,
+) -> std::io::Result<()> {
+    if let Some(content) = value.get("content").and_then(Value::as_str) {
+        write_text(stdout, content)
+    } else if !inline_media
+        && let Some(saved) = value
+            .get("savedMedia")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+    {
+        let kind = saved["kind"].as_str().unwrap_or("media");
+        let mime = saved["mimeType"]
+            .as_str()
+            .unwrap_or("application/octet-stream");
+        let bytes = saved["bytes"].as_u64().unwrap_or(0);
+        let path = saved["savedPath"].as_str().unwrap_or("");
+        write_saved_media(stdout, kind, mime, bytes, path)?;
+        stdout.write_all(b"\n")
+    } else if inline_media && let Some(blob) = value.get("blob").and_then(Value::as_str) {
+        let mime = value.get("mimeType").and_then(Value::as_str);
+        write_inline_media_placeholder(stdout, "resource", mime, blob.len())?;
+        stdout.write_all(b"\n")
+    } else {
+        write_text_json(stdout, value)?;
+        writeln!(stdout)
+    }
 }
 
 /// Terminal boundary for text-mode stdout.
@@ -552,8 +858,11 @@ pub(crate) fn write_resource_read_text(
     enum Part<'a> {
         Text(&'a str),
         Saved(&'a Value),
+        InlineMedia {
+            mime: Option<&'a str>,
+            b64_len: usize,
+        },
     }
-    let mut omitted = 0usize;
     let mut emitted = false;
     let mut ends_with_lf = false;
     let mut parts = contents
@@ -564,11 +873,13 @@ pub(crate) fn write_resource_read_text(
                 Some(Part::Saved(saved))
             } else if let Some(text) = item.get("text").and_then(Value::as_str) {
                 (!text.is_empty()).then_some(Part::Text(text))
-            } else if item.get("blob").and_then(Value::as_str).is_some() {
-                omitted += 1;
-                None
             } else {
-                None
+                item.get("blob")
+                    .and_then(Value::as_str)
+                    .map(|blob| Part::InlineMedia {
+                        mime: item.get("mimeType").and_then(Value::as_str),
+                        b64_len: blob.len(),
+                    })
             }
         })
         .peekable();
@@ -589,6 +900,10 @@ pub(crate) fn write_resource_read_text(
                 write_saved_media(stdout, "resource", mime, bytes, path)?;
                 ""
             }
+            Part::InlineMedia { mime, b64_len } => {
+                write_inline_media_placeholder(stdout, "resource", mime, b64_len)?;
+                ""
+            }
         };
         let tail = if followed_by_lf {
             tail.strip_suffix('\r').unwrap_or(tail)
@@ -597,9 +912,6 @@ pub(crate) fn write_resource_read_text(
         };
         write_safe_text(stdout, tail)?;
         ends_with_lf = tail.ends_with('\n');
-    }
-    if omitted > 0 {
-        eprintln!("mcpcli: {omitted} binary resource item(s) are available in default JSON output");
     }
     if emitted && !ends_with_lf {
         stdout.write_all(b"\n")?;
@@ -740,15 +1052,125 @@ impl<W: Write> Write for JsonTerminalSafeWriter<'_, W> {
     }
 }
 
-pub(crate) fn write_diagnostic(stderr: &mut impl Write, error: &Failure) -> std::io::Result<()> {
-    #[derive(serde::Serialize)]
-    struct Diagnostic<'a> {
-        error: &'a Failure,
+pub(crate) fn write_diagnostic(
+    stderr: &mut impl Write,
+    error: &Failure,
+    json_output: bool,
+    diag_ctx: &DiagnosticContext,
+) -> std::io::Result<()> {
+    if json_output {
+        #[derive(serde::Serialize)]
+        struct Diagnostic<'a> {
+            error: &'a Failure,
+        }
+        let mut safe = JsonTerminalSafeWriter::new(stderr);
+        serde_json::to_writer(&mut safe, &Diagnostic { error }).map_err(std::io::Error::other)?;
+        safe.finish()?;
+        return writeln!(stderr);
     }
-    let mut safe = JsonTerminalSafeWriter::new(stderr);
-    serde_json::to_writer(&mut safe, &Diagnostic { error }).map_err(std::io::Error::other)?;
-    safe.finish()?;
-    writeln!(stderr)
+
+    stderr.write_all(b"error[")?;
+    write_single_line(stderr, &error.kind)?;
+    stderr.write_all(b"]: ")?;
+    write_single_line(stderr, &error.message)?;
+    if let Some(code) = error
+        .rpc_error
+        .as_deref()
+        .and_then(|rpc| rpc.get("code"))
+        .and_then(Value::as_i64)
+    {
+        write!(stderr, " (code={code})")?;
+    }
+    if error.outcome_unknown {
+        stderr.write_all(b" (outcome_unknown=true)")?;
+    }
+    if let Some(task_id) = error
+        .data
+        .as_ref()
+        .and_then(|d| d.get("taskId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        stderr.write_all(b" (taskId=")?;
+        write_single_line(stderr, task_id)?;
+        stderr.write_all(b")")?;
+    }
+    stderr.write_all(b"\n")?;
+
+    if let Some(tail) = error
+        .data
+        .as_ref()
+        .and_then(|d| d.get("stderr_tail"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        stderr.write_all(b"stderr_tail:\n")?;
+        write_safe_text(stderr, tail)?;
+        if !tail.ends_with('\n') {
+            stderr.write_all(b"\n")?;
+        }
+    }
+
+    if let Some(requests) = error
+        .data
+        .as_ref()
+        .and_then(|d| d.get("inputRequests"))
+        .filter(|v| !v.is_null())
+    {
+        stderr.write_all(b"input_requests:\n")?;
+        write_text_json(stderr, requests)?;
+        stderr.write_all(b"\n")?;
+    }
+
+    match error.kind.as_str() {
+        "unknown_tool" => {
+            if let Some(server) = diag_ctx.server.as_deref().filter(|s| !s.is_empty()) {
+                stderr.write_all(b"hint: run 'mcpcli tools ")?;
+                write_single_line(stderr, server)?;
+                stderr.write_all(b" --summary'")?;
+                if let Some(tool) = diag_ctx.tool.as_deref().filter(|s| !s.is_empty()) {
+                    stderr.write_all(b" or 'mcpcli grep ")?;
+                    write_single_line(stderr, tool)?;
+                    stderr.write_all(b"'")?;
+                }
+                stderr.write_all(b"\n")?;
+            }
+        }
+        "schema_mismatch" => {
+            if let (Some(server), Some(tool)) = (
+                diag_ctx.server.as_deref().filter(|s| !s.is_empty()),
+                diag_ctx.tool.as_deref().filter(|s| !s.is_empty()),
+            ) {
+                stderr.write_all(b"hint: run 'mcpcli inspect ")?;
+                write_single_line(stderr, server)?;
+                stderr.write_all(b" ")?;
+                write_single_line(stderr, tool)?;
+                stderr.write_all(b"' to view the live schema\n")?;
+            }
+        }
+        "mcp_protocol"
+            if diag_ctx.is_call
+                && error
+                    .rpc_error
+                    .as_deref()
+                    .and_then(|rpc| rpc.get("code"))
+                    .and_then(Value::as_i64)
+                    == Some(-32602) =>
+        {
+            if let (Some(server), Some(tool)) = (
+                diag_ctx.server.as_deref().filter(|s| !s.is_empty()),
+                diag_ctx.tool.as_deref().filter(|s| !s.is_empty()),
+            ) {
+                stderr.write_all(b"hint: check parameter names and types with 'mcpcli inspect ")?;
+                write_single_line(stderr, server)?;
+                stderr.write_all(b" ")?;
+                write_single_line(stderr, tool)?;
+                stderr.write_all(b"'\n")?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -784,9 +1206,9 @@ mod tests {
         })));
 
         let mut direct = Vec::new();
-        write_diagnostic(&mut direct, &fail).unwrap();
+        write_diagnostic(&mut direct, &fail, true, &DiagnosticContext::default()).unwrap();
         let mut chunked = ByteByByteWriter(Vec::new());
-        write_diagnostic(&mut chunked, &fail).unwrap();
+        write_diagnostic(&mut chunked, &fail, true, &DiagnosticContext::default()).unwrap();
         assert_eq!(direct, chunked.0);
 
         let raw = String::from_utf8(direct).unwrap();

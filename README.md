@@ -116,9 +116,11 @@ mcpcli tools filesystem --filter read --summary --refresh
 mcpcli inspect filesystem read_file
 mcpcli inspect filesystem read_file --schema read_file.schema.json --schema-mode compatible
 mcpcli call filesystem read_file --args '{"path":"Cargo.toml"}'
-mcpcli call filesystem read_file path:=Cargo.toml
+mcpcli call filesystem read_file path=Cargo.toml
+mcpcli call filesystem write_file path=notes.txt content@=- < notes.txt
+mcpcli call filesystem write_file path=notes.txt content@=./notes.txt
 mcpcli call filesystem read_file -- -flag:=1
-mcpcli call filesystem read_file --schema read_file.schema.json path:=Cargo.toml
+mcpcli call filesystem read_file --schema read_file.schema.json path=Cargo.toml
 mcpcli call filesystem long_task --max-timeout 600 --args '{}'
 mcpcli call filesystem long_task --detach --args '{}'
 mcpcli tasks get filesystem task_123 --wait --max-timeout 600
@@ -143,6 +145,7 @@ mcpcli events poll remote github.pr
 mcpcli events stream remote github.pr --mode auto --cursor-file ./github.cursor
 mcpcli events stream remote github.pr --cursor-file ./github.cursor --exec-mode stream -- my-handler
 mcpcli daemon status
+mcpcli --json daemon status
 mcpcli reset filesystem
 mcpcli daemon reload
 mcpcli daemon restart
@@ -150,10 +153,16 @@ mcpcli daemon stop
 ~~~
 
 `call` and `events poll` / `events stream` accept `--args JSON`, `--args-file PATH`, or
-`--stdin` (`call` defaults to `{}`). `call` also accepts trailing `KEY:=VALUE` positional
-arguments (mutually exclusive with `--args`, `--args-file`, and `--stdin`). Each item splits on
-the first `:=`, parses valid lossless JSON literals into typed JSON values, and falls back to a
-string otherwise. Pass `--` before keys that start with `-` (for example, `-- -flag:=1`).
+`--stdin` (`call` defaults to `{}`). `call` also accepts trailing positional arguments (mutually
+exclusive with `--args`, `--args-file`, and `--stdin`), parsed by scanning for the first `=`:
+
+- `KEY=VALUE` stores `VALUE` verbatim as a JSON string (no coercion of numbers, booleans, or `@`).
+- `KEY:=VALUE` parses `VALUE` as strict lossless JSON (empty or invalid JSON exits `2`).
+- `KEY@=-` reads raw UTF-8 text from `stdin` (at most one per `call`; empty `stdin` becomes `""`).
+- `KEY@=PATH` reads raw UTF-8 text from a regular file at `PATH`.
+
+Positional arguments share the 1 MiB cumulative argument limit. Pass `--` before keys that start
+with `-` (for example, `-- -flag:=1`).
 
 `inspect` and `call` accept `--schema <FILE>` and `--schema-mode exact|compatible` (default
 `compatible`). The snapshot file can be a full tool object containing `inputSchema` (and optional
@@ -162,10 +171,16 @@ evolution (such as new optional input parameters or widening `integer` to `numbe
 closed on non-core keywords; `exact` requires normalized deep equality. A mismatch exits with
 code `2` (`kind: "schema_mismatch"`) before sending `tools/call`.
 
-Output is JSON on stdout, or readable text with `--text`. By default, `call` decodes binary
-`image`, `audio`, and blob `resource` blocks into a private local cache and returns
-`{result, savedMedia}` with local paths in `savedMedia`; pass `--inline-media` to keep Base64
-payloads inline.
+Default `stdout` is terminal-safe text for all commands except `events stream`, which always emits
+unmodified SEP-3415 `EventOccurrence` NDJSON. Output format never switches on `isatty`. Pass
+`--json` for strict machine JSON on `stdout` and `{"error": ...}` diagnostics on `stderr`. In
+default text mode, `stderr` prints `error[<kind>]: <message>` along with any `stderr_tail`,
+`input_requests`, and targeted recovery hints.
+
+By default, `call` decodes binary `image`, `audio`, and blob `resource` blocks into a private local
+cache (printing `Saved <kind> [<mime>] (<bytes> B): <path>` in text mode, or `{result, savedMedia}`
+under `--json`). Pass `--inline-media` to keep Base64 payloads inline; default text emits
+`[inline <type> <mime> (<N> base64 chars); pass --json for raw payload]` instead of raw Base64.
 
 ### Tool search and catalog cache
 
@@ -188,16 +203,16 @@ target tool name or fails `--schema` validation triggers one automatic catalog r
 `resources` (alias `resource`) exposes generic MCP resource discovery and reads in both daemon and
 `--oneshot` modes:
 
-- `resources list <SERVER>` lists paginated server resources (`--text` prints `<uri>\t<name> [mimeType]`).
-- `resources templates <SERVER>` lists paginated URI templates (`--text` prints `<uriTemplate>\t<name> [mimeType]`).
+- `resources list <SERVER>` lists paginated server resources (default text prints `<uri>\t<name> [mimeType]`).
+- `resources templates <SERVER>` lists paginated URI templates (default text prints `<uriTemplate>\t<name> [mimeType]`).
 - `resources read <SERVER> <URI> [--inline-media]` reads one resource. Binary `blob` entries save
-  atomically to the local media cache by default and wrap the response as `{result, savedMedia}`;
-  pass `--inline-media` to keep the raw MCP payload inline.
+  atomically to the local media cache by default (wrapped as `{result, savedMedia}` under `--json`);
+  pass `--inline-media` (with `--json` for raw Base64 payloads) to keep blobs inline.
 
 ### Skills
 
 `skill` is an alias for `skills`. `mcpcli skills builtin` runs offline without `mcpcli.json` and
-outputs the embedded agent skill guide (`--text` writes raw `SKILL.md`).
+prints the embedded `SKILL.md` agent guide (pass `--json` for `{name, version, content}`).
 
 Without `--server`, `skills list|show|files|read` reads local directories from `mcpcli.json`.
 With `--server <SERVER>`, `skills` queries remote Skills over MCP (`SEP-2640`) while keeping
