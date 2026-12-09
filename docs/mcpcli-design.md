@@ -1323,21 +1323,27 @@ refresh when a `skills/list` entry goes stale, and save binary resources via
 
 ## 11. Verification
 
-`ci.yml` checks formatting, Clippy (`-D warnings`), Rust unit, protocol, and
-multimodal tests, Python unit tests, and the release CLI E2E suite across
-Ubuntu, Alpine 3.23, Debian 12 (x86-64 and ARM64), FreeBSD 15.1, macOS 15
-(Intel and Apple silicon), Windows Server 2022 (x86-64), and Windows 11
-(ARM64). Container and FreeBSD lanes enforce the root `0711` traversal test,
-Windows lanes run native DACL, reparse-point, and ownership checks and launch
-daemon tests via Task Scheduler outside the runner's Job object, and cleanup
-tests fail if process inspection errors occur. A separate job runs real
-`fastexec`, Playwright MCP, and Chromium over stdio and Streamable HTTP.
+`ci.yml` runs Rust unit, protocol, and multimodal tests, Python unit tests,
+and the release CLI E2E suite across Ubuntu 24.04, Alpine 3.23 (x86-64 and
+ARM64), FreeBSD 15.1 (x86-64), macOS 15 (Apple silicon), Windows Server 2022
+(x86-64), and Windows 11 (ARM64). Native jobs also run Clippy (`-D warnings`);
+the Ubuntu job checks formatting. The macOS lane compile-checks the Intel
+target. Android lanes check ARM64 and ARMv7 builds and run tests on an
+x86-64 API 35 emulator.
+Container and FreeBSD lanes enforce the root `0711` traversal test. Windows
+lanes run native DACL, reparse-point, and ownership checks and launch daemon
+tests via Task Scheduler outside the runner's Job object. Cleanup tests fail
+if process inspection errors occur. A separate job runs real `fastexec`,
+Playwright MCP, and Chromium over stdio and Streamable HTTP.
 
-`release.yml` validates preflight builds on `wip/release-checkpoint` and tagged
-releases (`vX.Y.Z` matching `Cargo.toml` on `main`), builds all seven release
-archives (including `LICENSE` and `NOTICE`), extracts and smoke-tests each
-binary (including Alpine and Debian for Linux musl builds), writes
-`SHA256SUMS`, and creates a draft GitHub Release.
+`release.yml` runs for `v*` tags and manual dispatches. Tagged releases must
+match `Cargo.toml` and refer to a commit on `main`. It builds seven archives
+with `LICENSE` and `NOTICE`, smoke-tests the extracted Linux binaries on
+Alpine and the macOS and Windows binaries on their runners, and cross-builds
+the FreeBSD archive. A tag run verifies the complete archive set, writes
+`SHA256SUMS`, and publishes the GitHub Release directly; manual dispatch
+retains the build artifacts without publishing. See [RELEASING.md](../RELEASING.md)
+for the version, commit, and tag sequence.
 
 ## 12. References
 

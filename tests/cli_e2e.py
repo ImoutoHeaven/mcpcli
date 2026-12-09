@@ -1956,8 +1956,13 @@ def v09_deep_arguments_and_schema_match_oneshot(f):
         out = f.value(*extra, "call", "state", "get",
                       "--args", json.dumps(arguments), "--schema", str(schema_file))
         assert out["result"]["structuredContent"]["state"] == {}
+        kv_out = f.value(*extra, "call", "state", "get", "value:=" + json.dumps(nested))
+        assert kv_out["result"]["structuredContent"]["state"] == {}
+        rejected = f.fail(*extra, "call", "state", "get", "value:=" + json.dumps([nested]))
+        assert rejected["kind"] == "arguments", rejected
+        assert "maximum nesting depth of 64" in rejected["message"], rejected
     calls = f.events("call", tool="get")
-    assert len(calls) == 2
+    assert len(calls) == 4
     assert all(call["arguments"] == arguments for call in calls)
 
 
@@ -3118,6 +3123,25 @@ sys.exit(1)
         assert not fifo_err.stdout and fifo_err.stderr.startswith("error[arguments]: ")
 
 
+def stdout_failure_uses_selected_diagnostic_format(f):
+    if not LINUX:
+        raise CaseSkipped("requires Linux /dev/full to exercise stdout write failure")
+    for flags in ([], ["--json"]):
+        with open("/dev/full", "wb") as full:
+            result = subprocess.run(
+                f.command(*flags, "skills", "builtin"),
+                stdin=subprocess.DEVNULL, stdout=full, stderr=subprocess.PIPE,
+                env=f.env, text=True, encoding="utf-8", timeout=15, check=False,
+            )
+        assert result.returncode == 1, result
+        if flags:
+            diagnostic = json.loads(result.stderr)["error"]
+            assert diagnostic["kind"] == "output", diagnostic
+            assert diagnostic["message"].startswith("stdout failed: "), diagnostic
+        else:
+            assert result.stderr.startswith("error[output]: stdout failed: "), result.stderr
+
+
 CASES = [
     raw_semantic_disclosure, offline_skills, global_agents, state_and_discovery, json_inputs_and_outputs, multimodal_media_and_inline_flag, session_and_restart,
     changed_and_deleted_config, simultaneous_startup, timeout_and_disconnect,
@@ -3145,6 +3169,7 @@ CASES = [
     daemon_reload_lifecycle_and_fail_closed,
     daemon_reload_mismatch_and_pre_reload_upgrade,
     agent_ergonomics_default_text_diagnostics_and_kv_operators,
+    stdout_failure_uses_selected_diagnostic_format,
 ]
 
 

@@ -16,15 +16,13 @@ use std::time::Duration;
 async fn entry(cli: Cli) -> i32 {
     let json_output = cli.json;
     let diag_ctx = cli.command.diagnostic_context();
+    let report = |error: &Failure| {
+        let _ = write_diagnostic(&mut std::io::stderr().lock(), error, json_output, &diag_ctx);
+    };
     let cli = match retain_cli_input(cli, ByteBudget::global()) {
         Ok(cli) => cli,
         Err(error) => {
-            let _ = write_diagnostic(
-                &mut std::io::stderr().lock(),
-                &error,
-                json_output,
-                &diag_ctx,
-            );
+            report(&error);
             return error.code;
         }
     };
@@ -200,15 +198,18 @@ async fn entry(cli: Cli) -> i32 {
         output = output.cleanup(cleanup);
     }
     if let Some(error) = &output.diagnostic {
-        let mut stderr = std::io::stderr().lock();
-        let _ = write_diagnostic(&mut stderr, error, json_output, &diag_ctx);
+        report(error);
     }
     if output.value.is_none() {
         drop(output.lease.take());
         if let Some(inflight) = output.inflight.take()
             && let Err(error) = inflight.abort().await
         {
-            eprintln!("mcpcli: media cache error: {error:#}");
+            report(&Failure::new(
+                1,
+                "media_cache",
+                format!("media cache error: {error:#}"),
+            ));
             return 1;
         }
         return output.code;
@@ -216,11 +217,19 @@ async fn entry(cli: Cli) -> i32 {
     if let Some(inflight) = &output.inflight
         && let Err(error) = inflight.begin_writeback()
     {
-        eprintln!("mcpcli: media cache error: {error:#}; the operation was not replayed");
+        report(&Failure::new(
+            1,
+            "media_cache",
+            format!("media cache error: {error:#}; the operation was not replayed"),
+        ));
         if let Some(inflight) = output.inflight.take()
             && let Err(error) = inflight.abort().await
         {
-            eprintln!("mcpcli: media cache error: {error:#}");
+            report(&Failure::new(
+                1,
+                "media_cache",
+                format!("media cache error: {error:#}"),
+            ));
         }
         return 1;
     }
@@ -243,12 +252,20 @@ async fn entry(cli: Cli) -> i32 {
         Ok(())
     };
     if let Err(error) = finalized {
-        eprintln!("mcpcli: media cache error: {error:#}; the operation was not replayed");
+        report(&Failure::new(
+            1,
+            "media_cache",
+            format!("media cache error: {error:#}; the operation was not replayed"),
+        ));
         return 1;
     }
     if let Err(error) = written {
         if error.kind() != std::io::ErrorKind::BrokenPipe {
-            eprintln!("mcpcli: stdout failed: {}", safe_text(&error.to_string()));
+            report(&Failure::new(
+                1,
+                "output",
+                format!("stdout failed: {error}"),
+            ));
         }
         1
     } else {
