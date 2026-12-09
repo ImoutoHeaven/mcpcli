@@ -701,9 +701,13 @@ pub(crate) fn write_task_get_text(
     match status {
         "completed" => {
             if let Some(result) = value.get("result").or_else(|| task.get("result")) {
-                let is_tool_result = result.as_object().is_some_and(|obj| {
-                    obj.contains_key("content") || obj.contains_key("structuredContent")
-                });
+                let is_tool_result =
+                    result
+                        .as_object()
+                        .is_some_and(|obj| match obj.get("content") {
+                            Some(content) => content.is_array(),
+                            None => obj.contains_key("structuredContent"),
+                        });
                 if is_tool_result {
                     let saved_media = if inline_media {
                         None
@@ -1230,6 +1234,54 @@ mod tests {
             parsed["error"]["rpc_error"]["message"],
             "nested \u{009d}52;c;YWJj\u{0007} \u{061c}"
         );
+    }
+
+    #[test]
+    fn task_get_preserves_generic_results_with_nonarray_content() {
+        for result in [
+            json!({"content": "finished report", "format": "text/plain"}),
+            json!({"content": {"title": "Résumé", "body": ""}, "complete": false}),
+            json!({"content": "", "structuredContent": {"count": 0}}),
+            json!({"content": false, "structuredContent": {"count": 1}}),
+            json!({"content": null, "structuredContent": null}),
+        ] {
+            for inline_media in [false, true] {
+                let mut output = Vec::new();
+                write_task_get_text(
+                    &mut output,
+                    &json!({"taskId": "t-generic", "status": "completed", "result": result}),
+                    inline_media,
+                )
+                .unwrap();
+                let rendered = String::from_utf8(output).unwrap();
+                let body = rendered
+                    .strip_prefix("task t-generic [completed]\n\n")
+                    .expect("the generic result must follow the task status");
+                assert_eq!(serde_json::from_str::<Value>(body).unwrap(), result);
+            }
+        }
+    }
+
+    #[test]
+    fn task_get_renders_structured_only_results_including_null() {
+        for structured in [json!({"count": 0}), Value::Null] {
+            let mut output = Vec::new();
+            write_task_get_text(
+                &mut output,
+                &json!({
+                    "taskId": "t-structured",
+                    "status": "completed",
+                    "result": {"structuredContent": structured}
+                }),
+                false,
+            )
+            .unwrap();
+            let rendered = String::from_utf8(output).unwrap();
+            let body = rendered
+                .strip_prefix("task t-structured [completed]\n\nStructured content:\n")
+                .expect("structured-only results must keep their text rendering");
+            assert_eq!(serde_json::from_str::<Value>(body).unwrap(), structured);
+        }
     }
 
     #[test]

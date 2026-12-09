@@ -1231,7 +1231,11 @@ mod rpc_fidelity_tests {
             tool_cache: Default::default(),
         };
         let mut service = rmcp::service::serve_directly(handler.clone(), Idle, None);
-        for method in ["ping".to_owned(), "local/".to_owned() + &"x".repeat(4096)] {
+        for method in [
+            "ping".to_owned(),
+            "roots/list".to_owned(),
+            "local/".to_owned() + &"x".repeat(4096),
+        ] {
             let dropped = Arc::new(AtomicBool::new(false));
             let mut request: ServerRequest = serde_json::from_value(
                 serde_json::json!({"method":method,"params":{"note":"ordinary text"}}),
@@ -1245,6 +1249,11 @@ mod rpc_fidelity_tests {
             assert!(dropped.load(Ordering::Acquire));
             if method == "ping" {
                 assert!(result.is_ok());
+            } else if method == "roots/list" {
+                assert_eq!(
+                    serde_json::to_value(result.unwrap()).unwrap(),
+                    serde_json::json!({"roots": []})
+                );
             } else {
                 let error = result.unwrap_err();
                 assert_eq!(error.code, ErrorCode::METHOD_NOT_FOUND);

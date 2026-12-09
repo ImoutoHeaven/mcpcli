@@ -138,8 +138,10 @@ impl<'a> CompactInputSchema<'a> {
             None => None,
             Some(Value::Object(map)) => {
                 if map.keys().any(|key| {
-                    key.chars()
-                        .any(|c| matches!(c, '\r' | '\n' | '\t') || is_terminal_hazard(c))
+                    key.ends_with('*')
+                        || key
+                            .chars()
+                            .any(|c| matches!(c, '\r' | '\n' | '\t') || is_terminal_hazard(c))
                 }) {
                     return None;
                 }
@@ -951,6 +953,24 @@ mod tests {
             render_tool(&bidi_tool),
             "t\n\nInput schema:\n{\"properties\":{\"bad\\u{202e}key\":{\"type\":\"string\"}},\"type\":\"object\"}\n"
         );
+    }
+
+    #[test]
+    fn inspect_preserves_parameter_names_ending_with_required_marker() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "query*": {"type": "string"}
+            },
+            "required": ["query"]
+        });
+        let tool = json!({"name": "search", "inputSchema": schema});
+        let rendered = render_tool(&tool);
+        let fallback = rendered
+            .strip_prefix("search\n\nInput schema:\n")
+            .expect("a literal trailing star must preserve the full schema");
+        assert_eq!(serde_json::from_str::<Value>(fallback).unwrap(), schema);
     }
 
     #[test]

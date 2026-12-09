@@ -88,15 +88,14 @@ impl Service<RoleClient> for Handler {
     ) -> impl Future<Output = Result<ClientResult, ErrorData>> + Send {
         // These are the existing noninteractive defaults. Do not move remote
         // method strings into the local unsupported-method response.
-        #[allow(deprecated)]
         let result = match &request {
             ServerRequest::PingRequest(_) => Ok(ClientResult::empty(())),
             ServerRequest::CreateMessageRequest(_) => Err(ErrorData::method_not_found::<
                 rmcp::model::CreateMessageRequestMethod,
             >()),
-            ServerRequest::ListRootsRequest(_) => Ok(ClientResult::ListRootsResult(
-                rmcp::model::ListRootsResult::default(),
-            )),
+            ServerRequest::ListRootsRequest(_) => {
+                Ok(ClientResult::ListRootsResult(Default::default()))
+            }
             ServerRequest::ElicitRequest(_) => Ok(ClientResult::ElicitResult(ElicitResult::new(
                 ElicitationAction::Decline,
             ))),
