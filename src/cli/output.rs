@@ -312,23 +312,12 @@ pub(crate) fn write_tools_text(stdout: &mut impl Write, value: &Value) -> std::i
     fn render_tools<'a>(
         stdout: &mut impl Write,
         tools: impl Iterator<Item = &'a Value>,
-        first_line: bool,
     ) -> std::io::Result<()> {
         let parts = tools.enumerate().flat_map(|(index, tool)| {
             let name = tool["name"].as_str().unwrap_or("<unnamed>");
             let description = tool["description"]
                 .as_str()
-                .filter(|description| !description.is_empty())
-                .and_then(|description| {
-                    if first_line {
-                        description
-                            .lines()
-                            .map(str::trim)
-                            .find(|line| !line.is_empty())
-                    } else {
-                        Some(description)
-                    }
-                });
+                .filter(|description| !description.is_empty());
             [
                 (index > 0).then_some("\n\n"),
                 Some(name),
@@ -342,10 +331,10 @@ pub(crate) fn write_tools_text(stdout: &mut impl Write, value: &Value) -> std::i
     }
 
     if let Some(tools) = value.get("tools").and_then(Value::as_array) {
-        render_tools(stdout, tools.iter(), true)
+        render_tools(stdout, tools.iter())
     } else {
         let tools = listed_tools(value).map_err(std::io::Error::other)?;
-        render_tools(stdout, tools, false)
+        render_tools(stdout, tools)
     }
 }
 
@@ -706,40 +695,63 @@ fn task_block_is_renderable(
         return false;
     };
     let saved = saved_by_index.contains_key(&index);
-    let optional_string =
-        |object: &Map<String, Value>, key| object.get(key).is_none_or(Value::is_string);
+    let non_empty_str = |object: &Map<String, Value>, key| {
+        object
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    };
+    let optional_non_empty_str = |object: &Map<String, Value>, key| {
+        object
+            .get(key)
+            .is_none_or(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+    };
     match kind {
-        "text" => block.get("text").is_some_and(Value::is_string),
-        "image" | "audio" => {
-            block.get("mimeType").is_some_and(Value::is_string)
-                && (saved || block.get("data").is_some_and(Value::is_string))
+        "text" => {
+            block.keys().all(|k| matches!(k.as_str(), "type" | "text"))
+                && non_empty_str(block, "text")
         }
-        "resource" => block
-            .get("resource")
-            .and_then(Value::as_object)
-            .is_some_and(|resource| {
-                resource
-                    .get("uri")
-                    .and_then(Value::as_str)
-                    .is_some_and(|uri| !uri.is_empty())
-                    && optional_string(resource, "mimeType")
-                    && if saved {
-                        !resource.contains_key("text")
-                            && resource.get("blob").is_none_or(Value::is_null)
-                    } else {
-                        (resource.get("text").is_some_and(Value::is_string)
-                            && resource.get("blob").is_none_or(Value::is_null))
-                            || (!resource.contains_key("text")
-                                && resource.get("blob").is_some_and(Value::is_string))
-                    }
-            }),
+        "image" | "audio" => {
+            block
+                .keys()
+                .all(|k| matches!(k.as_str(), "type" | "mimeType" | "data"))
+                && non_empty_str(block, "mimeType")
+                && if saved {
+                    !block.contains_key("data")
+                } else {
+                    block.get("data").is_some_and(Value::is_string)
+                }
+        }
+        "resource" => {
+            block
+                .keys()
+                .all(|k| matches!(k.as_str(), "type" | "resource"))
+                && block
+                    .get("resource")
+                    .and_then(Value::as_object)
+                    .is_some_and(|resource| {
+                        resource
+                            .keys()
+                            .all(|k| matches!(k.as_str(), "uri" | "mimeType" | "text" | "blob"))
+                            && non_empty_str(resource, "uri")
+                            && optional_non_empty_str(resource, "mimeType")
+                            && if saved {
+                                !resource.contains_key("text") && !resource.contains_key("blob")
+                            } else {
+                                (resource.get("text").is_some_and(Value::is_string)
+                                    && !resource.contains_key("blob"))
+                                    || (!resource.contains_key("text")
+                                        && resource.get("blob").is_some_and(Value::is_string))
+                            }
+                    })
+        }
         "resource_link" => {
             block
-                .get("uri")
-                .and_then(Value::as_str)
-                .is_some_and(|uri| !uri.is_empty())
-                && optional_string(block, "name")
-                && optional_string(block, "mimeType")
+                .keys()
+                .all(|k| matches!(k.as_str(), "type" | "uri" | "name" | "mimeType"))
+                && non_empty_str(block, "uri")
+                && optional_non_empty_str(block, "name")
+                && optional_non_empty_str(block, "mimeType")
         }
         _ => true,
     }
@@ -1323,6 +1335,9 @@ pub(crate) fn write_diagnostic(
     }
 
     match error.kind.as_str() {
+        "unknown_server" => {
+            stderr.write_all(b"hint: run 'mcpcli catalog' to list configured servers\n")?;
+        }
         "unknown_tool" => {
             if let Some(server) = diag_ctx.server.as_deref().filter(|s| !s.is_empty()) {
                 stderr.write_all(b"hint: run 'mcpcli tools ")?;
@@ -1451,6 +1466,19 @@ mod tests {
             json!({"content": [{"type": "audio", "mimeType": "audio/wav", "data": 123}]}),
             json!({"content": [{"type": "resource", "resource": {"uri": 123, "text": "report"}}]}),
             json!({"content": [{"type": "resource_link", "uri": 123, "name": "report"}]}),
+            json!({"content": [{"type": "text", "text": "report", "page": 1}]}),
+            json!({"content": [{"type": "text", "text": "report", "page": 2}]}),
+            json!({"content": [{"type": "text", "text": ""}]}),
+            json!({"content": [{"type": "text", "text": "", "page": 1}]}),
+            json!({"content": [{"type": "resource_link", "uri": "file:///a", "page": 1, "description": "desc"}]}),
+            json!({"content": [{"type": "resource_link", "uri": "file:///a", "name": ""}]}),
+            json!({"content": [{"type": "resource_link", "uri": "file:///a", "mimeType": ""}]}),
+            json!({"content": [{"type": "resource", "page": 1, "resource": {"uri": "file:///a", "text": "ok"}}]}),
+            json!({"content": [{"type": "resource", "resource": {"uri": "file:///a", "text": "ok", "size": 2}}]}),
+            json!({"content": [{"type": "resource", "resource": {"uri": "file:///a", "mimeType": "", "text": "ok"}}]}),
+            json!({"content": [{"type": "resource", "resource": {"uri": "file:///a", "text": "ok", "blob": null}}]}),
+            json!({"content": [{"type": "image", "mimeType": "", "data": null}]}),
+            json!({"content": [{"type": "audio", "mimeType": "audio/wav", "data": null}]}),
         ] {
             for inline_media in [false, true] {
                 let mut output = Vec::new();
@@ -1608,6 +1636,80 @@ mod tests {
         let body = body.strip_prefix("task t-saved [completed]\n\n").unwrap();
         assert_eq!(serde_json::from_str::<Value>(body).unwrap(), result);
         assert_eq!(serde_json::from_str::<Value>(records).unwrap(), saved);
+    }
+
+    #[test]
+    fn task_get_media_extra_fields_preserve_saved_and_inline_placeholders() {
+        for (result, saved) in [
+            (
+                json!({"content": [{"type": "image", "mimeType": "image/png", "page": 1}]}),
+                json!([{"contentIndex": 0, "kind": "image", "mimeType": "image/png", "bytes": 3, "savedPath": "/tmp/p1.png"}]),
+            ),
+            (
+                json!({"content": [{"type": "audio", "mimeType": "", "annotations": {"k": "v"}}]}),
+                json!([{"contentIndex": 0, "kind": "audio", "mimeType": "audio/wav", "bytes": 4, "savedPath": "/tmp/a.wav"}]),
+            ),
+            (
+                json!({"content": [{"type": "image", "mimeType": "image/png", "data": null}]}),
+                json!([{"contentIndex": 0, "kind": "image", "mimeType": "image/png", "bytes": 3, "savedPath": "/tmp/null.png"}]),
+            ),
+            (
+                json!({"content": [{"type": "resource", "resource": {"uri": "file:///r.bin", "mimeType": "application/octet-stream", "blob": null}}]}),
+                json!([{"contentIndex": 0, "kind": "resource", "mimeType": "application/octet-stream", "bytes": 3, "savedPath": "/tmp/r.bin"}]),
+            ),
+        ] {
+            let mut output = Vec::new();
+            write_task_get_text(
+                &mut output,
+                &json!({"taskId": "t-saved-extra", "status": "completed", "result": result, "savedMedia": saved}),
+                false,
+            )
+            .unwrap();
+            let rendered = String::from_utf8(output).unwrap();
+            let (body, records) = rendered.split_once("\n\nSaved media:\n").unwrap();
+            let body = body
+                .strip_prefix("task t-saved-extra [completed]\n\n")
+                .unwrap();
+            assert_eq!(serde_json::from_str::<Value>(body).unwrap(), result);
+            assert_eq!(serde_json::from_str::<Value>(records).unwrap(), saved);
+        }
+
+        for (result, expected_placeholder_path, expected_placeholder) in [
+            (
+                json!({"content": [{"type": "image", "mimeType": "image/png", "data": "AQID", "page": 1}]}),
+                "data",
+                "[inline image image/png (4 base64 chars); pass --json for raw payload]",
+            ),
+            (
+                json!({"content": [{"type": "audio", "mimeType": "", "data": "BAUG"}]}),
+                "data",
+                "[inline audio application/octet-stream (4 base64 chars); pass --json for raw payload]",
+            ),
+            (
+                json!({"content": [{"type": "resource", "resource": {"uri": "file:///r.bin", "mimeType": "application/octet-stream", "blob": "BwgJ", "size": 3}}]}),
+                "blob",
+                "[inline resource application/octet-stream (4 base64 chars); pass --json for raw payload]",
+            ),
+        ] {
+            let mut expected = result.clone();
+            if expected_placeholder_path == "data" {
+                expected["content"][0]["data"] = json!(expected_placeholder);
+            } else {
+                expected["content"][0]["resource"]["blob"] = json!(expected_placeholder);
+            }
+            let mut output = Vec::new();
+            write_task_get_text(
+                &mut output,
+                &json!({"taskId": "t-inline-extra", "status": "completed", "result": result}),
+                true,
+            )
+            .unwrap();
+            let rendered = String::from_utf8(output).unwrap();
+            let body = rendered
+                .strip_prefix("task t-inline-extra [completed]\n\n")
+                .unwrap();
+            assert_eq!(serde_json::from_str::<Value>(body).unwrap(), expected);
+        }
     }
 
     #[test]

@@ -617,11 +617,14 @@ fn validate_call_max_timeout_enforces_bounds_and_order() {
 fn write_tools_text_renders_flattened_tools_array() {
     let flat = json!({
         "tools": [
-            {"name": "alpha", "description": "First line"},
+            {"name": "alpha", "description": "First line\nSecond line"},
             {"name": "beta"}
         ]
     });
-    assert_eq!(tools_text(&flat).unwrap(), "alpha\nFirst line\n\nbeta\n");
+    assert_eq!(
+        tools_text(&flat).unwrap(),
+        "alpha\nFirst line\nSecond line\n\nbeta\n"
+    );
 }
 
 #[test]
@@ -682,18 +685,35 @@ fn tools_projection_moves_payloads_and_retains_new_description_lease() {
 }
 
 #[test]
-fn filtered_text_uses_first_nonempty_line_without_changing_json() {
-    let flat = json!({"tools":[{"name":"sample", "description":"\n First line \nSecond line"}]});
-    assert_eq!(tools_text(&flat).unwrap(), "sample\nFirst line\n");
+fn filtered_text_preserves_multiline_descriptions_while_summary_truncates() {
+    let pages = json!({
+        "pages": [{"tools": [{
+            "name": "sample",
+            "description": "\n First line \nSecond line",
+            "inputSchema": {"type": "object"}
+        }]}]
+    });
+    let budget = ByteBudget::new(1 << 20);
+    let filtered = project_tools(pages.clone(), Some("sample"), false, &budget)
+        .unwrap()
+        .into_parts()
+        .0;
     assert_eq!(
-        flat["tools"][0]["description"],
-        "\n First line \nSecond line"
+        tools_text(&filtered).unwrap(),
+        "sample\n\n First line \nSecond line\n"
     );
-    let pages = json!({"pages":[{"tools":flat["tools"].clone()}]});
     assert_eq!(
         tools_text(&pages).unwrap(),
         "sample\n\n First line \nSecond line\n"
     );
+
+    let summarized = project_tools(pages, Some("sample"), true, &budget)
+        .unwrap()
+        .into_parts()
+        .0;
+    assert_eq!(tools_text(&summarized).unwrap(), "sample\nFirst line\n");
+    assert_eq!(summarized["tools"][0]["description"], "First line");
+    assert!(summarized["tools"][0].get("inputSchema").is_none());
 }
 
 #[test]
@@ -2411,4 +2431,23 @@ input_requests:\n\
     assert!(rendered.contains(
         "hint: run 'mcpcli tools srv forged --summary' or 'mcpcli grep tool \\u{202e}x'"
     ));
+}
+
+#[test]
+fn write_diagnostic_unknown_server_emits_hint_in_text_mode_only() {
+    let err = Failure::new(2, "unknown_server", "unknown server \"ghost\"");
+    let mut text_buf = Vec::new();
+    write_diagnostic(&mut text_buf, &err, false, &DiagnosticContext::default()).unwrap();
+    assert_eq!(
+        String::from_utf8(text_buf).unwrap(),
+        "error[unknown_server]: unknown server \"ghost\"\nhint: run 'mcpcli catalog' to list configured servers\n"
+    );
+
+    let mut json_buf = Vec::new();
+    write_diagnostic(&mut json_buf, &err, true, &DiagnosticContext::default()).unwrap();
+    let json_raw = String::from_utf8(json_buf).unwrap();
+    assert!(!json_raw.contains("hint:"));
+    let parsed: Value = serde_json::from_str(&json_raw).unwrap();
+    assert_eq!(parsed["error"]["kind"], "unknown_server");
+    assert_eq!(parsed["error"]["message"], "unknown server \"ghost\"");
 }

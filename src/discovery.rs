@@ -19,7 +19,7 @@ pub const BUILTIN_SKILL_MD: &str = concat!(
     "## Discovery\n\n",
     "1. Run `mcpcli catalog` to read the configured global `AGENTS.md`, local skills, and server list without starting or connecting to any server. Use `mcpcli search <query>` to filter that offline catalog.\n",
     "2. Run `mcpcli grep <pattern>` to search live tool names and descriptions across enabled servers.\n",
-    "3. Run `mcpcli tools <server> --summary` to list tool names and first-line descriptions. Narrow results with `--filter <substring>`.\n",
+    "3. Run `mcpcli tools <server>` to list tool names and descriptions (text mode omits JSON schemas; use `mcpcli tools <server> --summary` for one-line descriptions and schema-free `--json`, or `--filter <substring>` to narrow results).\n",
     "4. Run `mcpcli inspect <server> <tool>` to read the full input and output schema before calling a tool.\n\n",
     "```bash\n",
     "mcpcli grep <pattern> [--server <server>]... [--connected-only] [--case-sensitive] [--limit <n>] [--refresh]\n",
@@ -109,6 +109,14 @@ fn is_primitive_schema_type(ty: &str) -> bool {
     )
 }
 
+fn is_compact_property_key(key: &str) -> bool {
+    !key.is_empty()
+        && !key.ends_with('*')
+        && !key
+            .chars()
+            .any(|c| c == ':' || c.is_whitespace() || is_terminal_hazard(c))
+}
+
 struct CompactInputSchema<'a> {
     properties: Option<&'a Map<String, Value>>,
     required: BTreeSet<&'a str>,
@@ -137,12 +145,7 @@ impl<'a> CompactInputSchema<'a> {
         let properties = match obj.get("properties") {
             None => None,
             Some(Value::Object(map)) => {
-                if map.keys().any(|key| {
-                    key.ends_with('*')
-                        || key
-                            .chars()
-                            .any(|c| matches!(c, '\r' | '\n' | '\t') || is_terminal_hazard(c))
-                }) {
+                if map.keys().any(|key| !is_compact_property_key(key)) {
                     return None;
                 }
                 Some(map)
@@ -723,6 +726,193 @@ pub fn write_task_ack(stdout: &mut impl Write, task_id: &str) -> io::Result<()> 
     writeln!(stdout, "acknowledged {}", single_line(task_id, 512))
 }
 
+/// Format a single-line, terminal-safe, POSIX shell-copy-pasteable argument.
+pub fn write_shell_arg(stdout: &mut impl Write, text: &str) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(text.len());
+    write_single_line(&mut buf, text)?;
+    let s = std::str::from_utf8(&buf).map_err(io::Error::other)?;
+    if !s.is_empty()
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'/' | b':'))
+    {
+        return stdout.write_all(s.as_bytes());
+    }
+    if s.starts_with('-') {
+        stdout.write_all(b"-- ")?;
+    }
+    stdout.write_all(b"'")?;
+    for (i, part) in s.split('\'').enumerate() {
+        if i > 0 {
+            stdout.write_all(b"'\\''")?;
+        }
+        stdout.write_all(part.as_bytes())?;
+    }
+    stdout.write_all(b"'")
+}
+
+pub fn write_daemon_status(stdout: &mut impl Write, value: &Value) -> io::Result<()> {
+    let Some(obj) = value.as_object() else {
+        write_text_json(stdout, value)?;
+        return writeln!(stdout);
+    };
+    let Some(running) = obj.get("running").and_then(Value::as_bool) else {
+        write_text_json(stdout, value)?;
+        return writeln!(stdout);
+    };
+    let session = obj
+        .get("session")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    if !running {
+        stdout.write_all(b"daemon stopped")?;
+        if let Some(session) = session {
+            stdout.write_all(b" (session ")?;
+            write_single_line(stdout, session)?;
+            stdout.write_all(b")")?;
+        }
+        return stdout.write_all(b"\n");
+    }
+
+    stdout.write_all(b"daemon running")?;
+    let pid = obj.get("pid").and_then(Value::as_u64);
+    let version = obj
+        .get("version")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    if pid.is_some() || session.is_some() || version.is_some() {
+        stdout.write_all(b" (")?;
+        let mut first = true;
+        if let Some(pid) = pid {
+            write!(stdout, "pid {pid}")?;
+            first = false;
+        }
+        if let Some(session) = session {
+            if !first {
+                stdout.write_all(b", ")?;
+            }
+            stdout.write_all(b"session ")?;
+            write_single_line(stdout, session)?;
+            first = false;
+        }
+        if let Some(version) = version {
+            if !first {
+                stdout.write_all(b", ")?;
+            }
+            stdout.write_all(b"version ")?;
+            write_single_line(stdout, version)?;
+        }
+        stdout.write_all(b")")?;
+    }
+    stdout.write_all(b"\n")?;
+
+    let Some(servers) = obj
+        .get("servers")
+        .and_then(Value::as_object)
+        .filter(|map| !map.is_empty())
+    else {
+        return stdout.write_all(b"servers: (none)\n");
+    };
+    stdout.write_all(b"servers:\n")?;
+    let mut names: Vec<&str> = servers.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    for name in names {
+        let info = &servers[name];
+        let state = info
+            .get("state")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+        stdout.write_all(b"- ")?;
+        write_single_line(stdout, name)?;
+        stdout.write_all(b": ")?;
+        write_single_line(stdout, state)?;
+        if let Some(calls) = info.get("calls").and_then(Value::as_u64) {
+            write!(stdout, " (calls={calls})")?;
+        }
+        stdout.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
+pub fn write_daemon_stop(stdout: &mut impl Write, value: &Value) -> io::Result<()> {
+    let Some(stopped) = value
+        .as_object()
+        .and_then(|obj| obj.get("stopped"))
+        .and_then(Value::as_bool)
+    else {
+        write_text_json(stdout, value)?;
+        return writeln!(stdout);
+    };
+    stdout.write_all(if stopped {
+        b"daemon stopped\n"
+    } else {
+        b"daemon not running\n"
+    })
+}
+
+pub fn write_daemon_reload(stdout: &mut impl Write, value: &Value) -> io::Result<()> {
+    let Some(obj) = value.as_object() else {
+        write_text_json(stdout, value)?;
+        return writeln!(stdout);
+    };
+    let Some(reloaded) = obj.get("reloaded").and_then(Value::as_bool) else {
+        write_text_json(stdout, value)?;
+        return writeln!(stdout);
+    };
+    stdout.write_all(if reloaded {
+        b"daemon reloaded\n"
+    } else {
+        b"daemon unchanged (config already up to date)\n"
+    })?;
+    for label in ["added", "modified", "disabled", "removed", "unchanged"] {
+        let Some(items) = obj.get(label).and_then(Value::as_array) else {
+            continue;
+        };
+        let mut names = items.iter().filter_map(Value::as_str).peekable();
+        if names.peek().is_none() {
+            continue;
+        }
+        stdout.write_all(label.as_bytes())?;
+        stdout.write_all(b": ")?;
+        for (i, name) in names.enumerate() {
+            if i > 0 {
+                stdout.write_all(b", ")?;
+            }
+            write_single_line(stdout, name)?;
+        }
+        stdout.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
+pub fn write_server_reset(stdout: &mut impl Write, value: &Value) -> io::Result<()> {
+    let Some(obj) = value.as_object() else {
+        write_text_json(stdout, value)?;
+        return writeln!(stdout);
+    };
+    let Some(server) = obj
+        .get("server")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        write_text_json(stdout, value)?;
+        return writeln!(stdout);
+    };
+    stdout.write_all(b"reset ")?;
+    write_single_line(stdout, server)?;
+    if let Some(state) = obj
+        .get("state")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        stdout.write_all(b" (state: ")?;
+        write_single_line(stdout, state)?;
+        stdout.write_all(b")")?;
+    }
+    stdout.write_all(b"\n")
+}
+
 pub fn write_task_cancelled(stdout: &mut impl Write, task_id: &str) -> io::Result<()> {
     writeln!(stdout, "cancelled {}", single_line(task_id, 512))
 }
@@ -971,6 +1161,81 @@ mod tests {
             .strip_prefix("search\n\nInput schema:\n")
             .expect("a literal trailing star must preserve the full schema");
         assert_eq!(serde_json::from_str::<Value>(fallback).unwrap(), schema);
+    }
+
+    #[test]
+    fn inspect_rejects_ambiguous_or_whitespace_property_keys_and_keeps_normal_keys_compact() {
+        // Separator collision pair must render differently, with colon-bearing key falling back.
+        let compact_tool = json!({
+            "name": "collide",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "string", "description": "y: integer"}
+                }
+            }
+        });
+        let colliding_schema = json!({
+            "type": "object",
+            "properties": {
+                "x: string - y": {"type": "integer"}
+            }
+        });
+        let colliding_tool = json!({"name": "collide", "inputSchema": colliding_schema});
+        let rendered_compact = render_tool(&compact_tool);
+        let rendered_colliding = render_tool(&colliding_tool);
+        assert_ne!(rendered_compact, rendered_colliding);
+        assert_eq!(
+            rendered_compact,
+            "collide\n\nParameters:\n- x: string - y: integer\n"
+        );
+        let fallback = rendered_colliding
+            .strip_prefix("collide\n\nInput schema:\n")
+            .expect("colon-bearing key must fall back to Input schema");
+        assert_eq!(
+            serde_json::from_str::<Value>(fallback).unwrap(),
+            colliding_schema
+        );
+
+        for bad_key in ["", " a", "a ", "a b", "a\u{00a0}b", "a:b"] {
+            let schema = json!({
+                "type": "object",
+                "properties": {
+                    bad_key: {"type": "string"}
+                }
+            });
+            let tool = json!({"name": "t", "inputSchema": schema});
+            let rendered = render_tool(&tool);
+            let fallback = rendered
+                .strip_prefix("t\n\nInput schema:\n")
+                .unwrap_or_else(|| panic!("expected fallback for key {bad_key:?}, got {rendered}"));
+            assert_eq!(serde_json::from_str::<Value>(fallback).unwrap(), schema);
+        }
+
+        let normal_tool = json!({
+            "name": "normal",
+            "inputSchema": {
+                "type": "object",
+                "required": ["a_b"],
+                "properties": {
+                    "a_b": {"type": "string"},
+                    "a-b": {"type": "integer"},
+                    "a.b": {"type": "boolean"},
+                    "$id": {"type": "string"}
+                }
+            }
+        });
+        assert_eq!(
+            render_tool(&normal_tool),
+            concat!(
+                "normal\n\n",
+                "Parameters:\n",
+                "- $id: string\n",
+                "- a-b: integer\n",
+                "- a.b: boolean\n",
+                "- a_b*: string\n",
+            )
+        );
     }
 
     #[test]
@@ -1301,5 +1566,176 @@ mod tests {
         assert!(truncated.starts_with("head x"));
         assert!(!truncated.contains(['\r', '\n', '\t', '\u{202e}']));
         assert!(truncated.capacity() <= 1024);
+    }
+
+    #[test]
+    fn write_shell_arg_formats_safe_quoted_dash_and_hazard_inputs() {
+        let fmt = |text: &str| {
+            let mut out = Vec::new();
+            write_shell_arg(&mut out, text).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        assert_eq!(fmt("click"), "click");
+        assert_eq!(fmt("a_b.c-d/e:f0"), "a_b.c-d/e:f0");
+        assert_eq!(fmt("pull request"), "'pull request'");
+        assert_eq!(fmt("-flag"), "-- '-flag'");
+        assert_eq!(fmt("-a'b"), "-- '-a'\\''b'");
+        assert_eq!(fmt("a'b"), "'a'\\''b'");
+        assert_eq!(fmt(""), "''");
+        assert_eq!(fmt("\t\r\n"), "''");
+        assert_eq!(fmt("   "), "'   '");
+        assert_eq!(
+            fmt("foo\u{1b}[31mbar\u{202e}baz\nnext"),
+            "'foo\\u{1b}[31mbar\\u{202e}baz next'"
+        );
+    }
+
+    #[test]
+    fn daemon_and_reset_formatters_render_compact_text_and_fall_back_safely() {
+        type Formatter = fn(&mut Vec<u8>, &Value) -> io::Result<()>;
+        let render = |f: Formatter, value: &Value| {
+            let mut out = Vec::new();
+            f(&mut out, value).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        // write_daemon_status: running with meta and mixed server states
+        let running = json!({
+            "running": true,
+            "pid": 1234,
+            "session": "default",
+            "version": "0.12.0",
+            "servers": {
+                "zeta": {"state": "busy"},
+                "alpha": {"state": "connected", "calls": 5},
+                "beta": {"state": "disabled", "calls": 0},
+                "gamma": {}
+            }
+        });
+        assert_eq!(
+            render(write_daemon_status, &running),
+            concat!(
+                "daemon running (pid 1234, session default, version 0.12.0)\n",
+                "servers:\n",
+                "- alpha: connected (calls=5)\n",
+                "- beta: disabled (calls=0)\n",
+                "- gamma: unknown\n",
+                "- zeta: busy\n",
+            )
+        );
+
+        // write_daemon_status: running with no meta and empty/absent servers
+        assert_eq!(
+            render(
+                write_daemon_status,
+                &json!({"running": true, "servers": {}})
+            ),
+            "daemon running\nservers: (none)\n"
+        );
+        assert_eq!(
+            render(write_daemon_status, &json!({"running": true, "pid": 42})),
+            "daemon running (pid 42)\nservers: (none)\n"
+        );
+
+        // write_daemon_status: stopped with and without session
+        assert_eq!(
+            render(
+                write_daemon_status,
+                &json!({"running": false, "session": "dev"})
+            ),
+            "daemon stopped (session dev)\n"
+        );
+        assert_eq!(
+            render(write_daemon_status, &json!({"running": false})),
+            "daemon stopped\n"
+        );
+
+        // write_daemon_status: terminal-hazard sanitization
+        let hazardous_status = json!({
+            "running": true,
+            "session": "s\u{1b}[31m\nnext",
+            "version": "1.0\u{202e}",
+            "servers": {
+                "srv\u{1b}[0m": {"state": "lost\r\nbad", "calls": 2}
+            }
+        });
+        assert_eq!(
+            render(write_daemon_status, &hazardous_status),
+            concat!(
+                "daemon running (session s\\u{1b}[31m next, version 1.0\\u{202e})\n",
+                "servers:\n",
+                "- srv\\u{1b}[0m: lost bad (calls=2)\n",
+            )
+        );
+
+        // write_daemon_stop
+        assert_eq!(
+            render(write_daemon_stop, &json!({"stopped": true})),
+            "daemon stopped\n"
+        );
+        assert_eq!(
+            render(write_daemon_stop, &json!({"stopped": false})),
+            "daemon not running\n"
+        );
+
+        // write_daemon_reload: reloaded true and false, deterministic order, skips empty
+        let reloaded = json!({
+            "reloaded": true,
+            "unchanged": ["keep"],
+            "added": ["a", "b\u{202e}"],
+            "modified": [],
+            "removed": ["old\nname"]
+        });
+        assert_eq!(
+            render(write_daemon_reload, &reloaded),
+            concat!(
+                "daemon reloaded\n",
+                "added: a, b\\u{202e}\n",
+                "removed: old name\n",
+                "unchanged: keep\n",
+            )
+        );
+        assert_eq!(
+            render(write_daemon_reload, &json!({"reloaded": false})),
+            "daemon unchanged (config already up to date)\n"
+        );
+
+        // write_server_reset: with and without state, plus hazards
+        assert_eq!(
+            render(
+                write_server_reset,
+                &json!({"server": "docs", "state": "lazy"})
+            ),
+            "reset docs (state: lazy)\n"
+        );
+        assert_eq!(
+            render(write_server_reset, &json!({"server": "docs"})),
+            "reset docs\n"
+        );
+        assert_eq!(
+            render(
+                write_server_reset,
+                &json!({"server": "srv\u{1b}[31m", "state": "ok\u{202e}"})
+            ),
+            "reset srv\\u{1b}[31m (state: ok\\u{202e})\n"
+        );
+
+        // Malformed payload fallbacks for all 4 formatters
+        let malformed_cases: &[(Formatter, Value)] = &[
+            (write_daemon_status, json!(["not-an-object"])),
+            (write_daemon_status, json!({"running": "yes"})),
+            (write_daemon_stop, json!(null)),
+            (write_daemon_stop, json!({"stopped": 1})),
+            (write_daemon_reload, json!("bad")),
+            (write_daemon_reload, json!({})),
+            (write_server_reset, json!(123)),
+            (write_server_reset, json!({"server": ""})),
+        ];
+        for (formatter, payload) in malformed_cases {
+            let rendered = render(*formatter, payload);
+            assert!(rendered.ends_with('\n'));
+            assert_eq!(serde_json::from_str::<Value>(&rendered).unwrap(), *payload);
+        }
     }
 }

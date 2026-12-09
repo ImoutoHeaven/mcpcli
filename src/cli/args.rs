@@ -299,7 +299,7 @@ pub(crate) enum Command {
     },
     /// Read live server information, capabilities, and instructions.
     Server { server: String },
-    /// List current tool definitions for a server.
+    /// List tools for a server (names and descriptions in text mode; full definitions in --json).
     Tools {
         server: String,
         #[arg(
@@ -309,7 +309,7 @@ pub(crate) enum Command {
         filter: Option<String>,
         #[arg(
             long,
-            help = "Return compact tool summaries (name, first-line description, annotations)"
+            help = "Truncate descriptions to first line in text mode, and omit inputSchema/outputSchema in --json"
         )]
         summary: bool,
         #[arg(
