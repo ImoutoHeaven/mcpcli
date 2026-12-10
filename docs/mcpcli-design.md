@@ -211,7 +211,7 @@ and `src/cli/resources.rs`), keeping `mcpcli search` strictly offline. When
 offline `search` finds zero matches, `stdout` remains empty with exit code `0`,
 and default text mode writes a terminal-safe, shell-copy-pasteable
 `hint: no offline catalog matches; to search live tools run: mcpcli grep <arg>`
-to `stderr` (`--json` keeps `stderr` silent).
+to `stderr` (the hint is suppressed under `--json`).
 `<PATTERN>` must be 1 to 4,096 UTF-8 bytes without NUL, at most 64 `--server`
 values are accepted, `--limit` ranges from `1` to `1000` (default `50`),
 unknown or disabled `--server` targets fail locally with exit `2`, and
@@ -323,9 +323,17 @@ objects, arrays, and union shapes pass straight through in JSON.
 check across the 7 core structural keywords (`type`, `const`, `enum`,
 `required`, `properties`, `additionalProperties`, `items`, including
 `"integer" <: "number"` and optional input parameter additions on schemas that
-omit `additionalProperties`) while failing closed via normalized equality on
-all non-annotation keywords. `call` verifies the schema against the fresh
-`walk_tools` entry before sending `tools/call` and exits `2`
+omit `additionalProperties`) while requiring other non-annotation constraints
+to match. Schemas containing `$ref`, `$dynamicRef`, or `$recursiveRef` in standard
+schema positions require normalized equality of the whole schema, including
+annotations: a reference can use an annotation or data value as its target.
+Schemas containing `unevaluatedProperties` or `unevaluatedItems` without references
+also require equality of the whole schema, but ignore annotations on schema
+objects. Property names and literal `const`/`enum` data remain significant.
+These checks borrow the schema values without resolving references; input and
+output contracts use the same rules in their respective comparison directions.
+`exact` keeps normalized deep equality across all fields. `call` verifies the
+schema against the fresh `walk_tools` entry before sending `tools/call` and exits `2`
 (`kind: "schema_mismatch"`, `outcome_unknown: false`) on mismatch.
 
 ## 4. Configuration and environment
@@ -654,6 +662,13 @@ with no client-side wall-clock cutoff during Stage 1b; callers can pass
 Local IPC body transfer uses its 60-second idle progress clock once a valid
 frame header arrives, and connection teardown has a separate bounded grace
 window.
+
+In `--oneshot` mode, the first `SIGINT` or `SIGTERM` during `call` without
+`--detach` or `tasks get --wait` allows 11 seconds for cancellation and connection
+teardown: 2 seconds for cancellation, 8 seconds for teardown, and 1 second of margin.
+The outer hard-timeout wrapper allows the same extra 11 seconds for cleanup.
+Daemon dual-clock requests retain their 3-second first-signal fallback. A second
+signal exits immediately.
 
 `tools/call` is never retried. `reqwest` retries, HTTP redirects, and automatic
 HTTP session reinitialization are disabled so a POST cannot be replayed after
@@ -1337,7 +1352,7 @@ refresh when a `skills/list` entry goes stale, and save binary resources via
 | Process active byte budget | 1 GiB |
 | IPC protocol / frame limits | Version 7; 4 MiB request / 512 MiB response or stream frame |
 | IPC request read / frame transfer idle | 5 s / 60 s |
-| `call` / `tasks get --wait` `--max-timeout` | 1 to 86,400 s (optional; `+3s` daemon / `+5s` client grace) |
+| `call` / `tasks get --wait` `--max-timeout` | 1 to 86,400 s (optional; `+3s` daemon / `+5s` client / `+11s` oneshot grace) |
 | Concurrent daemon task waiters / event streams | 24 (`MAX_TASK_WAITERS`) / 32 (`MAX_EVENT_STREAMS`) |
 | Cross-server `grep` concurrency / limit | 4 (`MAX_GREP_CONCURRENCY`) / 1..=1,000 (default 50) |
 | Tool catalog cache TTL | 60 s in-memory per connection (skipped if `budget.used() > limit / 2`) |

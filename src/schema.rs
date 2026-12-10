@@ -324,10 +324,106 @@ fn parse_properties(map: &Map<String, Value>) -> Result<Option<&Map<String, Valu
     }
 }
 
-// shortcut: is_subschema 对 7 个核心结构关键字执行子类型推理并对数值区间、正则及组合布尔关键字采取 Fail-Closed 规范化相等判定, 保证零假阳性放行风险, 未来若需支持数值区间包含关系（如 minimum/maximum 放宽）再在受控子集上扩展
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SchemaPosition {
+    Schema,
+    Sequence,
+    Map,
+    Data,
+}
+
+fn schema_field_position(key: &str, value: &Value) -> SchemaPosition {
+    match key {
+        "$defs" | "definitions" | "properties" | "patternProperties" | "dependentSchemas"
+        | "dependencies" => SchemaPosition::Map,
+        "allOf" | "anyOf" | "oneOf" | "prefixItems" => SchemaPosition::Sequence,
+        "items" if value.is_array() => SchemaPosition::Sequence,
+        "additionalProperties"
+        | "additionalItems"
+        | "unevaluatedProperties"
+        | "unevaluatedItems"
+        | "propertyNames"
+        | "contains"
+        | "items"
+        | "not"
+        | "if"
+        | "then"
+        | "else"
+        | "contentSchema" => SchemaPosition::Schema,
+        _ => SchemaPosition::Data,
+    }
+}
+
+fn schema_has_keyword(value: &Value, position: SchemaPosition, keywords: &[&str]) -> bool {
+    match (position, value) {
+        (SchemaPosition::Schema, Value::Object(map)) => {
+            map.keys().any(|key| keywords.contains(&key.as_str()))
+                || map.iter().any(|(key, value)| {
+                    schema_has_keyword(value, schema_field_position(key, value), keywords)
+                })
+        }
+        (SchemaPosition::Sequence, Value::Array(items)) => items
+            .iter()
+            .any(|value| schema_has_keyword(value, SchemaPosition::Schema, keywords)),
+        (SchemaPosition::Map, Value::Object(map)) => map
+            .values()
+            .any(|value| schema_has_keyword(value, SchemaPosition::Schema, keywords)),
+        _ => false,
+    }
+}
+
+fn schema_graph_equal(left: &Value, right: &Value, position: SchemaPosition) -> bool {
+    match (position, left, right) {
+        (
+            SchemaPosition::Schema | SchemaPosition::Map,
+            Value::Object(left),
+            Value::Object(right),
+        ) => {
+            let ignored = |key: &String| {
+                position == SchemaPosition::Schema && ANNOTATION_KEYS.contains(&key.as_str())
+            };
+            left.keys().filter(|key| !ignored(key)).count()
+                == right.keys().filter(|key| !ignored(key)).count()
+                && left.iter().all(|(key, value)| {
+                    ignored(key)
+                        || right.get(key).is_some_and(|other| {
+                            let child_position = if position == SchemaPosition::Schema {
+                                schema_field_position(key, value)
+                            } else {
+                                SchemaPosition::Schema
+                            };
+                            schema_graph_equal(value, other, child_position)
+                        })
+                })
+        }
+        (SchemaPosition::Sequence, Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| schema_graph_equal(left, right, SchemaPosition::Schema))
+        }
+        _ => json_values_equal(left, right),
+    }
+}
+
+// shortcut: unsupported constraints need equality until their containment rules are implemented.
 pub fn is_subschema(sub: &Value, sup: &Value, is_input: bool) -> bool {
     if !schema_depth_ok(sub, MAX_SCHEMA_DEPTH) || !schema_depth_ok(sup, MAX_SCHEMA_DEPTH) {
         return false;
+    }
+    let references = &["$ref", "$dynamicRef", "$recursiveRef"];
+    if schema_has_keyword(sub, SchemaPosition::Schema, references)
+        || schema_has_keyword(sup, SchemaPosition::Schema, references)
+    {
+        // References can target annotations or data outside schema positions.
+        return json_values_equal(sub, sup);
+    }
+    let unevaluated = &["unevaluatedProperties", "unevaluatedItems"];
+    if schema_has_keyword(sub, SchemaPosition::Schema, unevaluated)
+        || schema_has_keyword(sup, SchemaPosition::Schema, unevaluated)
+    {
+        return schema_graph_equal(sub, sup, SchemaPosition::Schema);
     }
     is_subschema_depth(sub, sup, is_input, 0)
 }
@@ -825,6 +921,187 @@ mod tests {
             &json!({"$ref": "#/$defs/b"}),
             true
         ));
+    }
+
+    fn assert_compatible_rejects_graph_change(previous: Value, current: Value) {
+        let expected_input = ExpectedSchema {
+            input_schema: previous.clone(),
+            output_schema: None,
+            has_tool_envelope: false,
+            mode: SchemaMode::Compatible,
+        };
+        assert!(verify_tool_schema(&expected_input, &current, None).is_err());
+
+        let expected_output = ExpectedSchema {
+            input_schema: json!({}),
+            output_schema: Some(current),
+            has_tool_envelope: true,
+            mode: SchemaMode::Compatible,
+        };
+        assert!(verify_tool_schema(&expected_output, &json!({}), Some(&previous)).is_err());
+    }
+
+    #[test]
+    fn compatible_rejects_changed_reference_targets() {
+        let previous = json!({
+            "type": "object",
+            "properties": {
+                "allowed": {"enum": [1]},
+                "choice": {"not": {"$ref": "#/properties/allowed"}}
+            }
+        });
+        let mut current = previous.clone();
+        current["properties"]["allowed"]["enum"] = json!([1, 2]);
+        assert_compatible_rejects_graph_change(previous, current);
+    }
+
+    #[test]
+    fn compatible_rejects_unevaluated_property_changes() {
+        let previous = json!({
+            "type": "object",
+            "properties": {"a": {"type": "integer"}},
+            "unevaluatedProperties": false
+        });
+        let mut current = previous.clone();
+        current["properties"] = json!({});
+        assert_compatible_rejects_graph_change(previous, current);
+    }
+
+    #[test]
+    fn compatible_rejects_unevaluated_item_changes() {
+        let previous = json!({
+            "type": "array",
+            "items": true,
+            "unevaluatedItems": false
+        });
+        let current = json!({"type": "array", "unevaluatedItems": false});
+        assert_compatible_rejects_graph_change(previous, current);
+    }
+
+    #[test]
+    fn compatible_rejects_changed_annotation_targets_of_references() {
+        let previous = json!({
+            "type": "object",
+            "default": {"enum": [1]},
+            "properties": {"choice": {"not": {"$ref": "#/default"}}}
+        });
+        let mut current = previous.clone();
+        current["default"]["enum"] = json!([1, 2]);
+        assert_compatible_rejects_graph_change(previous, current);
+
+        let previous = json!({
+            "type": "object",
+            "deprecated": true,
+            "properties": {"choice": {"$ref": "#/deprecated"}}
+        });
+        let mut current = previous.clone();
+        current["deprecated"] = json!(false);
+        assert_compatible_rejects_graph_change(previous, current);
+    }
+
+    #[test]
+    fn compatible_reference_graphs_require_all_fields_to_match() {
+        let previous = json!({
+            "type": "object",
+            "properties": {
+                "allowed": {"enum": [1]},
+                "choice": {"allOf": [{"not": {"$ref": "#/properties/allowed"}}]}
+            }
+        });
+        assert!(is_subschema(&previous, &previous, true));
+        let mut current = previous.clone();
+        current["properties"]["allowed"]["enum"] = json!([1, 2]);
+        assert_compatible_rejects_graph_change(previous.clone(), current);
+
+        let mut annotated = previous.clone();
+        annotated["description"] = json!("Updated documentation");
+        assert!(!is_subschema(&previous, &annotated, true));
+    }
+
+    #[test]
+    fn compatible_unevaluated_graphs_ignore_only_schema_annotations() {
+        let previous = json!({
+            "type": "object",
+            "description": "Original documentation",
+            "properties": {
+                "description": {"type": "integer", "description": "Original field notes"},
+                "$ref": {"type": "string"}
+            },
+            "unevaluatedProperties": false
+        });
+        let mut annotated = previous.clone();
+        annotated["description"] = json!("Updated documentation");
+        annotated["default"] = json!({"$ref": "literal data"});
+        annotated["properties"]["description"]["description"] = json!("Updated field notes");
+        for is_input in [true, false] {
+            assert!(is_subschema(&previous, &annotated, is_input));
+        }
+        let exact = ExpectedSchema {
+            input_schema: previous.clone(),
+            output_schema: None,
+            has_tool_envelope: false,
+            mode: SchemaMode::Exact,
+        };
+        assert!(verify_tool_schema(&exact, &annotated, None).is_err());
+
+        let mut renamed = previous.clone();
+        let properties = renamed["properties"].as_object_mut().unwrap();
+        let field = properties.remove("description").unwrap();
+        properties.insert("title".into(), field);
+        assert!(!is_subschema(&previous, &renamed, true));
+
+        for keyword in ["const", "enum"] {
+            let mut left = previous.clone();
+            let value = json!({"description": 1, "$ref": "literal data"});
+            left[keyword] = if keyword == "const" {
+                value
+            } else {
+                json!([value])
+            };
+            let mut right = left.clone();
+            let value = json!({"description": 2, "$ref": "literal data"});
+            right[keyword] = if keyword == "const" {
+                value
+            } else {
+                json!([value])
+            };
+            assert!(!is_subschema(&left, &right, true));
+        }
+    }
+
+    #[test]
+    fn compatible_inference_keeps_keyword_names_in_properties_and_data_literal() {
+        for property in [
+            "$ref",
+            "$dynamicRef",
+            "$recursiveRef",
+            "unevaluatedProperties",
+            "unevaluatedItems",
+            "description",
+        ] {
+            let previous = json!({
+                "type": "object",
+                "properties": {property: {"type": "integer"}}
+            });
+            let mut current = previous.clone();
+            current["properties"][property]["type"] = json!("number");
+            assert!(is_subschema(&previous, &current, true), "{property}");
+        }
+        for keyword in ["const", "enum", "default", "examples"] {
+            let value = json!({"$ref": "literal data", "description": "unchanged", "n": 1});
+            let mut previous = json!({
+                "type": "object",
+                "properties": {"n": {"type": "integer"}}
+            });
+            previous[keyword] = if matches!(keyword, "enum" | "examples") {
+                json!([value])
+            } else {
+                value
+            };
+            let mut current = previous.clone();
+            current["properties"]["n"]["type"] = json!("number");
+            assert!(is_subschema(&previous, &current, true), "{keyword}");
+        }
     }
 
     #[test]
