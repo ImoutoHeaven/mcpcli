@@ -9,8 +9,8 @@ use super::input::{
 };
 use super::offline::{catalog, run_search};
 use super::output::{
-    Output, RemoteOutput, RenderKind, project_tools, take_listed_tool, write_diagnostic,
-    write_grep_text, write_remote_skill_read_text, write_resource_read_text,
+    MAX_STRUCTURED_DEDUP_BYTES, Output, RemoteOutput, RenderKind, project_tools, take_listed_tool,
+    write_diagnostic, write_grep_text, write_remote_skill_read_text, write_resource_read_text,
     write_resource_templates_text, write_resources_list_text, write_server_text,
     write_task_get_text, write_text, write_tool_text, write_tools_text,
 };
@@ -2633,4 +2633,234 @@ fn daemon_and_reset_render_kinds_emit_compact_text_and_preserve_json() {
         assert_eq!(String::from_utf8(json_err).unwrap(), "");
         assert_eq!(serde_json::from_slice::<Value>(&json_out).unwrap(), payload);
     }
+}
+
+#[test]
+fn call_text_deduplicates_equal_single_json_text_and_structured_content() {
+    // Compact object and array payloads (FastMCP / MCP SDK backwards-compat pattern).
+    let obj = json!({
+        "content": [{"type": "text", "text": r#"{"ok":true,"count":2}"#}],
+        "structuredContent": {"ok": true, "count": 2}
+    });
+    assert_eq!(tool_text(&obj, true), "{\"ok\":true,\"count\":2}\n");
+
+    let arr = json!({
+        "content": [{"type": "text", "text": r#"["rust","mcp","cli"]"#}],
+        "structuredContent": ["rust", "mcp", "cli"]
+    });
+    assert_eq!(tool_text(&arr, true), "[\"rust\",\"mcp\",\"cli\"]\n");
+
+    // Different key order and surrounding whitespace still deduplicate losslessly.
+    let reordered = json!({
+        "content": [{"type": "text", "text": "  {\n  \"b\": 2,\n  \"a\": 1\n}\n"}],
+        "structuredContent": {"a": 1, "b": 2}
+    });
+    assert_eq!(
+        tool_text(&reordered, true),
+        "  {\n  \"b\": 2,\n  \"a\": 1\n}\n"
+    );
+
+    // Matching signed negative zero deduplicates losslessly.
+    let neg_zero = json!({
+        "content": [{"type": "text", "text": r#"{"z":-0.0}"#}],
+        "structuredContent": {"z": -0.0}
+    });
+    assert_eq!(tool_text(&neg_zero, true), "{\"z\":-0.0}\n");
+
+    // --json preserves both content and structuredContent verbatim.
+    let call_payload = json!({"result": obj, "savedMedia": []});
+    let out = Output::with_render(
+        call_payload.clone(),
+        RenderKind::Call {
+            inline_media: false,
+        },
+    );
+    let (mut json_out, mut json_err) = (Vec::new(), Vec::new());
+    out.write_stdout(&mut json_out, &mut json_err, true)
+        .unwrap();
+    assert_eq!(String::from_utf8(json_err).unwrap(), "");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&json_out).unwrap(),
+        call_payload
+    );
+}
+
+#[test]
+fn call_text_preserves_structured_content_when_dedup_preconditions_fail() {
+    let oversized = format!("\"{}\"", "a".repeat(MAX_STRUCTURED_DEDUP_BYTES));
+    let oversized_str = "a".repeat(MAX_STRUCTURED_DEDUP_BYTES);
+    let cases = [
+        // Unequal values
+        json!({
+            "content": [{"type": "text", "text": r#"{"a":1}"#}],
+            "structuredContent": {"a": 2}
+        }),
+        // Integer vs float distinction (1 vs 1.0)
+        json!({
+            "content": [{"type": "text", "text": r#"{"n":1}"#}],
+            "structuredContent": {"n": 1.0}
+        }),
+        // Signed zero distinction (0.0 vs -0.0 and -0 vs 0.0)
+        json!({
+            "content": [{"type": "text", "text": r#"{"z":0.0}"#}],
+            "structuredContent": {"z": -0.0}
+        }),
+        json!({
+            "content": [{"type": "text", "text": r#"{"z":-0}"#}],
+            "structuredContent": {"z": 0.0}
+        }),
+        // Duplicate object keys in text
+        json!({
+            "content": [{"type": "text", "text": r#"{"a":1,"a":2}"#}],
+            "structuredContent": {"a": 2}
+        }),
+        // Prose / non-JSON text
+        json!({
+            "content": [{"type": "text", "text": "summary"}],
+            "structuredContent": {"ok": true}
+        }),
+        // Trailing data after JSON
+        json!({
+            "content": [{"type": "text", "text": r#"{"a":1} trailing"#}],
+            "structuredContent": {"a": 1}
+        }),
+        // Exceeds MAX_STRUCTURED_DEDUP_BYTES
+        json!({
+            "content": [{"type": "text", "text": oversized}],
+            "structuredContent": oversized_str
+        }),
+        // Multiple text blocks
+        json!({
+            "content": [
+                {"type": "text", "text": r#"{"a":1}"#},
+                {"type": "text", "text": r#"{"a":1}"#}
+            ],
+            "structuredContent": {"a": 1}
+        }),
+    ];
+    for case in cases {
+        let rendered = tool_text(&case, true);
+        assert!(
+            rendered.contains("\n\nStructured content:\n"),
+            "expected structuredContent to be preserved for {case:?}, got {rendered:?}"
+        );
+    }
+
+    // Text + saved media must not merge even when text equals structuredContent.
+    let with_saved = json!({
+        "result": {
+            "content": [
+                {"type": "text", "text": r#"{"ok":true}"#},
+                {"type": "image", "mimeType": "image/png"}
+            ],
+            "structuredContent": {"ok": true}
+        },
+        "savedMedia": [{
+            "contentIndex": 1,
+            "kind": "image",
+            "mimeType": "image/png",
+            "bytes": 3,
+            "savedPath": "/tmp/a.png"
+        }]
+    });
+    let rendered = tool_text(&with_saved, false);
+    assert!(rendered.contains("Saved image [image/png] (3 B): /tmp/a.png"));
+    assert!(rendered.contains("\n\nStructured content:\n{\n  \"ok\": true\n}\n"));
+
+    // Malformed type: "text" block (non-string text) renders as compact JSON and prevents dedup.
+    let malformed_text = json!({
+        "content": [
+            {"type": "text", "text": 123},
+            {"type": "text", "text": r#"{"a":1}"#}
+        ],
+        "structuredContent": {"a": 1}
+    });
+    assert_eq!(
+        tool_text(&malformed_text, true),
+        "{\"text\":123,\"type\":\"text\"}\n{\"a\":1}\n\nStructured content:\n{\n  \"a\": 1\n}\n"
+    );
+}
+
+#[test]
+fn task_get_deduplicates_equal_structured_content_without_leaking_to_result_fields() {
+    // Without extra top-level result fields.
+    let mut plain = Vec::new();
+    write_task_get_text(
+        &mut plain,
+        &json!({
+            "taskId": "t-dedup-1",
+            "status": "completed",
+            "result": {
+                "content": [{"type": "text", "text": r#"{"tags":["a","b"]}"#}],
+                "structuredContent": {"tags": ["a", "b"]}
+            }
+        }),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(plain).unwrap(),
+        "task t-dedup-1 [completed]\n\n{\"tags\":[\"a\",\"b\"]}\n"
+    );
+
+    // With extra top-level result field (_meta): structuredContent must stay excluded from Result fields.
+    let mut with_meta = Vec::new();
+    write_task_get_text(
+        &mut with_meta,
+        &json!({
+            "taskId": "t-dedup-2",
+            "status": "completed",
+            "result": {
+                "content": [{"type": "text", "text": r#"{"tags":["a","b"]}"#}],
+                "structuredContent": {"tags": ["a", "b"]},
+                "_meta": {"trace": "abc"}
+            }
+        }),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(with_meta).unwrap(),
+        "task t-dedup-2 [completed]\n\n{\"tags\":[\"a\",\"b\"]}\n\nResult fields:\n{\n  \"_meta\": {\n    \"trace\": \"abc\"\n  }\n}\n"
+    );
+
+    // text: "null" + structuredContent: null merges without emitting Result fields.
+    let mut null_merged = Vec::new();
+    write_task_get_text(
+        &mut null_merged,
+        &json!({
+            "taskId": "t-dedup-null",
+            "status": "completed",
+            "result": {
+                "content": [{"type": "text", "text": "null"}],
+                "structuredContent": null
+            }
+        }),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(null_merged).unwrap(),
+        "task t-dedup-null [completed]\n\nnull\n"
+    );
+
+    // Non-null prose text + structuredContent: null still preserves structuredContent in Result fields.
+    let mut null_preserved = Vec::new();
+    write_task_get_text(
+        &mut null_preserved,
+        &json!({
+            "taskId": "t-keep-null",
+            "status": "completed",
+            "result": {
+                "content": [{"type": "text", "text": "done"}],
+                "structuredContent": null
+            }
+        }),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(null_preserved).unwrap(),
+        "task t-keep-null [completed]\n\ndone\n\nResult fields:\n{\n  \"structuredContent\": null\n}\n"
+    );
 }

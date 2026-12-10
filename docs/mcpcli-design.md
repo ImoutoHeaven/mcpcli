@@ -1259,10 +1259,18 @@ and blob `resource` items across `call`, `tasks get`, `resources read`, and
 `[inline <type> <mime> (<N> base64 chars); pass --json for raw payload]`
 directly on `stdout` instead of dropping them. Unknown content block types or
 `resource` blocks lacking both `text` and `blob` emit compact terminal-safe
-JSON inline via `write_compact_text_json`. `structuredContent` always renders
-via `write_text_json` under `Structured content:` whenever present and non-null
+JSON inline via `write_compact_text_json`. `structuredContent` renders via
+`write_text_json` under `Structured content:` whenever present and non-null
 (and as `Structured content:\nnull` when explicitly `null` with no other
-content). Text output normalizes `CRLF` to `LF`, escapes bare `CR`, C0/C1
+content), except when `content` emits a single non-empty `text` block of at
+most 1 MiB whose strict lossless JSON parse (`mcpcli::json::parse`, rejecting
+duplicate keys, depth > 64, trailing data, and numeric precision loss) equals
+`structuredContent`. In that duplicate case (common in FastMCP and SDK servers
+that mirror `structuredContent` in a text block for compatibility), default
+text mode prints only the text block and suppresses the redundant
+`Structured content:` section; `--json` continues to output both `content` and
+`structuredContent` verbatim. Text output normalizes `CRLF` to `LF`, escapes
+bare `CR`, C0/C1
 controls, and bidi overrides, and emits nothing for empty text blocks. If
 `--oneshot` cleanup fails or is interrupted after a tool result arrives, the
 result is still written to stdout before reporting the cleanup failure on
@@ -1277,10 +1285,12 @@ whitelist (no extra keys on the block or nested `resource`, non-empty `text` on
 explicit `data: null` or `blob: null`); otherwise `tasks get` falls back to the lossless generic JSON
 path (`InlineTaskJson` under `--inline-media`, or full JSON plus `Saved media:`
 when local media was extracted). Recognized results retain any top-level result
-fields not displayed by the shared renderer under `Result fields:` (including
-an explicit `structuredContent: null` when another block has already produced
-output). Generic results include nonempty local `savedMedia` records under
-`Saved media:`, preserving their content indexes and file paths. With
+fields not displayed by the shared renderer under `Result fields:`. An explicit
+`structuredContent: null` appears there when another block has already produced
+output; `structuredContent` suppressed as a duplicate of a single `text` block
+still counts as rendered and is excluded from `Result fields:`. Generic results
+include nonempty local `savedMedia` records under `Saved media:`, preserving
+their content indexes and file paths. With
 `--inline-media`, `InlineTaskJson` retains the full object and array structure
 while replacing direct content media `data` and `blob` strings with the same
 placeholders used for recognized content blocks.

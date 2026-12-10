@@ -470,6 +470,60 @@ fn index_saved_media(saved_media: Option<&[Value]>) -> BTreeMap<usize, &Value> {
     saved_by_index
 }
 
+pub(crate) const MAX_STRUCTURED_DEDUP_BYTES: usize = 1 << 20;
+
+fn json_lossless_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => {
+            x == y && x.as_f64().map(f64::to_bits) == y.as_f64().map(f64::to_bits)
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| json_lossless_eq(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|bv| json_lossless_eq(v, bv)))
+        }
+        _ => a == b,
+    }
+}
+
+fn structured_matches_text(text: &str, structured: &Value) -> bool {
+    if text.len() > MAX_STRUCTURED_DEDUP_BYTES {
+        return false;
+    }
+    let first_matches = matches!(
+        (
+            structured,
+            text.trim_start_matches([' ', '\t', '\r', '\n'])
+                .as_bytes()
+                .first()
+        ),
+        (Value::Object(_), Some(b'{'))
+            | (Value::Array(_), Some(b'['))
+            | (Value::String(_), Some(b'"'))
+            | (Value::Bool(true), Some(b't'))
+            | (Value::Bool(false), Some(b'f'))
+            | (Value::Number(_), Some(b'-' | b'0'..=b'9'))
+            | (Value::Null, Some(b'n'))
+    );
+    if !first_matches {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let Some(_parse_lease) = ByteBudget::global().try_acquire(
+        bytes
+            .len()
+            .saturating_add(mcpcli::json::scratch_bytes(bytes)),
+    ) else {
+        return false;
+    };
+    mcpcli::json::parse(bytes)
+        .ok()
+        .is_some_and(|parsed| json_lossless_eq(&parsed, structured))
+}
+
 fn write_tool_result_inner(
     stdout: &mut impl Write,
     remote: &Value,
@@ -499,6 +553,8 @@ fn write_tool_result_inner(
     }
     let mut emitted = false;
     let mut ends_with_lf = false;
+    let mut single_text = None;
+    let mut part_count = 0usize;
     let content = remote
         .get("content")
         .and_then(Value::as_array)
@@ -509,10 +565,11 @@ fn write_tool_result_inner(
         .filter_map(|(index, block)| {
             let block_type = block.get("type").and_then(Value::as_str);
             if block_type == Some("text") {
-                block["text"]
-                    .as_str()
-                    .filter(|text| !text.is_empty())
-                    .map(Part::Text)
+                match block.get("text").and_then(Value::as_str) {
+                    Some("") => None,
+                    Some(text) => Some(Part::Text(text)),
+                    None => Some(Part::UnknownJson(block)),
+                }
             } else if let Some(saved) = saved_by_index.get(&index) {
                 Some(Part::Saved(saved))
             } else if inline_media && matches!(block_type, Some("image" | "audio")) {
@@ -580,6 +637,11 @@ fn write_tool_result_inner(
         })
         .peekable();
     while let Some(part) = parts.next() {
+        part_count += 1;
+        single_text = match (part_count, &part) {
+            (1, Part::Text(text)) => Some(*text),
+            _ => None,
+        };
         if emitted || leading_blank_line {
             stdout.write_all(b"\n")?;
         }
@@ -656,8 +718,9 @@ fn write_tool_result_inner(
     }
     let mut structured_written = false;
     if let Some(structured) = remote.get("structuredContent") {
-        let should_emit = !structured.is_null() || !emitted;
-        if should_emit {
+        if single_text.is_some_and(|text| structured_matches_text(text, structured)) {
+            structured_written = true;
+        } else if !structured.is_null() || !emitted {
             if !emitted {
                 if leading_blank_line {
                     stdout.write_all(b"\n")?;
@@ -1070,14 +1133,16 @@ pub(crate) fn write_resource_read_text(
     result: &Value,
     inline_media: bool,
 ) -> std::io::Result<()> {
-    let mut saved_by_index = BTreeMap::new();
-    if !inline_media && let Some(entries) = result.get("savedMedia").and_then(Value::as_array) {
-        for entry in entries {
-            if let Some(index) = entry.get("contentIndex").and_then(Value::as_u64) {
-                saved_by_index.insert(index as usize, entry);
-            }
-        }
-    }
+    let saved_by_index = index_saved_media(
+        (!inline_media)
+            .then(|| {
+                result
+                    .get("savedMedia")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+            })
+            .flatten(),
+    );
     let remote = if inline_media {
         result
     } else {
