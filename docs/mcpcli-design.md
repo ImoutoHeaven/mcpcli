@@ -324,12 +324,21 @@ check across the 7 core structural keywords (`type`, `const`, `enum`,
 `required`, `properties`, `additionalProperties`, `items`, including
 `"integer" <: "number"` and optional input parameter additions on schemas that
 omit `additionalProperties`) while requiring other non-annotation constraints
-to match. Schemas containing `$ref`, `$dynamicRef`, or `$recursiveRef` in standard
-schema positions require normalized equality of the whole schema, including
+to match. The optional-input allowance is disabled when the current schema or
+an ancestor contains `const`, `enum`, `allOf`, `anyOf`, `oneOf`, `not`, `if`,
+`then`, `else`, `dependentSchemas`, `dependencies`, `dependentRequired`,
+`propertyNames`, or `contains`. That restriction follows recursive comparisons through
+`properties`, `additionalProperties`, and `items`; it does not affect unrelated
+siblings or ordinary subschema checks, such as widening an existing integer
+field to a number while keeping its minimum.
+
+Schemas containing `$ref`, `$dynamicRef`, or `$recursiveRef` in standard schema
+positions require normalized equality of the whole schema, including
 annotations: a reference can use an annotation or data value as its target.
-Schemas containing `unevaluatedProperties` or `unevaluatedItems` without references
-also require equality of the whole schema, but ignore annotations on schema
-objects. Property names and literal `const`/`enum` data remain significant.
+Schemas containing `patternProperties`, `unevaluatedProperties`, or
+`unevaluatedItems` without references also require equality of the whole schema,
+but ignore annotations on schema objects. Property names and literal
+`const`/`enum` data remain significant.
 These checks borrow the schema values without resolving references; input and
 output contracts use the same rules in their respective comparison directions.
 `exact` keeps normalized deep equality across all fields. `call` verifies the

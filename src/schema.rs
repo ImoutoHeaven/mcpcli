@@ -419,16 +419,20 @@ pub fn is_subschema(sub: &Value, sup: &Value, is_input: bool) -> bool {
         // References can target annotations or data outside schema positions.
         return json_values_equal(sub, sup);
     }
-    let unevaluated = &["unevaluatedProperties", "unevaluatedItems"];
-    if schema_has_keyword(sub, SchemaPosition::Schema, unevaluated)
-        || schema_has_keyword(sup, SchemaPosition::Schema, unevaluated)
+    let equality_keywords = &[
+        "patternProperties",
+        "unevaluatedProperties",
+        "unevaluatedItems",
+    ];
+    if schema_has_keyword(sub, SchemaPosition::Schema, equality_keywords)
+        || schema_has_keyword(sup, SchemaPosition::Schema, equality_keywords)
     {
         return schema_graph_equal(sub, sup, SchemaPosition::Schema);
     }
     is_subschema_depth(sub, sup, is_input, 0)
 }
 
-fn is_subschema_depth(sub: &Value, sup: &Value, is_input: bool, depth: usize) -> bool {
+fn is_subschema_depth(sub: &Value, sup: &Value, allow_optional_input: bool, depth: usize) -> bool {
     if depth > MAX_SCHEMA_DEPTH {
         return false;
     }
@@ -447,6 +451,28 @@ fn is_subschema_depth(sub: &Value, sup: &Value, is_input: bool, depth: usize) ->
     let (Value::Object(sub_map), Value::Object(sup_map)) = (sub, sup) else {
         return false;
     };
+
+    // Ancestor constraints can cover properties absent from a descendant's properties map.
+    let allow_optional_input = allow_optional_input
+        && !sub_map.keys().chain(sup_map.keys()).any(|key| {
+            matches!(
+                key.as_str(),
+                "const"
+                    | "enum"
+                    | "allOf"
+                    | "anyOf"
+                    | "oneOf"
+                    | "not"
+                    | "if"
+                    | "then"
+                    | "else"
+                    | "dependentSchemas"
+                    | "dependencies"
+                    | "dependentRequired"
+                    | "propertyNames"
+                    | "contains"
+            )
+        });
 
     let Ok(sub_types) = parse_type_set(sub_map) else {
         return false;
@@ -511,14 +537,14 @@ fn is_subschema_depth(sub: &Value, sup: &Value, is_input: bool, depth: usize) ->
     let default_ap = Value::Bool(true);
     let sub_ap = sub_map.get("additionalProperties").unwrap_or(&default_ap);
     let sup_ap = sup_map.get("additionalProperties").unwrap_or(&default_ap);
-    if !is_subschema_depth(sub_ap, sup_ap, is_input, depth + 1) {
+    if !is_subschema_depth(sub_ap, sup_ap, allow_optional_input, depth + 1) {
         return false;
     }
 
     if let Some(sub_p) = sub_props {
         for (k, s_sub) in sub_p {
             let s_sup = sup_props.and_then(|p| p.get(k)).unwrap_or(sup_ap);
-            if !is_subschema_depth(s_sub, s_sup, is_input, depth + 1) {
+            if !is_subschema_depth(s_sub, s_sup, allow_optional_input, depth + 1) {
                 return false;
             }
         }
@@ -529,12 +555,11 @@ fn is_subschema_depth(sub: &Value, sup: &Value, is_input: bool, depth: usize) ->
             if sub_props.is_some_and(|p| p.contains_key(k)) {
                 continue;
             }
-            let allow_new_optional_input = is_input
+            let allow_new_optional_input = allow_optional_input
                 && sub_map.get("additionalProperties").is_none()
-                && !sub_required.contains(k.as_str())
-                && sub_map.get("enum").is_none()
-                && sub_map.get("const").is_none();
-            if !allow_new_optional_input && !is_subschema_depth(sub_ap, s_sup, is_input, depth + 1)
+                && !sub_required.contains(k.as_str());
+            if !allow_new_optional_input
+                && !is_subschema_depth(sub_ap, s_sup, allow_optional_input, depth + 1)
             {
                 return false;
             }
@@ -551,7 +576,7 @@ fn is_subschema_depth(sub: &Value, sup: &Value, is_input: bool, depth: usize) ->
         (sub_it, sup_it) => {
             let sub_it = sub_it.unwrap_or(&default_ap);
             let sup_it = sup_it.unwrap_or(&default_ap);
-            if !is_subschema_depth(sub_it, sup_it, is_input, depth + 1) {
+            if !is_subschema_depth(sub_it, sup_it, allow_optional_input, depth + 1) {
                 return false;
             }
         }
@@ -942,6 +967,114 @@ mod tests {
     }
 
     #[test]
+    fn compatible_rejects_context_pattern_properties_changes() {
+        let previous = json!({
+            "type": "object",
+            "patternProperties": {"^x$": {"type": "number"}},
+            "additionalProperties": false
+        });
+        let mut current = previous.clone();
+        current["properties"] = json!({"x": {"type": "string"}});
+        assert_compatible_rejects_graph_change(previous, current);
+    }
+
+    #[test]
+    fn compatible_rejects_context_all_of_in_ancestor() {
+        let previous = json!({
+            "type": "object",
+            "properties": {"options": {"type": "object"}},
+            "allOf": [{
+                "properties": {"options": {"properties": {"x": {"type": "number"}}}}
+            }]
+        });
+        let mut current = previous.clone();
+        current["properties"]["options"]["properties"] = json!({"x": {"type": "string"}});
+        assert_compatible_rejects_graph_change(previous, current);
+    }
+
+    #[test]
+    fn compatible_rejects_context_const_or_enum_in_ancestor() {
+        for (key, value) in [
+            ("const", json!({"options": {"x": 1}})),
+            ("enum", json!([{"options": {"x": 1}}])),
+        ] {
+            let mut previous = json!({
+                "type": "object",
+                "properties": {"options": {"type": "object"}}
+            });
+            previous[key] = value;
+            let mut current = previous.clone();
+            current["properties"]["options"]["properties"] = json!({"x": {"type": "string"}});
+            assert_compatible_rejects_graph_change(previous, current);
+        }
+    }
+
+    #[test]
+    fn compatible_rejects_context_contains_in_ancestor() {
+        let previous = json!({
+            "type": "object",
+            "properties": {
+                "rows": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "contains": {
+                        "properties": {"x": {"type": "number"}},
+                        "required": ["x"]
+                    }
+                }
+            }
+        });
+        let mut current = previous.clone();
+        current["properties"]["rows"]["items"]["properties"] = json!({"x": {"type": "string"}});
+        assert_compatible_rejects_graph_change(previous, current);
+    }
+
+    #[test]
+    fn compatible_rejects_context_dependent_required_parameter_changes() {
+        let previous = json!({
+            "type": "object",
+            "properties": {"trigger": {"type": "boolean"}},
+            "dependentRequired": {"trigger": ["x"]}
+        });
+        let mut current = previous.clone();
+        current["properties"]["x"] = json!({"type": "string"});
+        assert_compatible_rejects_graph_change(previous, current);
+    }
+
+    #[test]
+    fn compatible_rejects_context_property_names_parameter_changes() {
+        let previous = json!({
+            "type": "object",
+            "propertyNames": {"enum": ["x"]}
+        });
+        let mut current = previous.clone();
+        current["properties"] = json!({"x": {"type": "string"}});
+        assert_compatible_rejects_graph_change(previous, current);
+    }
+
+    #[test]
+    fn compatible_keeps_sibling_optional_additions_and_constrained_type_widening() {
+        let previous = json!({
+            "type": "object",
+            "properties": {
+                "guarded": {
+                    "type": "object",
+                    "properties": {"n": {"type": "integer"}},
+                    "allOf": [{"properties": {"n": {"minimum": 1}}}]
+                },
+                "open": {"type": "object"},
+                "count": {"type": "integer", "minimum": 1}
+            }
+        });
+        let mut current = previous.clone();
+        current["properties"]["guarded"]["properties"]["n"]["type"] = json!("number");
+        current["properties"]["open"]["properties"] = json!({"limit": {"type": "integer"}});
+        current["properties"]["count"]["type"] = json!("number");
+        let expected = parse_expected_schema(previous, SchemaMode::Compatible).unwrap();
+        assert!(verify_tool_schema(&expected, &current, None).is_ok());
+    }
+
+    #[test]
     fn compatible_rejects_changed_reference_targets() {
         let previous = json!({
             "type": "object",
@@ -1019,6 +1152,22 @@ mod tests {
     }
 
     #[test]
+    fn compatible_pattern_properties_ignore_schema_annotations() {
+        let previous = json!({
+            "type": "object",
+            "patternProperties": {
+                "^n$": {"type": "integer", "description": "Original field notes"}
+            }
+        });
+        let mut annotated = previous.clone();
+        annotated["description"] = json!("Updated documentation");
+        annotated["patternProperties"]["^n$"]["description"] = json!("Updated field notes");
+        for is_input in [true, false] {
+            assert!(is_subschema(&previous, &annotated, is_input));
+        }
+    }
+
+    #[test]
     fn compatible_unevaluated_graphs_ignore_only_schema_annotations() {
         let previous = json!({
             "type": "object",
@@ -1075,6 +1224,7 @@ mod tests {
             "$ref",
             "$dynamicRef",
             "$recursiveRef",
+            "patternProperties",
             "unevaluatedProperties",
             "unevaluatedItems",
             "description",

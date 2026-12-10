@@ -167,12 +167,15 @@ with `-` (for example, `-- -flag:=1`).
 `inspect` and `call` accept `--schema <FILE>` and `--schema-mode exact|compatible` (default
 `compatible`). The snapshot file can be a full tool object containing `inputSchema` (and optional
 `outputSchema`) or a raw input schema object. `compatible` checks backward-compatible subschema
-evolution (such as new optional input parameters or widening `integer` to `number`) and requires
-other non-core constraints to match. Schemas with `$ref`, `$dynamicRef`, or `$recursiveRef` require
-normalized equality of the whole schema, including annotations. Schemas with
-`unevaluatedProperties` or `unevaluatedItems` and no references require equality of the whole schema
-except for schema annotations. `exact` always requires normalized deep equality. A mismatch exits
-with code `2` (`kind: "schema_mismatch"`) before sending `tools/call`.
+evolution (such as widening `integer` to `number`) and requires other non-core constraints to match.
+The allowance for new optional input parameters requires omitted `additionalProperties`.
+Combination, conditional, dependency, `propertyNames`, `contains`, `const`, or `enum` constraints on
+an object or its ancestors disable that allowance; ordinary subschema checks still apply.
+Schemas with `$ref`, `$dynamicRef`, or `$recursiveRef` require normalized equality of the whole schema, including
+annotations. Schemas with `patternProperties`, `unevaluatedProperties`, or `unevaluatedItems` and no
+references require equality of the whole schema except for schema annotations. `exact` always
+requires normalized deep equality. A mismatch exits with code `2` (`kind: "schema_mismatch"`)
+before sending `tools/call`.
 
 Default `stdout` is terminal-safe text for all commands except `events stream`, which always emits
 unmodified SEP-3415 `EventOccurrence` NDJSON. Output format never switches on `isatty`. Pass
