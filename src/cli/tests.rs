@@ -7,7 +7,7 @@ use super::input::{
     MAX_CLIENT_SECRET_BYTES, arguments, parse_kv_cli_arguments_with_stdin, read_argument_bytes,
     read_client_secret_line, retain_cli_input,
 };
-use super::offline::catalog;
+use super::offline::{catalog, run_search};
 use super::output::{
     Output, RemoteOutput, RenderKind, project_tools, take_listed_tool, write_diagnostic,
     write_grep_text, write_remote_skill_read_text, write_resource_read_text,
@@ -2450,4 +2450,187 @@ fn write_diagnostic_unknown_server_emits_hint_in_text_mode_only() {
     let parsed: Value = serde_json::from_str(&json_raw).unwrap();
     assert_eq!(parsed["error"]["kind"], "unknown_server");
     assert_eq!(parsed["error"]["message"], "unknown server \"ghost\"");
+}
+
+#[test]
+fn search_empty_emits_shell_safe_hint_on_stderr_in_text_mode_only() {
+    let empty_payload = json!({
+        "agents": null,
+        "servers": [],
+        "skills": [],
+        "warnings": [],
+    });
+    for (query, expected_arg) in [
+        ("click", "click"),
+        ("pull request", "'pull request'"),
+        ("-flag", "-- '-flag'"),
+        ("a'b", "'a'\\''b'"),
+    ] {
+        let out = Output::with_render(
+            empty_payload.clone(),
+            RenderKind::Search {
+                query: query.to_owned(),
+                text: String::new(),
+            },
+        );
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        out.write_stdout(&mut stdout, &mut stderr, false).unwrap();
+        assert_eq!(String::from_utf8(stdout).unwrap(), "");
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            format!(
+                "hint: no offline catalog matches; to search live tools run: mcpcli grep {expected_arg}\n"
+            )
+        );
+
+        let mut json_stdout = Vec::new();
+        let mut json_stderr = Vec::new();
+        out.write_stdout(&mut json_stdout, &mut json_stderr, true)
+            .unwrap();
+        assert_eq!(String::from_utf8(json_stderr).unwrap(), "");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&json_stdout).unwrap(),
+            empty_payload
+        );
+    }
+
+    // Terminal hazards (ESC, bidi, newline) are sanitized to a single safe line.
+    let hazard_out = Output::with_render(
+        empty_payload,
+        RenderKind::Search {
+            query: "bad\n\u{1b}[31m\u{202e}x".to_owned(),
+            text: String::new(),
+        },
+    );
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    hazard_out
+        .write_stdout(&mut stdout, &mut stderr, false)
+        .unwrap();
+    assert_eq!(String::from_utf8(stdout).unwrap(), "");
+    let hint = String::from_utf8(stderr).unwrap();
+    assert_eq!(hint.lines().count(), 1);
+    assert!(!hint.contains('\u{1b}'));
+    assert!(!hint.contains('\u{202e}'));
+    assert!(
+        hint.starts_with(
+            "hint: no offline catalog matches; to search live tools run: mcpcli grep '"
+        )
+    );
+
+    // Verify run_search wiring against LoadedConfig (empty vs matched).
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("mcpcli.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string(&json!({
+            "version": 1,
+            "servers": {
+                "active": {
+                    "transport": "stdio",
+                    "command": "echo",
+                    "description": "Active server"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let loaded = LoadedConfig::load(&cfg_path).unwrap();
+
+    let missed = run_search(&loaded, "no-match").unwrap();
+    assert!(matches!(missed.render, RenderKind::Search { .. }));
+    let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
+    missed
+        .write_stdout(&mut out_buf, &mut err_buf, false)
+        .unwrap();
+    assert_eq!(String::from_utf8(out_buf).unwrap(), "");
+    assert_eq!(
+        String::from_utf8(err_buf).unwrap(),
+        "hint: no offline catalog matches; to search live tools run: mcpcli grep no-match\n"
+    );
+
+    let matched = run_search(&loaded, "active").unwrap();
+    let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
+    matched
+        .write_stdout(&mut out_buf, &mut err_buf, false)
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out_buf).unwrap(),
+        "server active\tActive server\n"
+    );
+    assert_eq!(String::from_utf8(err_buf).unwrap(), "");
+}
+
+#[test]
+fn daemon_and_reset_render_kinds_emit_compact_text_and_preserve_json() {
+    let cases = [
+        (
+            RenderKind::DaemonStatus,
+            json!({
+                "running": true,
+                "pid": 4242,
+                "session": "default",
+                "version": "0.12.0",
+                "servers": {
+                    "alpha": {"state": "connected", "calls": 3},
+                    "beta": {"state": "busy"}
+                }
+            }),
+            "daemon running (pid 4242, session default, version 0.12.0)\nservers:\n- alpha: connected (calls=3)\n- beta: busy\n",
+        ),
+        (
+            RenderKind::DaemonStatus,
+            json!({"running": false, "session": "default", "namespace": "ns"}),
+            "daemon stopped (session default)\n",
+        ),
+        (
+            RenderKind::DaemonStop,
+            json!({"running": false, "stopped": true}),
+            "daemon stopped\n",
+        ),
+        (
+            RenderKind::DaemonStop,
+            json!({"running": false, "stopped": false}),
+            "daemon not running\n",
+        ),
+        (
+            RenderKind::DaemonReload,
+            json!({
+                "reloaded": true,
+                "added": ["peer"],
+                "unchanged": ["state"]
+            }),
+            "daemon reloaded\nadded: peer\nunchanged: state\n",
+        ),
+        (
+            RenderKind::DaemonReload,
+            json!({
+                "reloaded": false,
+                "unchanged": ["state"]
+            }),
+            "daemon unchanged (config already up to date)\nunchanged: state\n",
+        ),
+        (
+            RenderKind::ServerReset,
+            json!({"server": "state", "reset": true, "state": "lazy"}),
+            "reset state (state: lazy)\n",
+        ),
+    ];
+
+    for (kind, payload, expected_text) in cases {
+        let out = Output::with_render(payload.clone(), kind);
+        let (mut text_out, mut text_err) = (Vec::new(), Vec::new());
+        out.write_stdout(&mut text_out, &mut text_err, false)
+            .unwrap();
+        assert_eq!(String::from_utf8(text_out).unwrap(), expected_text);
+        assert_eq!(String::from_utf8(text_err).unwrap(), "");
+
+        let (mut json_out, mut json_err) = (Vec::new(), Vec::new());
+        out.write_stdout(&mut json_out, &mut json_err, true)
+            .unwrap();
+        assert_eq!(String::from_utf8(json_err).unwrap(), "");
+        assert_eq!(serde_json::from_slice::<Value>(&json_out).unwrap(), payload);
+    }
 }

@@ -620,8 +620,9 @@ pub(super) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<Out
     match command {
         DaemonCommand::Status => {
             let offline = || {
-                Output::json(
+                Output::with_render(
                     json!({"running":false,"session":cli.session,"namespace":paths.namespace}),
+                    RenderKind::DaemonStatus,
                 )
             };
             if !paths.running()? {
@@ -633,19 +634,27 @@ pub(super) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<Out
                 )
                 .await
                 {
-                    Ok((response, lease)) => {
-                        Ok(Output::json(response.result.unwrap()).with_lease(Some(lease)))
-                    }
+                    Ok((response, lease)) => Ok(Output::with_render(
+                        response.result.unwrap(),
+                        RenderKind::DaemonStatus,
+                    )
+                    .with_lease(Some(lease))),
                     Err(_) if !paths.running()? => Ok(offline()),
                     Err(error) => Err(error),
                 }
             }
         }
-        DaemonCommand::Stop => Ok(Output::json(runtime::stop(&paths).await?)),
+        DaemonCommand::Stop => Ok(Output::with_render(
+            runtime::stop(&paths).await?,
+            RenderKind::DaemonStop,
+        )),
         DaemonCommand::Run => {
             let loaded = load(cli)?;
             daemon::run(paths, loaded).await?;
-            Ok(Output::json(json!({"running":false,"stopped":true})))
+            Ok(Output::with_render(
+                json!({"running":false,"stopped":true}),
+                RenderKind::DaemonStop,
+            ))
         }
         DaemonCommand::Start | DaemonCommand::Restart => {
             let loaded = load(cli)?;
@@ -672,7 +681,8 @@ pub(super) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<Out
                 )
                 .into());
             }
-            Ok(Output::json(status).with_lease(Some(response_lease)))
+            Ok(Output::with_render(status, RenderKind::DaemonStatus)
+                .with_lease(Some(response_lease)))
         }
         DaemonCommand::Reload { force } => {
             cli.validate_request_timeout()?;
@@ -732,7 +742,7 @@ pub(super) async fn reload_daemon(paths: &Paths, force: bool, budget: Duration) 
             eprintln!("mcpcli: {}", safe_text(warning));
         }
     }
-    Ok(Output::json(result).with_lease(Some(lease)))
+    Ok(Output::with_render(result, RenderKind::DaemonReload).with_lease(Some(lease)))
 }
 
 pub(super) async fn run_online(
@@ -1033,7 +1043,7 @@ pub(super) async fn run_online(
             if let Some(warning) = remote.value.get("cleanup_warning").and_then(Value::as_str) {
                 eprintln!("mcpcli: {}", safe_text(warning));
             }
-            Ok(Output::json(remote.value)
+            Ok(Output::with_render(remote.value, RenderKind::ServerReset)
                 .with_connection(remote.connection)
                 .with_inflight(remote.inflight)
                 .with_lease(remote.lease))

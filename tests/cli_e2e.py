@@ -3142,6 +3142,67 @@ def stdout_failure_uses_selected_diagnostic_format(f):
             assert result.stderr.startswith("error[output]: stdout failed: "), result.stderr
 
 
+def search_hint_unknown_server_and_daemon_reset_text(f):
+    # FR3: Empty offline search emits shell-safe grep hint on stderr in text mode, silent stderr in --json.
+    empty_simple = f.invoke("search", "no-such-capability")
+    assert empty_simple.stdout == ""
+    assert empty_simple.stderr == (
+        "hint: no offline catalog matches; to search live tools run: mcpcli grep no-such-capability\n"
+    )
+    empty_spaced = f.invoke("search", "pull request")
+    assert empty_spaced.stdout == ""
+    assert empty_spaced.stderr == (
+        "hint: no offline catalog matches; to search live tools run: mcpcli grep 'pull request'\n"
+    )
+    empty_json = f.invoke("--json", "search", "no-such-capability")
+    assert empty_json.stderr == ""
+    assert json.loads(empty_json.stdout)["servers"] == []
+
+    # FR4: unknown_server emits catalog hint on stderr in default text mode.
+    unknown_text = f.invoke("tools", "no_such_server", code=2)
+    assert unknown_text.stdout == ""
+    assert "hint: run 'mcpcli catalog' to list configured servers\n" in unknown_text.stderr
+    assert f.fail("tools", "no_such_server", code=2)["kind"] == "unknown_server"
+
+    # FR6: daemon status (stopped/running), daemon reload (no-op & reloaded), reset, daemon stop.
+    stopped_text = f.invoke("daemon", "status")
+    assert stopped_text.stdout == "daemon stopped (session default)\n"
+    assert f.value("daemon", "status")["running"] is False
+
+    started_text = f.invoke("daemon", "start")
+    assert started_text.stdout.startswith("daemon running (")
+    assert "\nservers:\n- state: lazy (calls=0)\n" in started_text.stdout
+
+    running_text = f.invoke("daemon", "status")
+    assert running_text.stdout.startswith("daemon running (")
+    assert "- state: lazy (calls=0)\n" in running_text.stdout
+    assert f.value("daemon", "status")["running"] is True
+
+    reset_text = f.invoke("reset", "state")
+    assert reset_text.stdout == "reset state (state: lazy)\n"
+    assert f.value("reset", "state")["reset"] is True
+
+    reload_noop = f.invoke("daemon", "reload")
+    assert reload_noop.stdout.startswith("daemon unchanged (config already up to date)\n")
+    assert "unchanged: state\n" in reload_noop.stdout
+    assert f.value("daemon", "reload")["reloaded"] is False
+
+    cfg = json.loads(f.config.read_text(encoding="utf-8"))
+    cfg["servers"]["peer"] = dict(cfg["servers"]["state"])
+    f.config.write_text(json.dumps(cfg), encoding="utf-8")
+    reload_changed = f.invoke("daemon", "reload")
+    assert reload_changed.stdout.startswith("daemon reloaded\n")
+    assert "added: peer\n" in reload_changed.stdout
+    assert "unchanged: state\n" in reload_changed.stdout
+    assert f.value("daemon", "reload")["reloaded"] is False
+
+    stop_text = f.invoke("daemon", "stop")
+    assert stop_text.stdout == "daemon stopped\n"
+    stop_again_text = f.invoke("daemon", "stop")
+    assert stop_again_text.stdout == "daemon not running\n"
+    assert f.value("daemon", "stop")["stopped"] is False
+
+
 CASES = [
     raw_semantic_disclosure, offline_skills, global_agents, state_and_discovery, json_inputs_and_outputs, multimodal_media_and_inline_flag, session_and_restart,
     changed_and_deleted_config, simultaneous_startup, timeout_and_disconnect,
@@ -3170,6 +3231,7 @@ CASES = [
     daemon_reload_mismatch_and_pre_reload_upgrade,
     agent_ergonomics_default_text_diagnostics_and_kv_operators,
     stdout_failure_uses_selected_diagnostic_format,
+    search_hint_unknown_server_and_daemon_reset_text,
 ]
 
 

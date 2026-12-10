@@ -17,7 +17,12 @@ use std::io::Write;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum RenderKind {
     PlainText(String),
+    Search { query: String, text: String },
     JsonFallback,
+    DaemonStatus,
+    DaemonStop,
+    DaemonReload,
+    ServerReset,
     Server,
     Tools,
     Inspect,
@@ -102,10 +107,25 @@ impl Output {
         }
         match &self.render {
             RenderKind::PlainText(text) => write_text(stdout, text),
+            RenderKind::Search { query, text } => {
+                if !text.is_empty() {
+                    write_text(stdout, text)
+                } else {
+                    stderr.write_all(
+                        b"hint: no offline catalog matches; to search live tools run: mcpcli grep ",
+                    )?;
+                    discovery::write_shell_arg(stderr, query)?;
+                    stderr.write_all(b"\n")
+                }
+            }
             RenderKind::JsonFallback => {
                 write_text_json(stdout, value)?;
                 writeln!(stdout)
             }
+            RenderKind::DaemonStatus => discovery::write_daemon_status(stdout, value),
+            RenderKind::DaemonStop => discovery::write_daemon_stop(stdout, value),
+            RenderKind::DaemonReload => discovery::write_daemon_reload(stdout, value),
+            RenderKind::ServerReset => discovery::write_server_reset(stdout, value),
             RenderKind::Server => write_server_text(stdout, value),
             RenderKind::Tools => write_tools_text(stdout, value),
             RenderKind::Inspect => discovery::write_tool(stdout, value),

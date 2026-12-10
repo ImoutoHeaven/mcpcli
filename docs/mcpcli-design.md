@@ -207,7 +207,11 @@ fixed `DEFAULT_TOOL_CACHE_TTL` of 60 seconds.
 
 `mcpcli grep <PATTERN> [--server <SERVER>]... [--connected-only] [--case-sensitive] [--limit <N>] [--refresh]`
 searches live tool names and descriptions across enabled servers (`src/daemon/grep.rs`
-and `src/cli/resources.rs`), keeping `mcpcli search` strictly offline.
+and `src/cli/resources.rs`), keeping `mcpcli search` strictly offline. When
+offline `search` finds zero matches, `stdout` remains empty with exit code `0`,
+and default text mode writes a terminal-safe, shell-copy-pasteable
+`hint: no offline catalog matches; to search live tools run: mcpcli grep <arg>`
+to `stderr` (`--json` keeps `stderr` silent).
 `<PATTERN>` must be 1 to 4,096 UTF-8 bytes without NUL, at most 64 `--server`
 values are accepted, `--limit` ranges from `1` to `1000` (default `50`),
 unknown or disabled `--server` targets fail locally with exit `2`, and
@@ -273,16 +277,19 @@ in both daemon and `--oneshot` modes (`src/mcp/resources.rs` and
   (atomically rolling back all temporary files on any decode or capacity
   failure) and wraps the response as `{"result": ..., "savedMedia": [...]}`.
 
-`tools` accepts optional client-side filters applied to the tool pages:
-`--filter SUBSTR` performs a non-empty case-insensitive substring
-match on tool `name` or `description` (an empty string fails with exit `2`),
-and `--summary` projects each matched tool to `name`, optional single-line
-`description` (normalized with `safe_text` and truncated to 256 Unicode scalar
-values with `…`), and optional `annotations`. Under `--json`, output stays
-`{"pages":[...]}` with raw pagination cursors and tool objects when neither
-flag is passed, and flattens to `{"tools":[...]}` without stale cursors when
-either flag is passed. Default text prints each tool's name and first-line
-description.
+Default text `tools <server>` lists each tool's name and full description
+(omitting JSON schemas). `tools` accepts optional client-side filters applied
+to the tool pages: `--filter SUBSTR` performs a non-empty case-insensitive
+substring match on tool `name` or `description` (an empty string fails with
+exit `2`) and preserves full descriptions in text mode unless `--summary` is
+also passed; `--summary` projects each matched tool to `name`, optional
+single-line `description` (first non-empty line normalized with `safe_text` and
+truncated to 256 Unicode scalar values with `…`), and optional `annotations`,
+truncating descriptions to the first non-empty line (256-char cap) in text mode
+and omitting `inputSchema`/`outputSchema` under `--json`. Under `--json`,
+output stays `{"pages":[...]}` with raw pagination cursors and tool objects
+when neither flag is passed, and flattens to `{"tools":[...]}` without stale
+cursors when either flag is passed.
 
 `config validate` runs offline without starting the daemon or opening MCP
 connections. It loads and validates `mcpcli.json`, reads `AGENTS.md` when
@@ -1139,14 +1146,24 @@ unknown fields and explicit `null` members survive intact. In default text
 mode, `inspect SERVER TOOL` prints `<name>`, optional non-empty `<description>`,
 a lossless compact `Parameters:` list when `inputSchema` satisfies the strict
 object-schema predicate (falling back to `Input schema:` + compact JSON on
-combinators, `$defs`, `$ref`, non-boolean `additionalProperties`, or unknown
-keywords, and falling back per property to `- <name>[*]: <compact JSON>` when
-extra constraints or multiline descriptions are present), optional
-`Output schema:` + compact JSON, and optional `Metadata:` + compact JSON for
-remaining top-level fields. Administrative commands
-(`daemon status|start|stop|restart|reload`, `reset`, `events list|poll`) render
-via `RenderKind::JsonFallback` (`write_text_json`) in default mode and standard
-JSON under `--json`. Upstream JSON-RPC errors are preserved in `rpc_error`
+combinators, `$defs`, `$ref`, non-boolean `additionalProperties`, unknown
+keywords, or any property key that is empty, ends with `*`, or contains `:`,
+Unicode whitespace, or terminal hazards, and falling back per property to
+`- <name>[*]: <compact JSON>` when extra constraints or multiline descriptions
+are present), optional `Output schema:` + compact JSON, and optional
+`Metadata:` + compact JSON for remaining top-level fields. Administrative
+commands `daemon` and `reset` render compact terminal-safe text in default mode
+via stateless formatters in `src/discovery.rs` (falling back to
+`write_text_json` on malformed payloads): `daemon status|start|restart` prints
+`daemon stopped[ (session <session>)]` or `daemon running (<pid/session/version>)`
+followed by sorted `servers:` entries (`- <name>: <state>[ (calls=<n>)]`, or
+`servers: (none)`); `daemon stop` and clean `daemon run` exit print
+`daemon stopped` or `daemon not running`; `daemon reload` prints
+`daemon reloaded` (or `daemon unchanged (config already up to date)` when
+`reloaded: false`) followed by non-empty `added`/`modified`/`disabled`/`removed`/`unchanged`
+lists; and `reset` prints `reset <server>[ (state: <state>)]`. `events list`
+and `events poll` remain `RenderKind::JsonFallback`, and `--json` output is
+unchanged across all commands. Upstream JSON-RPC errors are preserved in `rpc_error`
 (omitted on locally generated errors).
 
 By default, `call` removes Base64 `data` and `blob` strings in place from
@@ -1228,15 +1245,21 @@ result is still written to stdout before reporting the cleanup failure on
 stderr.
 
 Completed `tasks get` preserves generic result objects, including untyped or
-mixed content arrays, as JSON. Recognized content-block results use the shared
-renderer and retain any top-level result fields it has not displayed under
-`Result fields:`.
-This includes an explicit `structuredContent: null` when another block has
-already produced output. Generic results include nonempty local `savedMedia`
-records under `Saved media:`, preserving their content indexes and file paths.
-With `--inline-media`, the generic JSON output retains its object and array
-structure while replacing direct content media `data` and `blob` strings with
-the same placeholders used for recognized content blocks.
+mixed content arrays, as JSON. Recognized content-block results (`text`,
+`image`, `audio`, `resource`, `resource_link`) use the shared renderer only
+when every block satisfies a strict allowed-key and non-empty/non-null
+whitelist (no extra keys on the block or nested `resource`, non-empty `text` on
+`text` blocks, non-empty `uri`, `name`, and `mimeType` when present, and no
+explicit `data: null` or `blob: null`); otherwise `tasks get` falls back to the lossless generic JSON
+path (`InlineTaskJson` under `--inline-media`, or full JSON plus `Saved media:`
+when local media was extracted). Recognized results retain any top-level result
+fields not displayed by the shared renderer under `Result fields:` (including
+an explicit `structuredContent: null` when another block has already produced
+output). Generic results include nonempty local `savedMedia` records under
+`Saved media:`, preserving their content indexes and file paths. With
+`--inline-media`, `InlineTaskJson` retains the full object and array structure
+while replacing direct content media `data` and `blob` strings with the same
+placeholders used for recognized content blocks.
 
 | Exit | Meaning |
 | --- | --- |
@@ -1258,9 +1281,10 @@ emit `{"error":{"code":...,"kind":...,"message":...}}` on `stderr` (with
 `stderr` prints `error[<kind>]: <message>` (appending `(code=<code>)`,
 `(outcome_unknown=true)`, and `(taskId=<id>)` when present), followed by
 `stderr_tail:` and `input_requests:` blocks when present and a targeted
-single-line `hint:` for `unknown_tool`, `schema_mismatch`, and `call`-scoped
-`mcp_protocol` `-32602` errors; all interpolated fields pass through
-`discovery::write_single_line`. Top-level `--help` (including
+single-line `hint:` for `unknown_server`
+(`hint: run 'mcpcli catalog' to list configured servers`), `unknown_tool`,
+`schema_mismatch`, and `call`-scoped `mcp_protocol` `-32602` errors; all
+interpolated fields pass through `discovery::write_single_line`. Top-level `--help` (including
 `mcpcli --json --help`) appends the configured global `AGENTS.md` when valid.
 Check `outcome_unknown` alongside the exit status before retrying a failed
 command.

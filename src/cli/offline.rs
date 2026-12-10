@@ -1,5 +1,5 @@
 use super::args::{SkillCommand, usage};
-use super::output::{Output, brief};
+use super::output::{Output, RenderKind, brief};
 use anyhow::Result;
 use mcpcli::{
     agents,
@@ -7,7 +7,7 @@ use mcpcli::{
     discovery::{self, safe_text},
     skills,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 
 pub(super) fn builtin_skill() -> Output {
@@ -21,7 +21,7 @@ pub(super) fn builtin_skill() -> Output {
     )
 }
 
-pub(super) fn catalog(loaded: &LoadedConfig, query: Option<&str>) -> Result<Output> {
+fn build_catalog(loaded: &LoadedConfig, query: Option<&str>) -> Result<(Value, String)> {
     let agents_doc = agents::load(loaded.config.agents.as_deref())
         .map_err(|error| usage("agents", format!("{error:#}")))?;
     let skill_catalog = skills::discover(&loaded.config.skills)
@@ -97,7 +97,7 @@ pub(super) fn catalog(loaded: &LoadedConfig, query: Option<&str>) -> Result<Outp
     if !lines.is_empty() {
         sections.push(lines.join("\n"));
     }
-    Ok(Output::with_text(
+    Ok((
         json!({
             "agents": selected_agents,
             "servers": servers,
@@ -106,6 +106,11 @@ pub(super) fn catalog(loaded: &LoadedConfig, query: Option<&str>) -> Result<Outp
         }),
         sections.join("\n\n"),
     ))
+}
+
+pub(super) fn catalog(loaded: &LoadedConfig, query: Option<&str>) -> Result<Output> {
+    let (value, text) = build_catalog(loaded, query)?;
+    Ok(Output::with_text(value, text))
 }
 
 pub(super) fn run_agents(loaded: &LoadedConfig) -> Result<Output> {
@@ -122,7 +127,14 @@ pub(super) fn run_search(loaded: &LoadedConfig, query: &str) -> Result<Output> {
     if query.is_empty() || query.len() > 1024 {
         return Err(usage("query", "query must contain 1-1024 bytes"));
     }
-    catalog(loaded, Some(query))
+    let (value, text) = build_catalog(loaded, Some(query))?;
+    Ok(Output::with_render(
+        value,
+        RenderKind::Search {
+            query: query.to_owned(),
+            text,
+        },
+    ))
 }
 
 pub(super) fn run_config_validate(loaded: &LoadedConfig) -> Result<Output> {
