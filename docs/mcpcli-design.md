@@ -319,6 +319,10 @@ objects, arrays, and union shapes pass straight through in JSON.
 `--schema-mode exact|compatible` (default `compatible`). Snapshots containing
 `inputSchema` (object or boolean) extract both `inputSchema` and optional
 `outputSchema`; other top-level objects are treated as raw `inputSchema`.
+The compact JSON encoding of the parsed schema payload must also fit within
+1 MiB in both daemon and `--oneshot` modes. This payload is the raw input
+schema or an object containing `inputSchema` and optional `outputSchema`;
+internal IPC fields such as `mode` and `has_tool_envelope` do not count.
 `compatible` runs the directional recursive `is_subschema(sub, sup, is_input)`
 check across the 7 core structural keywords (`type`, `const`, `enum`,
 `required`, `properties`, `additionalProperties`, `items`, including
@@ -1133,17 +1137,24 @@ and `mcpcli auth login <SERVER>` without echoing bearer secrets.
 
 ## 9. Input validation, media cache, and exit statuses
 
-Tool and event argument JSON must be a single object within 1 MiB and 64
-nesting levels, with unique keys at every level. Integer tokens must fit `i64`
-or `u64`, and other numbers must preserve their exact decimal value when
-round-tripped through `serde_json` (`float_roundtrip`).
+Tool and event arguments must be a single JSON object with at most 64 nesting
+levels and unique keys at every level. Raw JSON input is limited to 1 MiB
+while reading. The compact JSON encoding of the parsed object must also fit
+within 1 MiB for raw JSON and positional arguments, in both daemon and
+`--oneshot` modes. Integer tokens must fit `i64` or `u64`, and other numbers
+must preserve their exact decimal value when round-tripped through
+`serde_json` (`float_roundtrip`).
 
 Default `stdout` is lossless, terminal-safe text for all commands except
 `events stream`, which always emits unmodified SEP-3415 `EventOccurrence`
 NDJSON (`--json` is a no-op on `events stream` `stdout`). Output format never
-switches on `isatty(stdout)`. Global `--json` switches `stdout` and `stderr` to
-strict JSON (`--text` is removed). Command handlers attach a typed `RenderKind`
-to `Output` in `src/cli/output.rs`, and `src/main.rs` delegates rendering to
+switches on `isatty(stdout)`. Global `--json` writes command results as strict
+JSON on `stdout` and operational error diagnostics as `{"error": ...}` on
+`stderr` (`--text` is removed). Non-error warnings and authentication prompts
+on `stderr` remain text. Help, version, argument-parser diagnostics, and
+failures while initializing standard handles or the async runtime also retain
+their text format. Command handlers attach a typed `RenderKind` to `Output` in
+`src/cli/output.rs`, and `src/main.rs` delegates rendering to
 `Output::write_stdout`. All text output passes through
 `discovery::write_safe_text`, `discovery::write_single_line`,
 `discovery::write_text_json`, or `discovery::write_compact_text_json` to
@@ -1367,6 +1378,7 @@ refresh when a `skills/list` entry goes stale, and save binary resources via
 | Limit | Value |
 | --- | --- |
 | CLI arguments / configuration / schema file | 1 MiB each |
+| Parsed arguments / schema payload encoded as compact JSON | 1 MiB each, excluding internal IPC metadata |
 | Argument and schema container nesting | 64 |
 | Process active byte budget | 1 GiB |
 | IPC protocol / frame limits | Version 7; 4 MiB request / 512 MiB response or stream frame |
