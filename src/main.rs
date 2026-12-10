@@ -93,6 +93,11 @@ async fn entry(cli: Cli) -> i32 {
             (other, _) => other,
         }
     } else if uses_dual_clock {
+        let interrupt_grace = if cli.oneshot {
+            cli::ONESHOT_COMPLETION_GRACE
+        } else {
+            Duration::from_secs(3)
+        };
         let cancel = tokio_util::sync::CancellationToken::new();
         let mut run_fut = Box::pin(run(&cli, &uncertain, Some(&cancel)));
         let mut interrupted_code: Option<i32> = None;
@@ -124,7 +129,7 @@ async fn entry(cli: Cli) -> i32 {
                             if interrupted_code.is_none() {
                                 interrupted_code = Some(code);
                                 cancel.cancel();
-                                fallback_sleep = Some(Box::pin(tokio::time::sleep(Duration::from_secs(3))));
+                                fallback_sleep = Some(Box::pin(tokio::time::sleep(interrupt_grace)));
                                 signal.set(mcpcli::platform::interrupted());
                             } else {
                                 break Err(Failure::new(

@@ -11,6 +11,7 @@ mod tests;
 use anyhow::Result;
 use args::{Cli, Command, ConfigCommand, SkillCommand, load};
 use output::Output;
+pub(crate) use remote::ONESHOT_COMPLETION_GRACE;
 use std::sync::atomic::AtomicBool;
 
 pub(crate) async fn run(

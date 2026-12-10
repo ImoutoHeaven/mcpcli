@@ -32,6 +32,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::time::{Instant, timeout, timeout_at};
 
+// Allow 2s for task cancellation, 8s for cleanup, and 1s for scheduling.
+pub(crate) const ONESHOT_COMPLETION_GRACE: Duration = Duration::from_secs(11);
+
 async fn close_after_error(connection: &mut McpConnection, error: &mut anyhow::Error) {
     if let Err(cleanup) = connection.close().await
         && let Some(failure) = error.downcast_mut::<Failure>()
@@ -449,7 +452,7 @@ async fn remote_inner(
         let oneshot_fut = Box::pin(oneshot_fut);
         if uses_dual_clock {
             if let Some(h) = hard {
-                return timeout(h + Duration::from_secs(10), oneshot_fut)
+                return timeout(h + ONESHOT_COMPLETION_GRACE, oneshot_fut)
                     .await
                     .map_err(|_| {
                         Failure::new(

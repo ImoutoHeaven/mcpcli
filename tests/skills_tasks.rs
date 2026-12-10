@@ -1660,6 +1660,81 @@ async fn sigint_oneshot_and_daemon_tasks_and_sync_immediate_exit() {
     server.abort();
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oneshot_task_interrupt_waits_for_cancel_and_child_cleanup() {
+    let (_tmp, cfg, run_dir) = make_temp_env("slow-cancel");
+    let log = cfg.with_file_name("shutdown.log");
+    let python = std::env::var("MCPCLI_TEST_PYTHON").unwrap_or_else(|_| "python3".into());
+    std::fs::write(
+        &cfg,
+        serde_json::to_vec(&json!({
+            "servers": {
+                "srv": {
+                    "transport": "stdio",
+                    "command": python,
+                    "args": [
+                        format!("{}/tests/fixtures/slow_task_shutdown.py", env!("CARGO_MANIFEST_DIR")),
+                        log
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let child = tokio::process::Command::new(bin())
+        .env("MCPCLI_RUNTIME_DIR", &run_dir)
+        .arg("--config")
+        .arg(&cfg)
+        .args(["--json", "--oneshot", "call", "srv", "slow"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = child.id().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if std::fs::read_to_string(&log)
+                .is_ok_and(|text| text.lines().any(|line| line == "get"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("task polling must start before interruption");
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) }, 0);
+    let out = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+        .await
+        .expect("interrupted call must finish within its cleanup grace")
+        .unwrap();
+    let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(130), "{err}");
+    assert!(out.stdout.is_empty());
+    assert_eq!(err["error"]["kind"], "cancelled", "{err}");
+    assert_eq!(err["error"]["outcome_unknown"], true, "{err}");
+    assert_eq!(err["error"]["data"]["taskId"], "slow-shutdown", "{err}");
+    let events = std::fs::read_to_string(&log).unwrap();
+    for event in ["cancel", "cancelled", "eof", "clean"] {
+        assert!(events.lines().any(|line| line == event), "{events}");
+    }
+    let server_pid: libc::pid_t = events
+        .lines()
+        .find_map(|line| line.strip_prefix("pid "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(server_pid, 0) }, -1, "{events}");
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_builtin_kv_args_and_schema_gate_e2e() {
     let state = Arc::new(MockState::default());
