@@ -4,6 +4,7 @@ use serde_json::{Map, Number, Value};
 use std::collections::BTreeSet;
 
 pub const MAX_SCHEMA_DEPTH: usize = 64;
+pub const MAX_SCHEMA_BYTES: usize = 1 << 20;
 
 const ANNOTATION_KEYS: &[&str] = &[
     "title",
@@ -44,6 +45,31 @@ pub struct ExpectedSchema {
     pub has_tool_envelope: bool,
     #[serde(default)]
     pub mode: SchemaMode,
+}
+
+impl ExpectedSchema {
+    pub fn user_schema(&self) -> impl Serialize + '_ {
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Payload<'a> {
+            Input(&'a Value),
+            Tool {
+                #[serde(rename = "inputSchema")]
+                input: &'a Value,
+                #[serde(rename = "outputSchema", skip_serializing_if = "Option::is_none")]
+                output: Option<&'a Value>,
+            },
+        }
+
+        if self.has_tool_envelope {
+            Payload::Tool {
+                input: &self.input_schema,
+                output: self.output_schema.as_ref(),
+            }
+        } else {
+            Payload::Input(&self.input_schema)
+        }
+    }
 }
 
 pub fn schema_depth_ok(value: &Value, max_depth: usize) -> bool {

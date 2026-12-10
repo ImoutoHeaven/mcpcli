@@ -4,7 +4,7 @@ use mcpcli::{
     budget::{ByteBudget, ByteLease, Leased},
     ipc::{self, Failure},
     json as input,
-    schema::{ExpectedSchema, MAX_SCHEMA_DEPTH, SchemaMode},
+    schema::{ExpectedSchema, MAX_SCHEMA_BYTES, MAX_SCHEMA_DEPTH, SchemaMode},
 };
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -174,12 +174,23 @@ pub(super) async fn arguments_cancellable(
     drop(scratch);
     drop(bytes);
     match value {
-        Value::Object(arguments) => Ok(Leased::new(arguments, value_lease)),
+        Value::Object(arguments) => {
+            validate_arguments_size(&arguments)?;
+            Ok(Leased::new(arguments, value_lease))
+        }
         _ => Err(usage("arguments", "tool arguments must be a JSON object")),
     }
 }
 
-const MAX_SCHEMA_FILE_BYTES: usize = 1 << 20;
+fn validate_arguments_size(arguments: &Map<String, Value>) -> Result<()> {
+    let encoded = input::serialized_len(arguments)
+        .map_err(|error| usage("arguments", format!("{error:#}")))?;
+    if encoded > ipc::ARGUMENT_LIMIT {
+        return Err(usage("arguments", "arguments exceed the 1 MiB limit"));
+    }
+    Ok(())
+}
+
 pub(super) const MAX_CLIENT_SECRET_BYTES: usize = 16 * 1024;
 
 pub(super) async fn read_client_secret_line(
@@ -260,10 +271,10 @@ pub(super) async fn load_expected_schema(
             break;
         }
         let needed = bytes.len().saturating_add(count);
-        if needed > MAX_SCHEMA_FILE_BYTES {
+        if needed > MAX_SCHEMA_BYTES {
             return Err(usage("schema", "schema file exceeds the 1 MiB limit"));
         }
-        if !lease.reserve_vec(&mut bytes, needed, MAX_SCHEMA_FILE_BYTES) {
+        if !lease.reserve_vec(&mut bytes, needed, MAX_SCHEMA_BYTES) {
             return Err(Failure::new(
                 1,
                 "memory_limit_exceeded",
@@ -304,6 +315,11 @@ pub(super) async fn load_expected_schema(
             "schema",
             format!("schema exceeds maximum nesting depth of {MAX_SCHEMA_DEPTH}"),
         ));
+    }
+    let encoded = input::serialized_len(&parsed.user_schema())
+        .map_err(|error| usage("schema", format!("{error:#}")))?;
+    if encoded > MAX_SCHEMA_BYTES {
+        return Err(usage("schema", "expected schema exceeds the 1 MiB limit"));
     }
     Ok(Leased::new(parsed, value_lease))
 }
@@ -459,11 +475,7 @@ pub(super) async fn parse_kv_cli_arguments_with_stdin(
         }
     }
 
-    let encoded =
-        input::serialized_len(&map).map_err(|error| usage("arguments", format!("{error:#}")))?;
-    if encoded > ipc::ARGUMENT_LIMIT {
-        return Err(usage("arguments", "arguments exceed the 1 MiB limit"));
-    }
+    validate_arguments_size(&map)?;
     Ok(Leased::new(map, value_lease))
 }
 

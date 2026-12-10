@@ -206,9 +206,9 @@ impl App {
                         ),
                     ));
                 }
-                let schema_size = crate::json::serialized_len(schema)
+                let schema_size = crate::json::serialized_len(&schema.user_schema())
                     .map_err(|_| Failure::new(2, "schema", "cannot encode expected schema"))?;
-                if schema_size > ipc::ARGUMENT_LIMIT {
+                if schema_size > crate::schema::MAX_SCHEMA_BYTES {
                     return Err(Failure::new(
                         2,
                         "schema",

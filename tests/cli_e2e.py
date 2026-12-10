@@ -1966,6 +1966,40 @@ def v09_deep_arguments_and_schema_match_oneshot(f):
     assert all(call["arguments"] == arguments for call in calls)
 
 
+def v09_input_payload_limits_match_oneshot(f):
+    limit = 1 << 20
+    schema_file = f.root / "bounded-schema.json"
+    args_file = f.root / "bounded-args.json"
+    for envelope in (False, True):
+        schema = {"type": "object", "description": ""}
+        document = {"inputSchema": schema} if envelope else schema
+        size = len(json.dumps(document, separators=(",", ":")).encode("utf-8"))
+        schema["description"] = "x" * (limit - size)
+        source = json.dumps(document, separators=(",", ":"))
+        assert len(source.encode("utf-8")) == limit
+        schema_file.write_text(source, encoding="utf-8")
+        for extra in ([], ["--oneshot"]):
+            out = f.value(*extra, "call", "state", "get", "--schema", str(schema_file))
+            assert out["result"]["structuredContent"]["state"] == {}
+
+    samples = ",".join(["1e2"] * 175_000)
+    args_source = '{"samples":[' + samples + ']}'
+    schema_source = '{"type":"object","examples":[' + samples + ']}'
+    for source in (args_source, schema_source):
+        assert len(source.encode("utf-8")) < limit
+        assert len(json.dumps(json.loads(source), separators=(",", ":")).encode("utf-8")) > limit
+    args_file.write_text(args_source, encoding="utf-8")
+    schema_file.write_text(schema_source, encoding="utf-8")
+    for extra in ([], ["--oneshot"]):
+        rejected = f.fail(*extra, "call", "state", "get", "--args-file", str(args_file))
+        assert rejected["kind"] == "arguments", rejected
+        assert "1 MiB limit" in rejected["message"], rejected
+        rejected = f.fail(*extra, "call", "state", "get", "--schema", str(schema_file))
+        assert rejected["kind"] == "schema", rejected
+        assert "1 MiB limit" in rejected["message"], rejected
+    assert len(f.events("call", tool="get")) == 4
+
+
 def v09_tool_catalog_cache_and_refresh(f):
     def tools_list_count():
         if not f.log.exists():
@@ -3223,6 +3257,7 @@ CASES = [
     v07_tools_filter_and_summary,
     v07_auth_login_flags_and_conflicts,
     v09_deep_arguments_and_schema_match_oneshot,
+    v09_input_payload_limits_match_oneshot,
     v09_tool_catalog_cache_and_refresh,
     v09_cross_server_grep,
     v09_oauth_cimd_and_client_credentials,

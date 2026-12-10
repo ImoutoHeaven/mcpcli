@@ -4,8 +4,8 @@ use super::args::{
     validate_call_max_timeout,
 };
 use super::input::{
-    MAX_CLIENT_SECRET_BYTES, arguments, parse_kv_cli_arguments_with_stdin, read_argument_bytes,
-    read_client_secret_line, retain_cli_input,
+    MAX_CLIENT_SECRET_BYTES, arguments, load_expected_schema, parse_kv_cli_arguments_with_stdin,
+    read_argument_bytes, read_client_secret_line, retain_cli_input,
 };
 use super::offline::{catalog, run_search};
 use super::output::{
@@ -24,8 +24,9 @@ use mcpcli::{
     budget::ByteBudget,
     config::LoadedConfig,
     discovery::{self, safe_text, write_text_json},
-    ipc::Failure,
+    ipc::{ARGUMENT_LIMIT, Failure},
     json as input,
+    schema::{MAX_SCHEMA_BYTES, SchemaMode},
 };
 use serde_json::{Value, json};
 use std::io::Write;
@@ -397,6 +398,95 @@ async fn argument_reads_and_parse_retain_the_source_value_owner() {
     );
     assert_eq!(budget.used(), 4);
     drop(reading);
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn raw_arguments_enforce_normalized_limit_and_release_budget() {
+    let template = r#"{"value":1e2,"pad":""}"#;
+    let encoded_template = r#"{"value":100.0,"pad":""}"#;
+    for extra in [0, 1] {
+        let source = template.replace(
+            "\"\"",
+            &format!(
+                "\"{}\"",
+                "x".repeat(ARGUMENT_LIMIT + extra - encoded_template.len())
+            ),
+        );
+        assert!(source.len() < ARGUMENT_LIMIT);
+        let budget = ByteBudget::new(8 << 20);
+        let result = arguments(&Some(source), &None, false, Duration::from_secs(1), &budget).await;
+        if extra == 0 {
+            let result = result.unwrap();
+            assert_eq!(result["value"], json!(100.0));
+            assert_eq!(serde_json::to_vec(&*result).unwrap().len(), ARGUMENT_LIMIT);
+            drop(result);
+        } else {
+            let failure = result.unwrap_err().downcast::<Failure>().unwrap();
+            assert_eq!(failure.code, 2);
+            assert_eq!(failure.kind, "arguments");
+        }
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+#[tokio::test]
+async fn expected_schema_limits_preserve_boundary_and_release_budget() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("schema.json");
+    for template in [
+        r#"{"type":"object","description":""}"#,
+        r#"{"inputSchema":{"type":"object","description":""},"outputSchema":{"type":"object"}}"#,
+    ] {
+        for extra in [0, 1] {
+            let source = template.replace(
+                "\"\"",
+                &format!(
+                    "\"{}\"",
+                    "x".repeat(MAX_SCHEMA_BYTES + extra - template.len())
+                ),
+            );
+            assert_eq!(source.len(), MAX_SCHEMA_BYTES + extra);
+            std::fs::write(&path, source).unwrap();
+            for mode in [SchemaMode::Compatible, SchemaMode::Exact] {
+                let budget = ByteBudget::new(8 << 20);
+                let result = load_expected_schema(&path, mode, &budget).await;
+                if extra == 0 {
+                    let result = result.unwrap();
+                    assert_eq!(
+                        serde_json::to_vec(&result.user_schema()).unwrap().len(),
+                        MAX_SCHEMA_BYTES
+                    );
+                    drop(result);
+                } else {
+                    let failure = result.unwrap_err().downcast::<Failure>().unwrap();
+                    assert_eq!(failure.code, 2);
+                    assert_eq!(failure.kind, "schema");
+                }
+                assert_eq!(budget.used(), 0);
+            }
+        }
+    }
+
+    let template = r#"{"type":"object","default":1e2,"description":""}"#;
+    let encoded_template = r#"{"type":"object","default":100.0,"description":""}"#;
+    let source = template.replace(
+        "\"\"",
+        &format!(
+            "\"{}\"",
+            "x".repeat(MAX_SCHEMA_BYTES + 1 - encoded_template.len())
+        ),
+    );
+    assert!(source.len() < MAX_SCHEMA_BYTES);
+    std::fs::write(&path, source).unwrap();
+    let budget = ByteBudget::new(8 << 20);
+    let failure = load_expected_schema(&path, SchemaMode::Compatible, &budget)
+        .await
+        .unwrap_err()
+        .downcast::<Failure>()
+        .unwrap();
+    assert_eq!(failure.code, 2);
+    assert_eq!(failure.kind, "schema");
     assert_eq!(budget.used(), 0);
 }
 
