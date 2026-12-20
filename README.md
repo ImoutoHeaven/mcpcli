@@ -299,6 +299,39 @@ cargo clippy --locked --all-targets -- -D warnings
 python3 scripts/ci/run-tests.py
 ~~~
 
+### Legacy platforms (Tier 3)
+
+Static Linux `x86_64-unknown-linux-musl` builds run on Linux 3.10+ / glibc 2.17 (tested on CentOS
+7.9 KVM with SELinux Enforcing and under `scripts/ci/seccomp-linux-3.10.json`). On Linux, `reqwest`
+and `rustls` use the system CA bundle (such as `/etc/pki/tls/certs/ca-bundle.crt` on CentOS 7) and
+honor `SSL_CERT_FILE`.
+
+For Windows 7 SP1 / 8 / 8.1 x64, build from source with the opt-in `legacy-windows` feature and
+[YY-Thunks](https://github.com/Chuyu-Team/YY-Thunks) `v1.2.3`:
+
+~~~powershell
+$env:MCPCLI_YY_THUNKS_OBJ = "C:\path\to\objs\x64\YY_Thunks_for_Win7.obj"
+cargo build --release --locked --features legacy-windows
+python scripts/ci/check-win7-imports.py target/release/mcpcli.exe "C:\path\to\Config\x64\6.1.7600.txt"
+~~~
+
+`legacy-windows` keeps release archives unchanged and adds fallbacks for missing Windows 7 kernel
+features: `open_relative` retries without `OBJ_DONT_REPARSE` on `STATUS_INVALID_PARAMETER` while
+keeping `FILE_OPEN_REPARSE_POINT` and post-open attribute checks; `windows_job::spawn_in_job` falls
+back to `ToolHelpFallback` with `windows_ancestry::verified` when nested Jobs are forbidden; and
+`spawn_daemon` retries without `CREATE_BREAKAWAY_FROM_JOB` on `ERROR_ACCESS_DENIED`, printing a
+stderr warning when `IsProcessInJob` confirms the child stayed in the parent Job.
+
+On Windows, TLS uses the OS root store via `rustls-platform-verifier` / CryptoAPI, so keep Windows
+Root CA certificates up to date; Windows CryptoAPI does not honor `SSL_CERT_FILE`.
+
+### Unprivileged contract
+
+Every CI platform runs `tests/unprivileged.rs` under a temporary standard user (`UID != 0` on Unix;
+non-elevated local user outside `Administrators` on Windows) via
+`scripts/ci/run-unix-unprivileged.sh` or `scripts/ci/run-windows-unprivileged.ps1`. The default
+`run-tests.py` sweep excludes `unprivileged` so it only runs inside the isolated launcher.
+
 [CI runs](https://github.com/ImoutoHeaven/mcpcli/actions/workflows/ci.yml) ·
 [Release runs](https://github.com/ImoutoHeaven/mcpcli/actions/workflows/release.yml) ·
 [Release guide](RELEASING.md)

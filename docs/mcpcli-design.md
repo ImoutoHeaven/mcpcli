@@ -1417,6 +1417,44 @@ tests via Task Scheduler outside the runner's Job object. Cleanup tests fail
 if process inspection errors occur. A separate job runs real `fastexec`,
 Playwright MCP, and Chromium over stdio and Streamable HTTP.
 
+Every platform also executes `tests/unprivileged.rs` as an ephemeral standard
+account via `scripts/ci/run-unix-unprivileged.sh` (using `su-exec` on Alpine)
+or `scripts/ci/run-windows-unprivileged.ps1`. Default `run-tests.py` runs
+exclude `unprivileged` so the target runs only inside its launcher, keeping
+the ignored-test gate intact.
+
+Tier 3 compatibility is verified by three additional jobs wired into `gate`:
+
+- `legacy-linux`: builds `x86_64-unknown-linux-musl`, runs `test-tier3-ci.py`,
+  runs targeted platform tests and binary smoke in Alpine under
+  `scripts/ci/seccomp-linux-3.10.json`, then runs the prebuilt Rust suite and
+  unprivileged contract inside a CentOS 7.9 KVM guest (kernel `3.10`, XFS,
+  SELinux Enforcing, glibc `2.17`). `cli_e2e.py` and `unittest discover` are
+  skipped on CentOS 7 because its stock Python is `3.6.8`.
+- `legacy-windows`: builds with `--features legacy-windows` and pinned
+  YY-Thunks `v1.2.3`, links `src/platform/win7_ole32_thunk.rs` into each MSVC
+  binary and test crate, and runs `scripts/ci/check-win7-imports.py` against
+  the release binary, debug binary, and every prebuilt test executable. Fork
+  PRs run the legacy suite on `windows-2022`.
+- `legacy-windows-win7`: pulls `win7-sp1-ci.qcow2` via HuggingFace OIDC,
+  verifies its SHA-256, bundles SHA-256-verified Python `3.8.10` embeddable
+  if needed, and runs the prebuilt legacy suite plus
+  `run-windows-unprivileged.ps1` inside Windows 7 SP1 x64 KVM.
+
+On `legacy-windows`, `open_relative` drops `OBJ_DONT_REPARSE` on
+`STATUS_INVALID_PARAMETER` while keeping `FILE_OPEN_REPARSE_POINT` and the
+post-open `FILE_ATTRIBUTE_REPARSE_POINT` check; `windows_job::spawn_in_job`
+falls back to `ToolHelpFallback` with pinned ancestry verification when
+nested Jobs are denied (grandchildren whose parent already exited cannot be
+guaranteed killed); and `spawn_daemon` retries without
+`CREATE_BREAKAWAY_FROM_JOB` on `ERROR_ACCESS_DENIED`, warning on stderr if
+`IsProcessInJob` confirms the child remained in the parent Job.
+
+CA discovery differs by OS: Linux honors `SSL_CERT_FILE` and checks the
+system CA bundle (such as `/etc/pki/tls/certs/ca-bundle.crt` on CentOS 7),
+while Windows uses CryptoAPI root stores (`rustls-platform-verifier`) and does
+not honor `SSL_CERT_FILE`.
+
 `release.yml` runs for `v*` tags and manual dispatches. Tagged releases must
 match `Cargo.toml` and refer to a commit on `main`. It builds seven archives
 with `LICENSE` and `NOTICE`, smoke-tests the extracted Linux binaries on
