@@ -338,6 +338,24 @@ class Tier3Tests(unittest.TestCase):
         self.assertIn("($sid -eq '') -or (($userSid -ne '') -and ($sid -ne $userSid))", cleanup)
         self.assertLess(cleanup.index("Remove-TestProfile $sid"), cleanup.index("'/delete'"))
 
+    def test_standard_account_launch_does_not_load_a_profile_on_modern_windows(self):
+        text = (CI / "run-windows-unprivileged.ps1").read_text(encoding="utf-8")
+        self.assertIn("$useScheduledTask = [Environment]::OSVersion.Version -lt [Version]'6.2'", text)
+        _, policy, launch = text.split("    if ($useScheduledTask) {")
+        self.assertIn("secedit /configure (grant)", policy.split("\n    }", 1)[0])
+        scheduled, direct = launch.split("\n    } else {", 1)
+        self.assertIn("schtasks /run", scheduled)
+        self.assertIn("$start.LoadUserProfile = $false", direct)
+        self.assertIn("$start.UseShellExecute = $false", direct)
+        self.assertIn("$start.EnvironmentVariables.Clear()", direct)
+        self.assertIn("$start.EnvironmentVariables['USERNAME'] = $userName", direct)
+        self.assertIn("$process.WaitForExit(300000)", direct)
+        self.assertIn("'/PID', $process.Id", direct)
+        self.assertIn("$process.Dispose()", direct)
+        self.assertIn("$secret.Dispose()", direct)
+        self.assertIn("exit /b %rc%", text)
+        self.assertIn("$launcherExit -ne $rc", direct)
+
     def test_windows_unprivileged_script_cleanup_checks(self):
         text = (CI / "run-windows-unprivileged.ps1").read_text(encoding="utf-8")
         self.assertIn("still exists after cleanup", text)
