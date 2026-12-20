@@ -75,7 +75,11 @@ try {
 } finally {
     schtasks /end /tn $taskName 2>&1 | Out-Null
     schtasks /delete /tn $taskName /f 2>&1 | Out-Null
+    $deleteCode = $LASTEXITCODE
     Write-NewLog
     if ($logReader) { $logReader.Dispose() }
     if (Test-Path $log) { Copy-Item $log (Join-Path $env:GITHUB_WORKSPACE 'ci-test.log') }
+    if ($deleteCode -ne 0 -or (Get-ScheduledTask | Where-Object { $_.TaskName -eq $taskName })) {
+        throw "test task $taskName was not deleted (exit $deleteCode)"
+    }
 }

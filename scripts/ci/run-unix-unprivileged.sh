@@ -215,12 +215,15 @@ fi
 ENV_ARGS=(
     env -i
     "HOME=$STAGE/home"
+    "XDG_RUNTIME_DIR=$STAGE/tmp"
     "TMPDIR=$STAGE/tmp"
     "PATH=$RUN_PATH"
     "USER=$USER_NAME"
     "LOGNAME=$USER_NAME"
     "${ENV_PREFIX}_UNPRIV_BIN=$STAGE/bin/target-bin"
     "${ENV_PREFIX}_UNPRIV_USER=$USER_NAME"
+    "${ENV_PREFIX}_UNPRIV_UID=$USER_UID"
+    "${ENV_PREFIX}_UNPRIV_PEER=$STAGE/peer.sock"
     "${ENV_PREFIX}_UNPRIV_WORK_DIR=$STAGE/work"
     "${ENV_PREFIX}_UNPRIV_FOREIGN_DIR=$STAGE/fixtures/foreign"
     "${ENV_PREFIX}_UNPRIV_FOREIGN_FILE=$STAGE/fixtures/foreign/secret.txt"
@@ -231,26 +234,38 @@ ENV_ARGS=(
     --nocapture
 )
 
+# Keep a root-owned listener open while the standard user checks the peer UID.
+with_peer() {
+    python3 - "$STAGE/peer.sock" "$@" <<'PY'
+import os, socket, subprocess, sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+    listener.bind(sys.argv[1])
+    listener.listen(1)
+    os.chmod(sys.argv[1], 0o666)
+    sys.exit(subprocess.call(sys.argv[2:], stdin=subprocess.DEVNULL))
+PY
+}
+
 OUT_LOG="$STAGE/unprivileged.log"
 cd "$STAGE/work"
 set +e
 if command -v su-exec >/dev/null 2>&1; then
-    su-exec "$USER_NAME" "${ENV_ARGS[@]}" 2>&1 | tee "$OUT_LOG"
-    TEST_RC="${PIPESTATUS[0]}"
+    with_peer su-exec "$USER_NAME" "${ENV_ARGS[@]}" 2>&1 | tee "$OUT_LOG"
+    TEST_RC=$?
 elif command -v runuser >/dev/null 2>&1; then
-    runuser -u "$USER_NAME" -- "${ENV_ARGS[@]}" 2>&1 | tee "$OUT_LOG"
-    TEST_RC="${PIPESTATUS[0]}"
+    with_peer runuser -u "$USER_NAME" -- "${ENV_ARGS[@]}" 2>&1 | tee "$OUT_LOG"
+    TEST_RC=$?
 elif [ "$OS_NAME" = "FreeBSD" ] && command -v su >/dev/null 2>&1; then
     CMD_STR=""
     for arg in "${ENV_ARGS[@]}"; do
         escaped="$(printf "%s" "$arg" | sed "s/'/'\\\\''/g")"
         CMD_STR="${CMD_STR} '${escaped}'"
     done
-    su -m "$USER_NAME" -c "$CMD_STR" 2>&1 | tee "$OUT_LOG"
-    TEST_RC="${PIPESTATUS[0]}"
+    with_peer su -m "$USER_NAME" -c "$CMD_STR" 2>&1 | tee "$OUT_LOG"
+    TEST_RC=$?
 elif command -v sudo >/dev/null 2>&1; then
-    sudo -n -u "$USER_NAME" -- "${ENV_ARGS[@]}" 2>&1 | tee "$OUT_LOG"
-    TEST_RC="${PIPESTATUS[0]}"
+    with_peer sudo -n -u "$USER_NAME" -- "${ENV_ARGS[@]}" 2>&1 | tee "$OUT_LOG"
+    TEST_RC=$?
 else
     echo "FAIL: no supported privilege-drop tool found (su-exec, runuser, su, sudo)" >&2
     exit 1
@@ -262,18 +277,32 @@ if [ -n "$LOG_ABS" ]; then
     cp "$OUT_LOG" "$LOG_ABS"
 fi
 
+for dir in foreign ro-dir sticky; do
+    case "$dir" in
+        foreign) expected=secret.txt ;;
+        ro-dir) expected=sentinel.txt ;;
+        sticky) expected="" ;;
+    esac
+    entries="$(cd "$STAGE/fixtures/$dir" && find . ! -name . -print)"
+    if [ "$entries" != "${expected:+./$expected}" ]; then
+        echo "FAIL: unexpected contents in $dir: $entries" >&2
+        exit 1
+    fi
+done
+printf 'foreign-sentinel\n' | cmp - "$STAGE/fixtures/foreign/secret.txt"
+printf 'readonly-sentinel\n' | cmp - "$STAGE/fixtures/ro-dir/sentinel.txt"
+
 if [ "$TEST_RC" -ne 0 ]; then
     echo "FAIL: unprivileged test process exited with code $TEST_RC" >&2
     exit 1
 fi
 
-SUMMARY_LINE="$(grep -E '^test result: ok\. [0-9]+ passed; 0 failed; 0 ignored;' "$OUT_LOG" | tail -n 1 || true)"
-if [ -z "$SUMMARY_LINE" ]; then
-    echo "FAIL: missing passing summary line with 0 failed and 0 ignored" >&2
-    exit 1
-fi
-PASSED_COUNT="$(printf '%s\n' "$SUMMARY_LINE" | sed -E 's/^test result: ok\. ([0-9]+) passed;.*/\1/')"
-if [ "$PASSED_COUNT" -lt "$MIN_PASSED" ]; then
-    echo "FAIL: expected at least $MIN_PASSED passed tests, got $PASSED_COUNT" >&2
+if ! awk -v min="$MIN_PASSED" '
+    /panicked at|test result: FAILED/ { bad = 1 }
+    /^test result:/ { summaries++ }
+    /^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;/ { passed = $4 }
+    END { exit (bad || summaries != 1 || !passed || passed + 0 < min + 0) }
+' "$OUT_LOG"; then
+    echo "FAIL: expected one clean test summary with at least $MIN_PASSED passed" >&2
     exit 1
 fi

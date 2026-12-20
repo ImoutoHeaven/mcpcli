@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from pathlib import Path, PureWindowsPath
+import runpy
 import shlex
 import shutil
 import socket
@@ -15,6 +16,8 @@ import tempfile
 import time
 import urllib.request
 import zipfile
+
+RUNNER = runpy.run_path(str(Path(__file__).with_name("run-tests.py")))
 
 REPO_NAME = "mcpcli"
 BIN_NAME = "mcpcli.exe"
@@ -127,9 +130,8 @@ def _build_guest_cmd(drive, win_ws):
         f'move /Y "{GUEST_LOGS_WIN}\\run.exit.tmp" "{GUEST_LOGS_WIN}\\run.exit" >nul & '
         f"exit /b 1)",
         f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{GUEST_PS1_WIN}"',
-        'set "ps_rc=%ERRORLEVEL%"',
         f'if not exist "{GUEST_LOGS_WIN}\\run.exit" (',
-        f'  >"{GUEST_LOGS_WIN}\\run.exit.tmp" echo %ps_rc%',
+        f'  >"{GUEST_LOGS_WIN}\\run.exit.tmp" echo 1',
         f'  move /Y "{GUEST_LOGS_WIN}\\run.exit.tmp" "{GUEST_LOGS_WIN}\\run.exit" >nul',
         ")",
     ]
@@ -137,27 +139,24 @@ def _build_guest_cmd(drive, win_ws):
 
 
 def _build_guest_ps1(manifest, win_ws):
+    paths = {item["rel_path"]: item["kind"] for item in manifest["executables"]}
+    if len(paths) != len(manifest["executables"]):
+        raise SystemExit("FAIL: duplicate executable in Win7 manifest")
+    RUNNER["require_full_suite"](paths)
     entries = []
     unpriv_exes = []
     for item in manifest["executables"]:
         rel = item["rel_path"]
-        kinds = item["kind"]
-        if isinstance(kinds, str):
-            kinds = [kinds]
         stem = Path(rel).stem
         exe_win = str(PureWindowsPath(win_ws) / PureWindowsPath(rel))
-        if stem.partition("-")[0] == UNPRIV_TEST_NAME:
+        if RUNNER["target_stem"](rel) == UNPRIV_TEST_NAME:
             unpriv_exes.append(exe_win)
             continue
-        has_unit = "$true" if ("bin" in kinds or "lib" in kinds) else "$false"
-        has_test = "$true" if "test" in kinds else "$false"
         entries.append(
             "    @{ "
             f"Stem = {_ps_quote(stem)}; "
             f"Rel = {_ps_quote(rel)}; "
             f"Exe = {_ps_quote(exe_win)}; "
-            f"HasUnit = {has_unit}; "
-            f"HasTest = {has_test} "
             "}"
         )
     if len(unpriv_exes) != 1:
@@ -211,7 +210,6 @@ if (-not (Test-Path -LiteralPath $logsDir)) {{
     New-Item -ItemType Directory -Path $logsDir -ErrorAction Stop | Out-Null
 }}
 Set-Location -LiteralPath $ws -ErrorAction Stop
-$ErrorActionPreference = 'Continue'
 [System.IO.File]::WriteAllText($mainLog, '', $utf8NoBom)
 [System.IO.File]::WriteAllText($progressLog, '', $utf8NoBom)
 
@@ -248,9 +246,20 @@ function Publish-Exit([int]$code) {{
     [System.IO.File]::Move($exitTmp, $exitFile)
 }}
 
+function Test-CleanSummary($lines, [int]$minimum) {{
+    $count = 0
+    foreach ($line in $lines) {{
+        if ($line -cmatch 'panicked at|test result: FAILED\\.') {{ return $false }}
+        if ($line -cmatch '^test result:') {{
+            $count++
+            if (-not ($line -cmatch '^test result: ok\\. ([1-9][0-9]*) passed; 0 failed; 0 ignored;')) {{ return $false }}
+            if ([int]$Matches[1] -lt $minimum) {{ return $false }}
+        }}
+    }}
+    return ($count -eq 1)
+}}
+
 $failed = 0
-$unitOk = $false
-$testOk = $false
 
 $executables = @(
 {entries_block}
@@ -264,7 +273,7 @@ try {{
         if ($pyCheckRc -ne 0) {{
             Write-LogLine ('FAIL: py37 preflight exited ' + $pyCheckRc)
             if (Test-Path -LiteralPath ($logsDir + '\\ci-py37.log')) {{
-                foreach ($line in @(Get-Content -LiteralPath ($logsDir + '\\ci-py37.log') -ErrorAction SilentlyContinue)) {{
+                foreach ($line in @(Get-Content -LiteralPath ($logsDir + '\\ci-py37.log') -ErrorAction Stop)) {{
                     Write-LogLine $line
                 }}
             }}
@@ -280,46 +289,19 @@ try {{
         if ($rc -eq 124) {{
             Write-LogLine ('TIMEOUT after 1200s (' + $stem + ')')
         }}
-        $content = @()
-        if (Test-Path -LiteralPath $logPath) {{
-            $content = @(Get-Content -LiteralPath $logPath -ErrorAction SilentlyContinue)
-            foreach ($line in $content) {{
-                [System.IO.File]::AppendAllText($mainLog, $line + "`r`n", $utf8NoBom)
-                if ($line -cmatch '^test result:') {{
-                    [System.IO.File]::AppendAllText($progressLog, $line + "`r`n", $utf8NoBom)
-                }}
-            }}
-        }}
-        if ($rc -ne 0) {{
-            $failed = 1
-            foreach ($line in $content) {{
+        $content = @(Get-Content -LiteralPath $logPath -ErrorAction Stop)
+        $valid = ($rc -eq 0) -and (Test-CleanSummary $content 1)
+        foreach ($line in $content) {{
+            [System.IO.File]::AppendAllText($mainLog, $line + "`r`n", $utf8NoBom)
+            if ((-not $valid) -or ($line -cmatch '^test result:')) {{
                 [System.IO.File]::AppendAllText($progressLog, $line + "`r`n", $utf8NoBom)
             }}
         }}
-        Write-LogLine ('exit ' + $rc + ' (' + $stem + ')')
-        $passedMatch = $false
-        $failedMatch = $false
-        foreach ($line in $content) {{
-            if ($line -cmatch '^test result: FAILED\\.') {{
-                $failedMatch = $true
-            }}
-            if ($line -cmatch '^test result: ok\\. [1-9][0-9]* passed; 0 failed;') {{
-                $passedMatch = $true
-            }}
-        }}
-        if ($failedMatch -or (-not $passedMatch)) {{
-            Write-LogLine ('FAIL: ' + $stem + ' did not report clean passing nonzero tests')
+        if (-not $valid) {{
+            Write-LogLine ('FAIL: invalid result for ' + $stem)
             $failed = 1
         }}
-        if ($passedMatch -and (-not $failedMatch)) {{
-            if ($item.HasUnit) {{ $unitOk = $true }}
-            if ($item.HasTest) {{ $testOk = $true }}
-        }}
-    }}
-
-    if ((-not $unitOk) -or (-not $testOk)) {{
-        Write-LogLine 'FAIL: prebuilt suite must pass nonzero unit and integration tests'
-        $failed = 1
+        Write-LogLine ('exit ' + $rc + ' (' + $stem + ')')
     }}
 
     Write-LogLine ('$ ' + $binRel + ' --version')
@@ -327,7 +309,7 @@ try {{
     $smokeRc = Invoke-WithTimeout -cmdArgs ('/d /s /c ""' + $binRel + '" --version > "' + $smokeLog + '" 2>&1"') -timeoutSec 60
     if ($smokeRc -ne 0) {{
         if (Test-Path -LiteralPath $smokeLog) {{
-            foreach ($line in @(Get-Content -LiteralPath $smokeLog -ErrorAction SilentlyContinue)) {{
+            foreach ($line in @(Get-Content -LiteralPath $smokeLog -ErrorAction Stop)) {{
                 Write-LogLine $line
             }}
         }}
@@ -342,47 +324,36 @@ try {{
     if ($unprivRc -eq 124) {{
         Write-LogLine 'TIMEOUT after 360s (win7-unprivileged)'
     }}
-    $unprivLogLines = @()
+    $unprivLines = @()
     if (Test-Path -LiteralPath $unprivLog) {{
-        $unprivLogLines = @(Get-Content -LiteralPath $unprivLog -ErrorAction SilentlyContinue)
-        foreach ($line in $unprivLogLines) {{
+        $unprivLines = @(Get-Content -LiteralPath $unprivLog -ErrorAction Stop)
+        foreach ($line in $unprivLines) {{
             Write-LogLine $line
         }}
     }}
-    $unprivRunnerLines = @()
+    $runnerLines = @()
     if (Test-Path -LiteralPath $unprivRunnerLog) {{
-        $unprivRunnerLines = @(Get-Content -LiteralPath $unprivRunnerLog -ErrorAction SilentlyContinue)
+        $runnerLines = @(Get-Content -LiteralPath $unprivRunnerLog -ErrorAction Stop)
     }}
-    $unprivRunnerPass = $false
-    foreach ($line in $unprivRunnerLines) {{
+    $runnerPassed = $false
+    foreach ($line in $runnerLines) {{
         if ($line -cmatch '^PASS: unprivileged Windows contract tests passed') {{
-            $unprivRunnerPass = $true
+            $runnerPassed = $true
             break
         }}
     }}
-    $unprivTestPass = $false
-    $unprivTestFailed = $false
-    foreach ($line in $unprivLogLines) {{
-        if ($line -cmatch '^test result: FAILED\\.') {{
-            $unprivTestFailed = $true
+    if (($unprivRc -ne 0) -or (-not $runnerPassed) -or (-not (Test-CleanSummary $unprivLines {UNPRIV_MIN_PASSED}))) {{
+        foreach ($line in $runnerLines) {{
+            if ($line -cnotmatch '^test result:') {{ Write-LogLine $line }}
         }}
-        if ($line -cmatch '^test result: ok\\. [1-9][0-9]* passed; 0 failed; 0 ignored;') {{
-            $unprivTestPass = $true
-        }}
-    }}
-    if (($unprivRc -ne 0) -or (-not $unprivRunnerPass) -or (-not $unprivTestPass) -or $unprivTestFailed) {{
-        foreach ($line in $unprivRunnerLines) {{
-            Write-LogLine $line
-        }}
-        Write-LogLine ('FAIL: Win7 unprivileged contract failed (exit ' + $unprivRc + ', runnerPass=' + $unprivRunnerPass + ', testPass=' + $unprivTestPass + ', testFailed=' + $unprivTestFailed + ')')
+        Write-LogLine ('FAIL: Win7 unprivileged contract failed (exit=' + $unprivRc + ' runnerPassed=' + $runnerPassed + ')')
         $failed = 1
     }}
 }} catch {{
     Write-LogLine ('ERROR: ' + $_.Exception.Message)
     $failed = 1
-}} finally {{
-    Publish-Exit $failed
 }}
+Publish-Exit $failed
 exit $failed
 """
 
@@ -399,7 +370,7 @@ def build_guest_script(manifest):
     ps1_script = _build_guest_ps1(manifest, win_ws)
 
     lines = [
-        "set -u",
+        "set -eu",
         f"rm -rf {GUEST_LOGS_POSIX}",
         f"mkdir -p {GUEST_LOGS_POSIX} || exit 1",
         f"mkdir -p {shlex.quote(stage_posix)} || exit 1",
@@ -412,13 +383,13 @@ def build_guest_script(manifest):
         "EOF_PS1",
         "cleanup_task() {",
         f"  MSYS_NO_PATHCONV=1 schtasks /end /tn {TASK_NAME} >/dev/null 2>&1 || true",
-        f"  MSYS_NO_PATHCONV=1 schtasks /delete /tn {TASK_NAME} /f >/dev/null 2>&1 || true",
+        f"  MSYS_NO_PATHCONV=1 schtasks /delete /tn {TASK_NAME} /f || exit 1",
         "}",
-        "trap cleanup_task EXIT",
         (
             f'MSYS_NO_PATHCONV=1 schtasks /create /tn {TASK_NAME} '
             f'/tr "{GUEST_CMD_WIN}" /sc once /st 00:00 /ru SYSTEM /f || exit 1'
         ),
+        "trap cleanup_task EXIT",
         f"MSYS_NO_PATHCONV=1 schtasks /run /tn {TASK_NAME} || exit 1",
         "seen=0",
         "stream_progress() {",
@@ -451,6 +422,35 @@ def build_guest_script(manifest):
         'exit "$rc"',
     ]
     return "\n".join(lines) + "\n"
+
+
+def audit_guest_logs(directory, manifest):
+    def read(name):
+        text = (directory / name).read_text(encoding="utf-8-sig", errors="replace")
+        if not text.strip() or "panicked at" in text or "test result: FAILED" in text:
+            raise SystemExit(f"FAIL: empty or failed Win7 log {name}")
+        return text
+
+    if read("run.exit").strip() != "0":
+        raise SystemExit("FAIL: Win7 scheduled task did not publish success")
+    for name in ("ci-test.log", "ci-progress.log", "ci-smoke.log", "ci-py37.log"):
+        read(name)
+    launcher = read("ci-unpriv-runner.log")
+    if not RUNNER["valid_test_log"](launcher, UNPRIV_MIN_PASSED) or not any(
+            line.startswith("PASS: unprivileged Windows contract tests passed") for line in launcher.splitlines()):
+        raise SystemExit("FAIL: missing Windows launcher success or test summary")
+    for item in manifest["executables"]:
+        rel = item["rel_path"]
+        unpriv = RUNNER["target_stem"](rel) == UNPRIV_TEST_NAME
+        log = "ci-unprivileged.log" if unpriv else f"ci-{Path(rel).stem}.log"
+        content = read(log)
+        if not RUNNER["valid_test_log"](content, UNPRIV_MIN_PASSED if unpriv else 1):
+            raise SystemExit(f"FAIL: invalid Win7 test summary in {log}")
+        if unpriv:
+            passed = {line for line in content.splitlines() if line.startswith("test ")
+                      and not line.startswith("test win7_ole32_thunk::") and line.endswith(" ... ok")}
+            if len(passed) < UNPRIV_MIN_PASSED:
+                raise SystemExit("FAIL: missing standard-account tests in Win7 log")
 
 
 def main():
@@ -494,29 +494,21 @@ def main():
                 )
                 guest_rc = res.returncode
             finally:
-                try:
-                    logs_res = subprocess.run(
-                        ["sshpass", "-p", PASS, "ssh", "-p", str(PORT), *SSH_OPTS,
-                         f"{USER}@127.0.0.1", "bash -s"],
-                        input=f"tar -cf - -C {GUEST_LOGS_POSIX} .\n".encode("utf-8"),
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        check=False,
-                        timeout=60,
-                    )
-                    if logs_res.returncode == 0 and logs_res.stdout:
-                        with tarfile.open(fileobj=io.BytesIO(logs_res.stdout), mode="r:") as tf:
-                            tf.extractall(".", filter="data")
-                    else:
-                        print(
-                            f"WARN: failed to retrieve ci-logs (exit {logs_res.returncode}): "
-                            f"{logs_res.stderr.decode('utf-8', errors='replace').strip()}",
-                            file=sys.stderr,
-                        )
-                except subprocess.TimeoutExpired:
-                    print("WARN: timed out retrieving ci-logs from Win7 guest after 60s", file=sys.stderr)
-                except tarfile.TarError as err:
-                    print(f"WARN: failed to extract ci-logs archive: {err}", file=sys.stderr)
+                logs_res = subprocess.run(
+                    ["sshpass", "-p", PASS, "ssh", "-p", str(PORT), *SSH_OPTS,
+                     f"{USER}@127.0.0.1", "bash -s"],
+                    input=f"tar -cf - -C {GUEST_LOGS_POSIX} .\n".encode("utf-8"),
+                    stdout=subprocess.PIPE,
+                    check=True,
+                    timeout=60,
+                )
+                logs = Path(tmp) / "retrieved"
+                logs.mkdir()
+                with tarfile.open(fileobj=io.BytesIO(logs_res.stdout), mode="r:") as tf:
+                    tf.extractall(logs, filter="data")
+                for path in logs.glob("ci-*.log"):
+                    shutil.copyfile(path, path.name)
+                audit_guest_logs(logs, manifest)
         if guest_rc != 0:
             raise SystemExit(f"FAIL: Win7 KVM suite exited {guest_rc}")
         print(f"PASS: {REPO_NAME} Win7 SP1 KVM suite and smoke completed")

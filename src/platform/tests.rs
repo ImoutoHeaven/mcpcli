@@ -2,6 +2,12 @@ use super::*;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(target_os = "linux")]
+#[test]
+fn https_client_uses_platform_roots() {
+    build_http_client("https://localhost/", false, |builder| builder).unwrap();
+}
+
 #[test]
 fn caps_input() {
     assert!(read_limited(&b"abcd"[..], 3).is_err());

@@ -25,37 +25,98 @@ def _load_module(filename, name):
     return module
 
 
+RUNNER = _load_module("run-tests.py", "run_tests")
+CLEAN = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
+
+
+def suite(suffix=""):
+    return {f"{name}-{number:04x}{suffix}": [kind]
+            for number, (kind, name) in enumerate(sorted(RUNNER.REQUIRED_TARGETS))}
+
+
+def win7_manifest():
+    return {
+        "workspace": r"D:\a\mcpcli\mcpcli",
+        "executables": [{"rel_path": f"target/debug/deps/{exe}", "kind": kind}
+                        for exe, kind in suite(".exe").items()],
+    }
+
+
 class Tier3Tests(unittest.TestCase):
+    def test_full_suite_requires_each_cargo_target(self):
+        expected = {path.stem for path in (CI.parents[1] / "tests").glob("*.rs")}
+        self.assertEqual(RUNNER.TEST_TARGETS, expected)
+        self.assertIn(("lib", "mcpcli"), RUNNER.REQUIRED_TARGETS)
+        self.assertIn(("bin", "mcpcli"), RUNNER.REQUIRED_TARGETS)
+        self.assertEqual(RUNNER.target_stem(r"C:\bin\my-test-abcdef.exe"), "my-test")
+        targets = suite()
+        RUNNER.require_full_suite(targets)
+        for missing in targets:
+            incomplete = {k: v for k, v in targets.items() if k != missing}
+            with self.subTest(missing=missing), self.assertRaises(SystemExit):
+                RUNNER.require_full_suite(incomplete)
+
+    def test_malformed_or_incomplete_cargo_output_fails(self):
+        finish = json.dumps({"reason": "build-finished", "success": True})
+        for lines in ([], ["not JSON", finish], [finish, finish], [finish, "{}"],
+                      [json.dumps({"reason": "build-finished", "success": False})]):
+            with self.subTest(lines=lines), self.assertRaises(SystemExit):
+                list(RUNNER.cargo_records(lines))
+
+    def test_each_binary_requires_one_clean_summary(self):
+        self.assertTrue(RUNNER.valid_test_log(CLEAN + "\r\n"))
+        for bad in ("", CLEAN + "\n" + CLEAN, "panicked at fixture\n" + CLEAN,
+                    "test foo ... ignored\n" + CLEAN,
+                    "test result: FAILED.\n" + CLEAN, CLEAN.replace("1 passed", "0 passed"),
+                    CLEAN.replace("0 ignored", "1 ignored"), CLEAN.replace("0 failed", "1 failed")):
+            with self.subTest(log=bad):
+                self.assertFalse(RUNNER.valid_test_log(bad))
+
     def test_prebuilt_runs_unit_and_integration_and_excludes_unprivileged(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp, "mcpcli")
-            root.mkdir(parents=True)
+            root = Path(tmp)
             artifacts = []
-            for kind, stem in (("lib", "mcpcli"), ("test", "protocol"), ("test", "unprivileged")):
-                exe = root / (stem + "-abc")
-                if stem == "unprivileged":
-                    exe.write_text("#!/bin/sh\necho 'should not run'\nexit 1\n")
+            for exe, kind in suite().items():
+                path = root / exe
+                if RUNNER.target_stem(exe) in {"unprivileged", "multimodal"}:
+                    path.write_text("#!/bin/sh\nexit 1\n")
                 else:
-                    exe.write_text("#!/bin/sh\necho 'test result: ok. 1 passed; 0 failed;'\n")
-                exe.chmod(0o755)
+                    path.write_text(f"#!/bin/sh\necho '{CLEAN}'\n")
+                path.chmod(0o755)
                 artifacts.append(json.dumps({
-                    "reason": "compiler-artifact",
-                    "target": {"kind": [kind]},
-                    "profile": {"test": True},
-                    "executable": str(exe),
+                    "reason": "compiler-artifact", "target": {"kind": kind},
+                    "profile": {"test": True}, "executable": str(path),
                 }))
             artifacts.append(json.dumps({"reason": "build-finished", "success": True}))
             manifest = root / "artifacts.jsonl"
             manifest.write_text("\n".join(artifacts) + "\n")
-            command = [sys.executable, str(CI / "run-tests.py"), "--prebuilt", str(manifest)]
+            command = [sys.executable, str(CI / "run-tests.py"), "--prebuilt", str(manifest),
+                       "--exclude-test", "multimodal"]
             res = subprocess.run(command, cwd=root, capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
-            # Fails when unit or integration tests pass zero tests
-            (root / "protocol-abc").write_text("#!/bin/sh\necho 'test result: ok. 0 passed; 0 failed;'\n")
+            for excluded in (("mcpcli",), ("dag_gate", "protocol", "skills_tasks")):
+                with self.subTest(excluded=excluded):
+                    args = [arg for name in excluded for arg in ("--exclude-test", name)]
+                    bad = subprocess.run(command + args, cwd=root, capture_output=True, text=True)
+                    self.assertNotEqual(bad.returncode, 0)
+                    self.assertIn("unit and integration tests", bad.stderr)
+
+            # One zero-count integration binary must fail even when another integration passes.
+            protocol = next(root.glob("protocol-*"))
+            protocol.write_text("#!/bin/sh\necho '" + CLEAN.replace("1 passed", "0 passed") + "'\n")
             bad = subprocess.run(command, cwd=root, capture_output=True, text=True)
             self.assertNotEqual(bad.returncode, 0)
-            self.assertIn("nonzero unit and integration tests", bad.stdout + bad.stderr)
+            self.assertIn("single clean test summary", bad.stderr)
+
+    def test_build_stdout_is_json_only_and_timeout_is_bounded(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            log = Path(tmp) / "ci-build.log"
+            command = [sys.executable, "-c", "import sys; print('diagnostic', file=sys.stderr); print('{}')"]
+            self.assertEqual(RUNNER.run(command, 10, log, None, capture=True).strip(), "{}")
+            command[-1] = "import time; time.sleep(30)"
+            with self.assertRaisesRegex(AssertionError, "exceeded"):
+                RUNNER.run(command, 0.1, log, None, capture=True)
 
     def test_run_tests_find_test(self):
         run_tests = CI / "run-tests.py"
@@ -133,6 +194,8 @@ class Tier3Tests(unittest.TestCase):
     def test_centos7_guest_env_validator_and_provision_syntax(self):
         runner = _load_module("run-centos7-kvm-suite.py", "run_centos7_kvm_suite")
         valid = {
+            "release": "CentOS Linux release 7.9.2009 (Core)",
+            "glibc": "glibc 2.17",
             "kernel": "3.10.0-1160.80.1.el7.x86_64",
             "selinux": "Enforcing",
             "df": "Filesystem Type 1K-blocks Used Available Use% Mounted on\n/dev/vda1 xfs 10474496 1 1 1% /",
@@ -142,6 +205,8 @@ class Tier3Tests(unittest.TestCase):
         self.assertEqual(runner.validate_guest_env(valid), [])
         self.assertTrue(runner.validate_guest_env(dict(valid, selinux="Permissive")))
         self.assertTrue(runner.validate_guest_env(dict(valid, kernel="6.8.0")))
+        self.assertTrue(runner.validate_guest_env(dict(valid, glibc="glibc 2.18")))
+        self.assertTrue(runner.validate_guest_env(dict(valid, release="CentOS Linux release 7.8.2003 (Core)")))
         script = runner.build_provision_script()
         res = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -171,14 +236,7 @@ class Tier3Tests(unittest.TestCase):
 
     def test_win7_guest_script_includes_unprivileged_and_py37(self):
         runner = _load_module("run-win7-kvm-suite.py", "run_win7_kvm_suite")
-        manifest = {
-            "workspace": r"D:\a\mcpcli\mcpcli",
-            "executables": [
-                {"rel_path": "target/debug/deps/mcpcli-1111.exe", "kind": ["lib"]},
-                {"rel_path": "target/debug/deps/protocol-2222.exe", "kind": ["test"]},
-                {"rel_path": "target/debug/deps/unprivileged-3333.exe", "kind": ["test"]},
-            ],
-        }
+        manifest = win7_manifest()
         script = runner.build_guest_script(manifest)
         self.assertIn("run-windows-unprivileged.ps1", script)
         self.assertIn("MCPCLI_TEST_WORKSPACE", script)
@@ -190,11 +248,13 @@ class Tier3Tests(unittest.TestCase):
         self.assertIn("import raw_semantics, http.server, socket;", script)
         self.assertNotIn("import raw_semantics, ssl, http.server;", script)
         self.assertIn(r"target\release\mcpcli.exe", script)
-        self.assertIn("unprivileged-3333.exe", script)
+        self.assertIn("unprivileged-", script)
+        self.assertNotIn("%ps_rc%", script)
+        self.assertIn("schtasks /delete /tn mcpcli-ci-win7 /f || exit 1", script)
         self.assertIn("$ErrorActionPreference = 'Stop'", script)
         self.assertIn("[System.IO.Directory]::SetAccessControl($ciTmp, $tmpAcl)", script)
         self.assertIn("^PASS: unprivileged Windows contract tests passed", script)
-        self.assertIn("^test result: FAILED\\.", script)
+        self.assertIn("panicked at|test result: FAILED\\.", script)
         self.assertIn("ci-smoke.log", script)
 
         with self.assertRaises(SystemExit):
@@ -202,6 +262,35 @@ class Tier3Tests(unittest.TestCase):
                 "workspace": r"D:\a\mcpcli\mcpcli",
                 "executables": [{"rel_path": "target/debug/deps/mcpcli-1111.exe", "kind": ["lib"]}],
             })
+
+    def test_win7_retrieved_logs_require_each_binary_and_contract(self):
+        runner = _load_module("run-win7-kvm-suite.py", "run_win7_kvm_suite")
+        manifest = win7_manifest()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "run.exit").write_text("0\n")
+            for name in ("ci-test.log", "ci-progress.log", "ci-smoke.log", "ci-py37.log"):
+                (root / name).write_text("ok\n")
+            for exe in suite(".exe"):
+                if RUNNER.target_stem(exe) != "unprivileged":
+                    (root / f"ci-{Path(exe).stem}.log").write_text(CLEAN)
+            contract = root / "ci-unprivileged.log"
+            good = "".join(f"test contract{i} ... ok\n" for i in range(4)) + CLEAN.replace("1 passed", "4 passed")
+            (root / "ci-unpriv-runner.log").write_text(good + "\nPASS: unprivileged Windows contract tests passed\n")
+            contract.write_text(good)
+            runner.audit_guest_logs(root, manifest)
+            contract.write_text(good.replace("contract0", "win7_ole32_thunk::test"))
+            with self.assertRaises(SystemExit):
+                runner.audit_guest_logs(root, manifest)
+            contract.write_text(good)
+            binary = next(root.glob("ci-protocol-*.log"))
+            for bad in ("", "panicked at fixture\n" + CLEAN, CLEAN.replace("1 passed", "0 passed")):
+                binary.write_text(bad)
+                with self.assertRaises(SystemExit):
+                    runner.audit_guest_logs(root, manifest)
+            binary.unlink()
+            with self.assertRaises(FileNotFoundError):
+                runner.audit_guest_logs(root, manifest)
 
     def test_unix_unprivileged_script_bash_syntax_and_cleanup(self):
         script = CI / "run-unix-unprivileged.sh"
@@ -218,7 +307,13 @@ class Tier3Tests(unittest.TestCase):
         self.assertIn("-EnvPrefix", text)
         self.assertIn("-MinPassed", text)
         self.assertNotIn("Set-Acl -LiteralPath", text)
-        self.assertNotIn("icacls.exe", text)
+        self.assertEqual(text.count("icacls.exe"), 1)
+        self.assertIn("icacls.exe' @($target, '/setowner'", text)
+        self.assertIn("Win32_UserProfile", text)
+        self.assertIn("Remove-CimInstance", text)
+        self.assertIn("Assert-Fixture $stickyDir", text)
+        self.assertIn("_UNPRIV_SID", text)
+        self.assertIn("panicked at", text)
         self.assertIn("Set-ExactDirAcl", text)
         self.assertIn("Set-ExactFileAcl", text)
         self.assertIn("-extraAllowSid 'S-1-5-32-545'", text)

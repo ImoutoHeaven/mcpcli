@@ -140,6 +140,12 @@ def wait_ssh_ready(proc, port, key_path, timeout=120):
 
 def validate_guest_env(probe):
     errors = []
+    release = probe.get("release", "").strip()
+    if not re.match(r"^CentOS Linux release 7\.9\.\d+\b", release):
+        errors.append(f"expected CentOS Linux 7.9, got {release!r}")
+    glibc = probe.get("glibc", "").strip()
+    if glibc != "glibc 2.17":
+        errors.append(f"expected glibc 2.17, got {glibc!r}")
     kernel = probe.get("kernel", "").strip()
     if not kernel.startswith("3.10.0-"):
         errors.append(f"expected kernel 3.10.0-*, got {kernel!r}")
@@ -164,6 +170,10 @@ def assert_guest_env(port, key_path):
     script = "\n".join([
         "set -u",
         'export PATH="$PATH:/usr/sbin:/sbin"',
+        "printf '===RELEASE===\\n'",
+        "cat /etc/centos-release",
+        "printf '===GLIBC===\\n'",
+        "getconf GNU_LIBC_VERSION",
         "printf '===KERNEL===\\n'",
         "uname -r",
         "printf '===SELINUX===\\n'",
@@ -195,6 +205,8 @@ def assert_guest_env(port, key_path):
         elif current is not None:
             sections[current].append(line)
     probe = {k: "\n".join(v) for k, v in sections.items()}
+    for name in ("release", "glibc", "kernel", "selinux", "df"):
+        print(f"{name}: {probe.get(name, '')}", flush=True)
     errors = validate_guest_env(probe)
     if errors:
         msg = "FAIL: guest environment check failed: " + "; ".join(errors)
@@ -524,14 +536,23 @@ def run_suite():
                 if unpriv_res.returncode != 0:
                     raise SystemExit(f"FAIL: CentOS 7 KVM unprivileged contract exited {unpriv_res.returncode}")
 
-                # Verify CentOS 7 CA bundle discovery and SSL_CERT_FILE override path exist.
-                ca_cmd = (
-                    f"cd {ws_q} && test -f /etc/pki/tls/certs/ca-bundle.crt && "
-                    f"SSL_CERT_FILE=/etc/pki/tls/certs/ca-bundle.crt {shlex.quote(BINARY.as_posix())} --version"
-                )
-                ca_res = subprocess.run(ssh_cmd(port, key_path, ca_cmd), timeout=60)
-                if ca_res.returncode != 0:
-                    raise SystemExit(f"FAIL: CentOS 7 CA bundle check exited {ca_res.returncode}")
+                with MANIFEST.open(encoding="utf-8") as fh:
+                    executables = _load_artifact_executables()(fh)
+                lib, = (exe for exe, kinds in executables.items() if "lib" in kinds)
+                bundle = "/etc/pki/tls/certs/ca-bundle.crt"
+                valid_log = runpy.run_path(str(Path(__file__).with_name("run-tests.py")))["valid_test_log"]
+                for env in ("", f"SSL_CERT_FILE={bundle} "):
+                    cmd = (
+                        f"cd {ws_q} && test -s {bundle} && unset SSL_CERT_FILE SSL_CERT_DIR && "
+                        f"{env}{shlex.quote(lib)} --nocapture --exact platform::tests::https_client_uses_platform_roots"
+                    )
+                    print(f"Checking TLS client with {env or 'system roots'}", flush=True)
+                    ca = subprocess.run(ssh_cmd(port, key_path, cmd), timeout=60,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        universal_newlines=True)
+                    print(ca.stdout, flush=True)
+                    if ca.returncode != 0 or not valid_log(ca.stdout):
+                        raise SystemExit("FAIL: CentOS 7 CA client initialization")
 
                 print(f"PASS: {REPO_NAME} CentOS 7.9 KVM suite and smoke completed")
             finally:

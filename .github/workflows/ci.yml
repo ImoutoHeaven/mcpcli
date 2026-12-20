@@ -385,10 +385,11 @@ jobs:
             alpine:3.23 sh -ec '
               apk add --no-cache bash python3 su-exec
               python3 - <<'\''PY'\''
-          import re, runpy, subprocess, sys
-          artifact_executables = runpy.run_path("scripts/ci/run-tests.py")["artifact_executables"]
+          import runpy, subprocess, sys
+          runner = runpy.run_path("scripts/ci/run-tests.py")
           with open("ci-legacy-linux-artifacts.json", encoding="utf-8") as fh:
-              found = artifact_executables(fh)
+              found = runner["artifact_executables"](fh)
+          runner["require_full_suite"](found)
           libs = [exe for exe, kind in found.items() if "lib" in kind]
           if len(libs) != 1:
               raise SystemExit(f"expected one lib test executable, got {libs}")
@@ -396,9 +397,8 @@ jobs:
           sys.stdout.write(proc.stdout)
           if proc.returncode != 0:
               raise SystemExit(proc.returncode)
-          match = re.search(r"test result: ok\. (\d+) passed;", proc.stdout)
-          if not match or int(match.group(1)) <= 0:
-              raise SystemExit("expected > 0 passed platform tests under seccomp-linux-3.10")
+          if not runner["valid_test_log"](proc.stdout):
+              raise SystemExit("expected a clean platform test summary under seccomp-linux-3.10")
           PY
               adduser -D smoke
               install -o smoke -g smoke -m 0755 target/x86_64-unknown-linux-musl/debug/mcpcli /home/smoke/mcpcli
@@ -499,9 +499,10 @@ jobs:
               shutil.copy2(src, dst)
               return rel.as_posix()
 
-          artifact_executables = runpy.run_path(str(ws / "scripts/ci/run-tests.py"))["artifact_executables"]
+          runner = runpy.run_path(str(ws / "scripts/ci/run-tests.py"))
           with open(ws / "ci-legacy-windows-artifacts.json", encoding="utf-8") as fh:
-              found = artifact_executables(fh)
+              found = runner["artifact_executables"](fh)
+          runner["require_full_suite"](found)
           executables = []
           for exe, kind in found.items():
               rc = subprocess.run([sys.executable, str(ws / "scripts/ci/check-win7-imports.py"), exe, cfg]).returncode

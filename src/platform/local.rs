@@ -368,6 +368,36 @@ impl ProcessIdentity {
     }
 }
 
+#[cfg(all(windows, test))]
+#[tokio::test]
+async fn named_pipe_requires_the_same_user_and_elevation() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+
+    let name =
+        std::ffi::OsString::from(format!(r"\\.\pipe\mcpcli-peer-test-{}", std::process::id()));
+    let mut listener = Listener::bind(&name).unwrap();
+    let client = connect(&name).await.unwrap();
+    let _server = listener.accept().await.unwrap();
+    let check = |identity: &ProcessIdentity| {
+        identity.verify_peer(client.as_raw_handle(), GetNamedPipeServerProcessId)
+    };
+    let mut expected = ProcessIdentity::current().unwrap();
+    check(&expected).unwrap();
+    expected.elevated = !expected.elevated;
+    let elevation = check(&expected).unwrap_err();
+    expected.elevated = !expected.elevated;
+    expected.sid.push_str("-1");
+    let account = check(&expected).unwrap_err();
+    for error in [elevation, account] {
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            error.to_string(),
+            "pipe peer has a different account or elevation"
+        );
+    }
+}
+
 #[cfg(windows)]
 fn token_user_sid(token: windows_sys::Win32::Foundation::HANDLE) -> io::Result<String> {
     use windows_sys::Win32::Foundation::{HLOCAL, LocalFree};

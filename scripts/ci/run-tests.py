@@ -22,36 +22,67 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
 from platform_support import test_temp_base
 
 
+TEST_TARGETS = {"dag_gate", "multimodal", "protocol", "skills_tasks", "unprivileged"}
+REQUIRED_TARGETS = {("lib", "mcpcli"), ("bin", "mcpcli")}
+REQUIRED_TARGETS.update(("test", name) for name in TEST_TARGETS)
+
+
 def stem_of(path):
     """`unprivileged-1a2b3c4d` from `.../deps/unprivileged-1a2b3c4d.exe`."""
-    name = os.path.basename(path)
+    name = os.path.basename(str(path).replace("\\", "/"))
     base, extension = os.path.splitext(name)
     return base if extension in (".exe", ".dylib", ".so") else name
 
 
 def target_stem(path):
-    return stem_of(path).partition("-")[0]
+    return re.sub(r"-[0-9a-f]+$", "", stem_of(path))
+
+
+def require_full_suite(executables):
+    targets = [(kind, target_stem(path)) for path, kinds in executables.items() for kind in kinds]
+    if (len(targets) != len(executables) or len(targets) != len(REQUIRED_TARGETS)
+            or set(targets) != REQUIRED_TARGETS):
+        raise SystemExit(f"FAIL: expected {sorted(REQUIRED_TARGETS)}, got {sorted(targets)}")
+
+
+def valid_test_log(content, minimum=1):
+    if "panicked at" in content or "test result: FAILED" in content or "... ignored" in content:
+        return False
+    summaries = [line for line in content.splitlines() if line.startswith("test result:")]
+    if len(summaries) != 1:
+        return False
+    match = re.match(r"^test result: ok\. ([0-9]+) passed; 0 failed; 0 ignored;", summaries[0])
+    return bool(match and int(match.group(1)) >= minimum)
+
+
+def cargo_records(lines):
+    complete = False
+    for number, line in enumerate(lines, 1):
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError as err:
+            raise SystemExit(f"FAIL: invalid Cargo JSON at line {number}: {err}")
+        if complete or not isinstance(message, dict) or not message.get("reason"):
+            raise SystemExit(f"FAIL: unexpected Cargo record at line {number}")
+        if message["reason"] == "build-finished":
+            if message.get("success") is not True:
+                raise SystemExit("FAIL: unsuccessful Cargo build")
+            complete = True
+        yield message
+    if not complete:
+        raise SystemExit("FAIL: missing successful Cargo build-finished message")
 
 
 def artifact_executables(lines):
     executables = {}
-    complete = False
-    for line in lines:
-        try:
-            message = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if message.get("reason") == "build-finished":
-            complete = message.get("success") is True
-        if (
-            message.get("reason") == "compiler-artifact"
-            and (message.get("profile") or {}).get("test") is True
-            and message.get("executable")
-        ):
-            kinds = message.get("target", {}).get("kind", [])
-            executables[message["executable"]] = kinds
-    if not complete:
-        raise SystemExit("FAIL: missing successful Cargo build-finished message")
+    for message in cargo_records(lines):
+        if (message["reason"] == "compiler-artifact"
+                and (message.get("profile") or {}).get("test") is True
+                and message.get("executable")):
+            exe = message["executable"]
+            if exe in executables:
+                raise SystemExit(f"FAIL: duplicate Cargo executable: {exe}")
+            executables[exe] = message["target"]["kind"]
     if not executables:
         raise SystemExit("FAIL: no test executable in Cargo compiler-artifact messages")
     return executables
@@ -99,7 +130,8 @@ def run(command, timeout, log, env, capture=False):
     print("$ " + subprocess.list2cmdline(command), flush=True)
     started = time.monotonic()
     with log.open("w", encoding="utf-8", errors="replace") as output, log.open("r", encoding="utf-8", errors="replace") as progress:
-        child = subprocess.Popen(command, env=env, stdout=output, stderr=subprocess.STDOUT,
+        child = subprocess.Popen(command, env=env, stdout=output,
+                                 stderr=None if capture else subprocess.STDOUT,
                                  start_new_session=os.name != "nt")
         try:
             while True:
@@ -118,12 +150,12 @@ def run(command, timeout, log, env, capture=False):
         except subprocess.TimeoutExpired:
             if os.name == "nt":
                 subprocess.run(["taskkill", "/F", "/T", "/PID", str(child.pid)],
-                               capture_output=True, timeout=30)
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
             else:
                 os.killpg(child.pid, signal.SIGKILL)
             child.wait(timeout=30)
             raise AssertionError(f"command exceeded {timeout}s: {command}")
-    text = log.read_text(encoding="utf-8", errors="replace")
+    text = log.read_text(encoding="utf-8", errors="strict" if capture else "replace")
     if capture and code:
         write_stdout(text)
     print(f"exit {code} after {time.monotonic() - started:.1f}s", flush=True)
@@ -145,7 +177,7 @@ def main():
     parser.add_argument("--note", action="append", default=[],
                         help="record a platform note in test output")
     parser.add_argument("--exclude-test", action="append", default=None,
-                        help="exclude test target stem (defaults to 'unprivileged')")
+                        help="exclude an additional test target besides 'unprivileged'")
     options = parser.parse_args()
 
     if options.find_test:
@@ -159,7 +191,7 @@ def main():
     if options.save_artifacts and options.prebuilt:
         parser.error("--save-artifacts cannot be used with --prebuilt")
 
-    excluded = set(options.exclude_test) if options.exclude_test is not None else {"unprivileged"}
+    excluded = {"unprivileged", *(options.exclude_test or [])}
 
     if options.assert_outside_job:
         outside_job()
@@ -177,38 +209,33 @@ def main():
     else:
         build_log = Path("ci-build-tests.log")
         cmd = ["cargo", "test", "--locked", "--all-targets", "--no-run",
-               "--message-format=json"]
-        print("$ " + subprocess.list2cmdline(cmd), flush=True)
-        started = time.monotonic()
-        build_proc = subprocess.run(cmd, env=env, stdout=subprocess.PIPE)
-        build_log.write_bytes(build_proc.stdout)
-        print(f"exit {build_proc.returncode} after {time.monotonic() - started:.1f}s", flush=True)
-        if build_proc.returncode != 0:
-            raise AssertionError(f"exit {build_proc.returncode}: {cmd}")
+               "--message-format=json-render-diagnostics"]
+        run(cmd, options.timeout, build_log, env, capture=True)
+        raw = build_log.read_bytes()
+        every = artifact_executables(raw.splitlines())
         if options.save_artifacts:
-            Path(options.save_artifacts).write_bytes(build_proc.stdout)
-        every = artifact_executables(build_proc.stdout.splitlines())
+            Path(options.save_artifacts).write_bytes(raw)
 
+    require_full_suite(every)
     chosen = [exe for exe in every if target_stem(exe) not in excluded]
     if not chosen:
         raise AssertionError("No test executables remain after exclusions")
+    if options.prebuilt:
+        kinds = {kind for exe in chosen for kind in every[exe]}
+        if kinds.isdisjoint({"lib", "bin"}) or "test" not in kinds:
+            raise AssertionError("prebuilt suite must run both unit and integration tests")
 
     failures = []
-    passed_kinds = set()
     for index, executable in enumerate(chosen):
         try:
             output = run([executable, "--nocapture"], options.timeout,
                          Path(f"ci-rust-{index}.log"), env)
-            if "... ignored" in output:
-                raise AssertionError("ignored tests must have an explicit CI gate, not a silent pass")
-            if re.search(r"^test result: ok\. [1-9][0-9]* passed;", output, re.MULTILINE):
-                passed_kinds.update(every[executable])
+            if not valid_test_log(output):
+                raise AssertionError(f"{executable}: missing a single clean test summary or panicked")
         except Exception as error:
             failures.append(str(error))
 
     if options.prebuilt:
-        if not ({"bin", "lib"} & passed_kinds) or "test" not in passed_kinds:
-            failures.append("prebuilt suite must pass nonzero unit and integration tests")
         if failures:
             raise AssertionError("\n".join(failures))
         print("PASS: prebuilt Rust unit/integration tests", flush=True)
@@ -219,14 +246,10 @@ def main():
             options.timeout, Path("ci-python-tests.log"), env)
     except Exception as error:
         failures.append(str(error))
-    release = run(["cargo", "build", "--release", "--locked", "--message-format=json"],
+    release = run(["cargo", "build", "--release", "--locked", "--message-format=json-render-diagnostics"],
                   options.timeout, Path("ci-build-release.log"), env, True)
     binaries = []
-    for line in release.splitlines():
-        try:
-            item = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+    for item in cargo_records(release.splitlines()):
         if (item.get("reason") == "compiler-artifact" and item.get("executable")
                 and item.get("target", {}).get("name") == "mcpcli"):
             binaries.append(Path(item["executable"]))

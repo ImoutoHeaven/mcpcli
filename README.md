@@ -327,10 +327,11 @@ Root CA certificates up to date; Windows CryptoAPI does not honor `SSL_CERT_FILE
 
 ### Unprivileged contract
 
-Every CI platform runs `tests/unprivileged.rs` under a temporary standard user (`UID != 0` on Unix;
-non-elevated local user outside `Administrators` on Windows) via
-`scripts/ci/run-unix-unprivileged.sh` or `scripts/ci/run-windows-unprivileged.ps1`. The default
+Linux, FreeBSD, macOS and Windows CI jobs run `tests/unprivileged.rs` with a temporary standard
+account. `scripts/ci/run-unix-unprivileged.sh` uses a nonzero UID. On Windows,
+`scripts/ci/run-windows-unprivileged.ps1` uses a non-elevated account outside `Administrators`. The default
 `run-tests.py` sweep excludes `unprivileged` so it only runs inside the isolated launcher.
+The Android emulator runs a separate runtime suite without creating a second user.
 
 [CI runs](https://github.com/ImoutoHeaven/mcpcli/actions/workflows/ci.yml) ·
 [Release runs](https://github.com/ImoutoHeaven/mcpcli/actions/workflows/release.yml) ·

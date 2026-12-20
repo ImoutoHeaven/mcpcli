@@ -60,7 +60,7 @@ layers `L0` to `L8` (`layer(src) > layer(dst)`), enforced by `tests/dag_gate.rs`
 
 | Layer | Modules | Constraints |
 | --- | --- | --- |
-| `L0` | `budget`, `discovery`, `platform` (`src/platform/mod.rs` + `local.rs`, `unix.rs`, `windows.rs`, `windows_job.rs`), `oauth_url` | Zero internal `crate::` dependencies; `unix.rs` and `windows.rs` depend on leaf `src/platform/local.rs` rather than `mod.rs` |
+| `L0` | `budget`, `discovery`, `platform` (`src/platform/mod.rs` + `local.rs`, `unix.rs`, `unix/freebsd_acl.rs`, `unix/macos_acl.rs`, `windows.rs`, `windows_ancestry.rs`, `windows_job.rs`, `win7_ole32_thunk.rs` in legacy library tests), `oauth_url` | Zero internal `crate::` dependencies. `unix.rs` and `windows.rs` use the leaf module `src/platform/local.rs`. |
 | `L1` | `schema`, `json`, `agents`, `skills` | `schema` has zero internal `crate::` dependencies (`L1 schema -> ∅`); `skills` depends only on `platform` |
 | `L2` | `config`, `ipc`, `events_exec` | `ipc` depends on `budget`, `json`, `schema` |
 | `L3` | `runtime` | Local IPC client exchange and dual-clock cancellation |
@@ -1417,11 +1417,12 @@ tests via Task Scheduler outside the runner's Job object. Cleanup tests fail
 if process inspection errors occur. A separate job runs real `fastexec`,
 Playwright MCP, and Chromium over stdio and Streamable HTTP.
 
-Every platform also executes `tests/unprivileged.rs` as an ephemeral standard
-account via `scripts/ci/run-unix-unprivileged.sh` (using `su-exec` on Alpine)
+The Linux, FreeBSD, macOS and Windows test jobs run `tests/unprivileged.rs`
+as an ephemeral standard account via `scripts/ci/run-unix-unprivileged.sh` (using `su-exec` on Alpine)
 or `scripts/ci/run-windows-unprivileged.ps1`. Default `run-tests.py` runs
 exclude `unprivileged` so the target runs only inside its launcher, keeping
-the ignored-test gate intact.
+the ignored-test gate intact. The Android emulator runs its own runtime suite
+without creating a second user.
 
 Tier 3 compatibility is verified by three additional jobs wired into `gate`:
 
@@ -1437,8 +1438,8 @@ Tier 3 compatibility is verified by three additional jobs wired into `gate`:
   the release binary, debug binary, and every prebuilt test executable. Fork
   PRs run the legacy suite on `windows-2022`.
 - `legacy-windows-win7`: pulls `win7-sp1-ci.qcow2` via HuggingFace OIDC,
-  verifies its SHA-256, bundles SHA-256-verified Python `3.8.10` embeddable
-  if needed, and runs the prebuilt legacy suite plus
+  verifies its SHA-256, bundles the pinned Python `3.7.9` embeddable
+  distribution for Windows 7 SP1 without KB2533623, and runs the prebuilt legacy suite plus
   `run-windows-unprivileged.ps1` inside Windows 7 SP1 x64 KVM.
 
 On `legacy-windows`, `open_relative` drops `OBJ_DONT_REPARSE` on
