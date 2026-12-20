@@ -1242,6 +1242,8 @@ done
     const ONESHOT_STDIN_HELPER: &str = "events_exec::tests::windows_oneshot_stdin_helper_entry";
     #[cfg(windows)]
     const ONESHOT_FAILURE_HELPER: &str = "events_exec::tests::windows_oneshot_failure_helper_entry";
+    #[cfg(windows)]
+    const STREAM_ACK_HELPER: &str = "events_exec::tests::windows_stream_ack_helper_entry";
 
     #[cfg(windows)]
     fn selected_helper(name: &str) -> bool {
@@ -1291,6 +1293,27 @@ done
         writeln!(stderr, "win fatal").unwrap();
         stderr.flush().unwrap();
         std::process::exit(7);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_stream_ack_helper_entry() {
+        if !selected_helper(STREAM_ACK_HELPER) {
+            return;
+        }
+        use std::io::BufRead;
+        let stdin = std::io::stdin();
+        let mut stdout = std::io::stdout().lock();
+        for line in stdin.lock().lines() {
+            let line = line.unwrap();
+            let ack = if line.contains("crlf") {
+                "{\"ok\":true}\r\n"
+            } else {
+                "{\"ok\":true}\n"
+            };
+            stdout.write_all(ack.as_bytes()).unwrap();
+            stdout.flush().unwrap();
+        }
     }
 
     #[cfg(windows)]
@@ -1507,18 +1530,12 @@ done
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_stream_handles_lf_and_crlf_acks_and_reuses_worker() {
-        let script = r#"
-while (($line = [Console]::In.ReadLine()) -ne $null) {
-  if ($line -like '*crlf*') {
-    [Console]::Out.Write('{"ok":true}' + "`r`n")
-  } else {
-    [Console]::Out.Write('{"ok":true}' + "`n")
-  }
-  [Console]::Out.Flush()
-}
-"#;
-        let mut exec =
-            CallbackExecutor::new(ps(script), ExecMode::Stream, Duration::from_secs(30)).unwrap();
+        let mut exec = CallbackExecutor::new(
+            native_callback_argv(STREAM_ACK_HELPER),
+            ExecMode::Stream,
+            Duration::from_secs(15),
+        )
+        .unwrap();
 
         exec.deliver(r#"{"n":1}"#).await.unwrap();
         let first_pid = exec.worker_pid().expect("worker running");

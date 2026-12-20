@@ -20,6 +20,7 @@ except ImportError:  # Python 3.6 (CentOS 7)
     class ThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
         daemon_threads = True
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import raw_semantics
 
 parser = argparse.ArgumentParser()

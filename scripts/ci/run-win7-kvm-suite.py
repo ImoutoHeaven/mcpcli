@@ -191,7 +191,7 @@ $propNone = [System.Security.AccessControl.PropagationFlags]::None
 $allowType = [System.Security.AccessControl.AccessControlType]::Allow
 $tmpAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')), 'FullControl', $inheritAll, $propNone, $allowType)))
 $tmpAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')), 'FullControl', $inheritAll, $propNone, $allowType)))
-[System.IO.Directory]::SetAccessControl($ciTmp, $tmpAcl)
+Set-Acl -LiteralPath $ciTmp -AclObject $tmpAcl
 $env:TEMP = $ciTmp
 $env:TMP = $ciTmp
 
