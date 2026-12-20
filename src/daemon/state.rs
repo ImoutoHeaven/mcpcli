@@ -221,6 +221,35 @@ pub(super) struct ExecuteDeadlines {
     pub(super) call_hard: Option<Instant>,
 }
 
+pub(super) struct EventSession {
+    pub(super) client: McpEventsClient,
+    pub(super) cancel: CancellationToken,
+    server_state: Arc<Mutex<ServerState>>,
+    conn_id: u64,
+}
+
+impl EventSession {
+    pub(super) fn mark_lost_if_closed(&self) -> bool {
+        if !self.client.is_closed() {
+            return false;
+        }
+        // A long call can own this lock. Wake this connection's streams immediately.
+        // The next request also checks is_closed if we cannot update the state now.
+        self.cancel.cancel();
+        if let Ok(mut state) = self.server_state.try_lock()
+            && state.conn_id == self.conn_id
+            && !state.lost
+            && state
+                .connection
+                .as_ref()
+                .is_some_and(McpConnection::is_closed)
+        {
+            state.mark_lost();
+        }
+        true
+    }
+}
+
 pub(super) struct App {
     pub(super) paths: Paths,
     pub(super) state: State,
@@ -316,15 +345,13 @@ impl App {
         reg: &Registry,
         server: &str,
         deadline: Instant,
-    ) -> std::result::Result<(McpEventsClient, CancellationToken, Arc<Mutex<ServerState>>), Failure>
-    {
+    ) -> std::result::Result<EventSession, Failure> {
         let entry = reg.servers.get(server).ok_or_else(|| {
             Failure::new(2, "unknown_server", format!("unknown server {server:?}"))
         })?;
-        let server_state = entry.state.clone();
         let queued_timeout =
             || Failure::new(5, "timeout", "request deadline exceeded while queued");
-        let mut state = timeout_at(deadline, server_state.lock())
+        let mut state = timeout_at(deadline, entry.state.lock())
             .await
             .map_err(|_| queued_timeout())?;
         state.evict_expired_tool_cache();
@@ -367,20 +394,12 @@ impl App {
             .as_ref()
             .expect("connection was established")
             .events_client();
-        let cancel = state.streams_cancel.child_token();
-        drop(state);
-        Ok((client, cancel, server_state))
-    }
-
-    pub(super) async fn mark_server_lost_if_closed(server_state: &Arc<Mutex<ServerState>>) {
-        let mut state = server_state.lock().await;
-        if state
-            .connection
-            .as_ref()
-            .is_some_and(McpConnection::is_closed)
-        {
-            state.mark_lost();
-        }
+        Ok(EventSession {
+            client,
+            cancel: state.streams_cancel.clone(),
+            server_state: entry.state.clone(),
+            conn_id: state.conn_id,
+        })
     }
 
     pub(super) async fn reload_prepare(

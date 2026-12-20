@@ -429,13 +429,17 @@ try {
         }
     }
     if ($userCreated) {
-        $accountFilter = "LocalAccount=True AND Name='$userName' AND SID='$userSid'"
+        # Translate can fail after net user /add. Recover the SID from the local account.
+        $accountFilter = "LocalAccount=True AND Name='$userName'"
         Invoke-Cleanup {
             $accounts = @(Get-LocalRecords 'Win32_UserAccount' $accountFilter)
-            if (($userSid -eq '') -or ($accounts.Count -ne 1) -or ($accounts[0].SID -ne $userSid)) {
-                throw "FAIL: unexpected local account for $userName"
+            if ($accounts.Count -ne 1) {
+                throw "FAIL: expected one local account for $userName"
             }
-            $sid = $accounts[0].SID
+            $sid = [string]$accounts[0].SID
+            if (($sid -eq '') -or (($userSid -ne '') -and ($sid -ne $userSid))) {
+                throw "FAIL: unexpected SID for $userName"
+            }
             Invoke-Cleanup { Remove-TestProfile $sid }
             Invoke-Checked 'net.exe' @('user', $userName, '/delete') "delete $userName"
             $remaining = @(Get-LocalRecords 'Win32_UserAccount' "LocalAccount=True AND (Name='$userName' OR SID='$sid')")

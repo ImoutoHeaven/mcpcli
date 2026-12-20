@@ -300,6 +300,16 @@ class Tier3Tests(unittest.TestCase):
         self.assertIn("still exists after cleanup", text)
         self.assertIn("MIN_PASSED", text)
 
+    def test_cleanup_can_recover_sid_after_account_translation_fails(self):
+        text = (CI / "run-windows-unprivileged.ps1").read_text(encoding="utf-8")
+        self.assertLess(text.index("$userCreated = $true"), text.index("$ntAccount.Translate"))
+        cleanup = text[text.rindex("    if ($userCreated) {"):]
+        self.assertIn("$accountFilter = \"LocalAccount=True AND Name='$userName'\"", cleanup)
+        self.assertIn("$accounts.Count -ne 1", cleanup)
+        self.assertIn("$sid = [string]$accounts[0].SID", cleanup)
+        self.assertIn("($sid -eq '') -or (($userSid -ne '') -and ($sid -ne $userSid))", cleanup)
+        self.assertLess(cleanup.index("Remove-TestProfile $sid"), cleanup.index("'/delete'"))
+
     def test_windows_unprivileged_script_cleanup_checks(self):
         text = (CI / "run-windows-unprivileged.ps1").read_text(encoding="utf-8")
         self.assertIn("still exists after cleanup", text)

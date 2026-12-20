@@ -1261,6 +1261,7 @@ def oauth_cli_login_refresh_diagnostics_and_logout(f):
     }
     lock = threading.Lock()
     slow_call_started = threading.Event()
+    slow_call_finished = threading.Event()
 
     class OAuthMcpServer(ThreadingHTTPServer):
         def server_bind(self):
@@ -1474,7 +1475,9 @@ def oauth_cli_login_refresh_diagnostics_and_logout(f):
                     tname = req["params"]["name"]
                     if tname == "slow_ping":
                         slow_call_started.set()
-                        time.sleep(3)
+                        slow_call_finished.wait(10)
+                        self.close_connection = True
+                        return
                     if tname == "admin_op" and "mcp:admin" not in token_scopes:
                         self.send_json(403, {"error": "insufficient_scope"}, headers={
                             "WWW-Authenticate": f'Bearer resource_metadata="{prm_url}", scope="mcp:read mcp:admin", error="insufficient_scope", error_description="admin scope required"',
@@ -1631,9 +1634,11 @@ def oauth_cli_login_refresh_diagnostics_and_logout(f):
         assert slow_call.returncode == 4 and not slow_out, slow_err
         slow_diag = error_value(subprocess.CompletedProcess([], 4, slow_out, slow_err))
         assert slow_diag["kind"] == "cancelled" and slow_diag["outcome_unknown"] is True
+        slow_call_finished.set()
         f.value("reset", "--force", "oauth_srv")
         assert f.fail("tools", "oauth_srv", code=4)["kind"] == "auth_required"
     finally:
+        slow_call_finished.set()
         srv.shutdown()
         srv.server_close()
 

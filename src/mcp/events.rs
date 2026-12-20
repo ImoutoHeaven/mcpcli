@@ -79,11 +79,12 @@ struct SubscriptionSlot {
     sender: Option<mpsc::Sender<Leased<EventNotification>>>,
     pending_receiver: Option<mpsc::Receiver<Leased<EventNotification>>>,
     request_handle: Option<SharedRequestHandle>,
-    terminated: bool,
+    cancel_on_attach: bool,
 }
 
 impl SubscriptionSlot {
     fn complete(&mut self) {
+        self.cancel_on_attach = false;
         self.sender.take();
         if let Some(handle) = self.request_handle.take() {
             handle.lock().unwrap_or_else(|p| p.into_inner()).take();
@@ -127,7 +128,7 @@ impl EventRouter {
                 sender: Some(sender),
                 pending_receiver: Some(receiver),
                 request_handle: None,
-                terminated: false,
+                cancel_on_attach: false,
             }
         });
     }
@@ -149,7 +150,7 @@ impl EventRouter {
                 sender: Some(sender),
                 pending_receiver: None,
                 request_handle: None,
-                terminated: false,
+                cancel_on_attach: false,
             },
         );
         receiver
@@ -159,11 +160,11 @@ impl EventRouter {
         let cancel_now = {
             let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(slot) = slots.get_mut(id) {
-                if slot.sender.is_none() {
+                if slot.cancel_on_attach {
+                    true
+                } else if slot.sender.is_none() {
                     handle.lock().unwrap_or_else(|p| p.into_inner()).take();
                     false
-                } else if slot.terminated {
-                    true
                 } else {
                     slot.request_handle = Some(handle.clone());
                     false
@@ -249,7 +250,7 @@ impl EventRouter {
             },
             lease,
         );
-        let (sender, handle_to_cancel) = {
+        let (permit, handle_to_cancel) = {
             let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
             let Some(slot) = slots.get_mut(&subscription_id) else {
                 return;
@@ -257,18 +258,21 @@ impl EventRouter {
             let Some(sender) = slot.sender.clone() else {
                 return;
             };
-            let handle = if is_terminated {
-                slot.terminated = true;
+            let permit = sender.try_reserve_owned().ok();
+            if permit.is_none() {
+                // Preserve queued frames for a late receiver, then signal EOF at the gap.
+                slot.sender.take();
+            }
+            let handle = if permit.is_none() || is_terminated {
+                slot.cancel_on_attach = true;
                 slot.request_handle.take()
             } else {
                 None
             };
-            (sender, handle)
+            (permit, handle)
         };
-        if let Err(error) = sender.try_send(leased) {
-            drop(error);
-            // Close the subscription so slow or dropped consumers reconnect from cursor.
-            self.unregister(&subscription_id);
+        if let Some(permit) = permit {
+            permit.send(leased);
         }
         if let Some(handle) = handle_to_cancel {
             spawn_cancel_handle(handle, Some("stream terminated".into()));
@@ -454,7 +458,12 @@ where
 
     async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
         loop {
-            let Some(message) = self.inner.receive().await else {
+            let received = tokio::select! {
+                biased;
+                () = self.termination.cancelled() => None,
+                message = self.inner.receive() => message,
+            };
+            let Some(message) = received else {
                 self.termination.mark_closed();
                 self.router.complete_all();
                 return None;
@@ -1347,6 +1356,141 @@ mod tests {
             }
             assert!(observer.woke.load(Ordering::Acquire));
             assert!(waiting.await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn event_budget_exhaustion_wakes_subscribers_and_stops_receiving() {
+        let budget = ByteBudget::new(4096);
+        let router = EventRouter::new(budget.clone());
+        let termination = Arc::new(TransportTermination::default());
+        let mut active = router.take_receiver(&RequestId::Number(1));
+        let mut idle = router.take_receiver(&RequestId::Number(2));
+        let event = |id: &str| {
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/events/event",
+                "params": {
+                    "eventId": id,
+                    "name": "task.exited",
+                    "data": {"ok": true},
+                    "_meta": { "io.modelcontextprotocol/subscriptionId": 1 }
+                }
+            }))
+            .unwrap()
+        };
+        let next =
+            serde_json::from_value(json!({"jsonrpc": "2.0", "id": 3, "result": {}})).unwrap();
+        let mock = MockTransport {
+            sent: Arc::default(),
+            incoming: VecDeque::from([event("one"), event("two"), next]),
+        };
+        let mut transport = EventNotificationTransport::new(mock, router, termination.clone());
+        // Leave room for just one queued notification.
+        let reserved = budget.try_acquire(budget.limit() - 160).unwrap();
+        let (waiting, received) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(biased; idle.recv(), transport.receive())
+        })
+        .await
+        .unwrap();
+        assert!(waiting.is_none());
+        assert!(received.is_none());
+        assert_eq!(transport.inner.incoming.len(), 1);
+        assert!(termination.is_terminated());
+        assert!(
+            termination
+                .failure(false)
+                .to_string()
+                .contains("active memory limit")
+        );
+        drop(reserved);
+        assert!(budget.used() > 0);
+        let queued = active.recv().await.unwrap();
+        assert_eq!(queued.params.as_ref().unwrap()["eventId"], "one");
+        drop(queued);
+        assert!(active.recv().await.is_none());
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn early_replay_overflow_preserves_active_and_cancels_only_unfinished_requests() {
+        use tokio::io::AsyncBufReadExt;
+
+        for completed in [false, true] {
+            let budget = ByteBudget::new(4096);
+            let router = EventRouter::with_limits(budget.clone(), 512, 1);
+            let termination = Arc::new(TransportTermination::default());
+            let ingress = Ingress::default();
+            let (client, server) = tokio::io::duplex(4096);
+            let mut sent = tokio::io::BufReader::new(server).lines();
+            let (read, write) = tokio::io::split(client);
+            let inner = super::super::stdio::ChildTransport::from_parts(
+                read,
+                write,
+                ingress.clone(),
+                termination.clone(),
+                4096,
+                budget.clone(),
+            );
+            let mut service = rmcp::service::serve_directly(
+                (),
+                EventNotificationTransport::new(inner, router.clone(), termination.clone()),
+                None,
+            );
+            let request = serde_json::from_value(json!({
+                "method": "events/stream", "params": {"name": "task.exited"}
+            }))
+            .unwrap();
+            let handle = service
+                .peer()
+                .send_request_with_option(request, Default::default())
+                .await
+                .unwrap();
+            let id = handle.id.clone();
+            let request = sent.next_line().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&request).unwrap()["method"],
+                "events/stream"
+            );
+            let route = |method: &str, cursor: &str| {
+                router.route(serde_json::from_value(json!({
+                    "method": format!("notifications/events/{method}"),
+                    "params": {"cursor":cursor,"_meta":{"io.modelcontextprotocol/subscriptionId":id}}
+                })).unwrap(), &termination);
+            };
+            route("active", "c:1");
+            route("event", "c:2");
+            if completed {
+                router.complete(&id);
+            }
+            let mut receiver = router.take_receiver(&id);
+            let active = receiver
+                .try_recv()
+                .expect("early active was discarded on overflow");
+            assert_eq!(active.method, "notifications/events/active");
+            drop(active);
+            route("event", "c:3");
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(mpsc::error::TryRecvError::Disconnected)
+            ));
+            assert_eq!(budget.used(), 0);
+            let stream = EventStreamHandle::new(handle, router.clone(), ingress);
+            if !completed {
+                let line = tokio::time::timeout(Duration::from_secs(1), sent.next_line())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let cancelled: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(cancelled["method"], "notifications/cancelled");
+                assert_eq!(cancelled["params"]["requestId"], json!(id));
+            }
+            assert!(stream.is_cancelled().await);
+            drop(stream);
+            assert!(router.slots.lock().unwrap().is_empty());
+            service.close().await.unwrap();
+            assert!(sent.next_line().await.unwrap().is_none());
         }
     }
 

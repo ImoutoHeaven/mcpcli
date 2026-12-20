@@ -542,8 +542,7 @@ impl App {
                     .await;
             }
             Operation::EventsList { server } => {
-                let (client, _, server_state) =
-                    self.ensure_events_client(reg, server, deadline).await?;
+                let session = self.ensure_events_client(reg, server, deadline).await?;
                 let work = self
                     .work
                     .acquire()
@@ -557,11 +556,9 @@ impl App {
                         "request deadline exceeded before dispatch",
                     ));
                 }
-                let result = client.list_events(budget).await;
+                let result = session.client.list_events(budget).await;
                 drop(work);
-                if client.is_closed() {
-                    App::mark_server_lost_if_closed(&server_state).await;
-                }
+                session.mark_lost_if_closed();
                 let events = result.map_err(|e| mcp_error_for_server(e, false, Some(server)))?;
                 let (events, lease) = events.into_parts();
                 let mut value = serde_json::Map::new();
@@ -576,8 +573,7 @@ impl App {
                 max_age_ms,
                 max_events,
             } => {
-                let (client, _, server_state) =
-                    self.ensure_events_client(reg, server, deadline).await?;
+                let session = self.ensure_events_client(reg, server, deadline).await?;
                 let work = self
                     .work
                     .acquire()
@@ -599,11 +595,9 @@ impl App {
                     max_age_ms: *max_age_ms,
                     max_events: *max_events,
                 };
-                let result = client.poll_events(params, budget).await;
+                let result = session.client.poll_events(params, budget).await;
                 drop(work);
-                if client.is_closed() {
-                    App::mark_server_lost_if_closed(&server_state).await;
-                }
+                session.mark_lost_if_closed();
                 let polled = result.map_err(|e| mcp_error_for_server(e, false, Some(server)))?;
                 let (value, lease) = polled.into_parts();
                 return Ok((value, lease, None));

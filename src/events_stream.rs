@@ -823,7 +823,7 @@ async fn run_poll_loop<T: EventTransport>(
             name: config.event.clone(),
             arguments: config.arguments.clone(),
             cursor: current_cursor.clone(),
-            max_age_ms: current_cursor.as_ref().and(initial_max_age),
+            max_age_ms: initial_max_age,
             max_events: config.once.then_some(1),
         };
         let params = Leased::new(params, params_lease);
@@ -938,7 +938,7 @@ async fn run_push_loop<T: EventTransport>(
             name: config.event.clone(),
             arguments: config.arguments.clone(),
             cursor: current_cursor.clone(),
-            max_age_ms: current_cursor.as_ref().and(initial_max_age),
+            max_age_ms: initial_max_age,
             heartbeat_ms: config.heartbeat_ms,
         };
         let params = Leased::new(params, params_lease);
@@ -1230,9 +1230,9 @@ mod tests {
     struct MockTransport {
         listed: Vec<Value>,
         polls: VecDeque<Value>,
-        poll_cursors: Vec<Option<String>>,
+        poll_cursors: Vec<(Option<String>, Option<u64>)>,
         streams: VecDeque<VecDeque<MockStep>>,
-        stream_cursors: Vec<Option<String>>,
+        stream_cursors: Vec<(Option<String>, Option<u64>)>,
         budget: std::sync::Arc<ByteBudget>,
     }
 
@@ -1252,7 +1252,7 @@ mod tests {
             _budget: Duration,
         ) -> BoxFuture<'_, Result<Leased<Value>>> {
             let (params, _params_lease) = params.into_parts();
-            self.poll_cursors.push(params.cursor);
+            self.poll_cursors.push((params.cursor, params.max_age_ms));
             let next = self
                 .polls
                 .pop_front()
@@ -1270,7 +1270,7 @@ mod tests {
             _budget: Duration,
         ) -> BoxFuture<'_, Result<Box<dyn EventStreamChannel>>> {
             let (params, _params_lease) = params.into_parts();
-            self.stream_cursors.push(params.cursor);
+            self.stream_cursors.push((params.cursor, params.max_age_ms));
             let steps = self.streams.pop_front().unwrap_or_default();
             let budget = self.budget.clone();
             Box::pin(async move {
@@ -1570,7 +1570,7 @@ mod tests {
                 assert!(transport.poll_cursors.is_empty());
             } else {
                 result.unwrap();
-                assert_eq!(transport.poll_cursors, [None]);
+                assert_eq!(transport.poll_cursors, [(None, None)]);
             }
         }
     }
@@ -1604,6 +1604,7 @@ mod tests {
         };
         let mut cfg = base_config(Some(store.clone()));
         cfg.once = true;
+        cfg.max_age_ms = Some(60000);
         let mut out = Vec::new();
         run_stream(
             &mut transport,
@@ -1615,7 +1616,10 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(transport.poll_cursors, vec![None, Some("b:1".into())]);
+        assert_eq!(
+            transport.poll_cursors,
+            [(None, Some(60000)), (Some("b:1".into()), None)]
+        );
         assert_eq!(store.read().unwrap().as_deref(), Some("b:2"));
         let rendered = String::from_utf8(out).unwrap();
         let line: Value = serde_json::from_str(rendered.trim()).unwrap();
@@ -1674,6 +1678,7 @@ mod tests {
 
         let mut cfg = base_config(Some(store.clone()));
         cfg.once = true;
+        cfg.max_age_ms = Some(60000);
         let mut out = Vec::new();
         run_stream(
             &mut transport,
@@ -1685,7 +1690,10 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(transport.stream_cursors, vec![None, Some("b:11".into())]);
+        assert_eq!(
+            transport.stream_cursors,
+            [(None, Some(60000)), (Some("b:11".into()), None)]
+        );
         assert_eq!(store.read().unwrap().as_deref(), Some("b:16"));
         let line: Value = serde_json::from_str(std::str::from_utf8(&out).unwrap().trim()).unwrap();
         assert_eq!(line["eventId"], "e16");
@@ -2266,7 +2274,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(poll_transport.poll_cursors, vec![None]);
+        assert_eq!(poll_transport.poll_cursors, [(None, None)]);
         assert!(poll_transport.stream_cursors.is_empty());
 
         let mut push_transport = MockTransport {
@@ -2298,7 +2306,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(push_transport.stream_cursors, vec![None]);
+        assert_eq!(push_transport.stream_cursors, [(None, None)]);
         assert!(push_transport.poll_cursors.is_empty());
 
         assert_eq!(

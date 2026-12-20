@@ -454,13 +454,13 @@ async fn daemon_ipc_v4_forwards_events_list_poll_and_stream_without_blocking_ser
     let _ = daemon_task.await;
     server_task.abort();
 }
-#[tokio::test]
-async fn daemon_stream_eof_and_preclosed_requests_preserve_stderr() {
-    let base = crate::platform::test_tempdir().unwrap();
-    let base_path = base.path().canonicalize().unwrap();
-    let stop = base_path.join("stop");
-    let log = base_path.join("requests");
-    let config_path = base_path.join("mcpcli.json");
+
+fn events_exit_fixture(
+    base: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let stop = base.join("stop");
+    let log = base.join("requests");
+    let config_path = base.join("mcpcli.json");
     let python = std::env::var("MCPCLI_TEST_PYTHON")
         .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
     std::fs::write(
@@ -481,6 +481,14 @@ async fn daemon_stream_eof_and_preclosed_requests_preserve_stderr() {
         .unwrap(),
     )
     .unwrap();
+    (config_path, stop, log)
+}
+
+#[tokio::test]
+async fn daemon_stream_eof_and_preclosed_requests_preserve_stderr() {
+    let base = crate::platform::test_tempdir().unwrap();
+    let base_path = base.path().canonicalize().unwrap();
+    let (config_path, stop, log) = events_exit_fixture(&base_path);
     let loaded = LoadedConfig::load(&config_path).unwrap();
     let paths =
         Paths::with_root(loaded.path.clone(), "stderr-eof", &base_path.join("run")).unwrap();
@@ -577,6 +585,98 @@ async fn daemon_stream_eof_and_preclosed_requests_preserve_stderr() {
     );
     runtime::stop(&paths).await.unwrap();
     daemon_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn closed_events_release_stream_capacity_while_the_server_is_busy() {
+    let temp = crate::platform::test_tempdir().unwrap();
+    let (config, stop, _) = events_exit_fixture(&temp.path().canonicalize().unwrap());
+    let app = reload_test_app(&config);
+    let registry = app.registry_snapshot();
+    let socket = app.paths.socket.as_os_str();
+    let mut listener = crate::platform::local::Listener::bind(socket).unwrap();
+    let mut client = crate::platform::local::connect(socket).await.unwrap();
+    let stream = listener.accept().await.unwrap();
+    let permit = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
+    let handler = tokio::spawn(handle(stream, app.clone(), false, permit));
+    let request = app
+        .paths
+        .request(
+            &registry.config.digest,
+            Operation::EventsStream {
+                server: "srv".into(),
+                event: "pr.merged".into(),
+                arguments: None,
+                cursor: None,
+                max_age_ms: None,
+                heartbeat_ms: None,
+            },
+            Duration::from_secs(10),
+        )
+        .unwrap();
+    write_test_frame(&mut client, &request).await;
+    let active = read_test_stream_frame(&mut client).await.unwrap();
+    assert!(matches!(active.kind, StreamFrameKind::Notification { .. }));
+    assert_eq!(app.event_streams.available_permits(), MAX_EVENT_STREAMS - 1);
+    let sibling = app
+        .ensure_events_client(&registry, "srv", Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+    let held = registry.servers["srv"].state.lock().await;
+    std::fs::write(&stop, b"stop").unwrap();
+    let frame = timeout(Duration::from_secs(5), read_test_stream_frame(&mut client))
+        .await
+        .expect("event closure waited for a busy server lock")
+        .unwrap();
+    assert!(matches!(frame.kind, StreamFrameKind::Error { error } if error.kind == "session_lost"));
+    timeout(Duration::from_secs(5), handler)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(app.event_streams.available_permits(), MAX_EVENT_STREAMS);
+    assert!(sibling.cancel.is_cancelled());
+    drop(held);
+
+    execute_snapshot_operation(
+        &app,
+        &registry,
+        Operation::Reset {
+            server: "srv".into(),
+            force: true,
+        },
+    )
+    .await
+    .unwrap();
+    std::fs::remove_file(stop).unwrap();
+    let current = app
+        .ensure_events_client(&registry, "srv", Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(sibling.mark_lost_if_closed());
+    assert!(!current.cancel.is_cancelled());
+    current
+        .client
+        .list_events(Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    // Even when the replacement also closes, only its own callback may mark it lost.
+    let server = &registry.servers["srv"].state;
+    server
+        .lock()
+        .await
+        .connection
+        .as_mut()
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    assert!(sibling.mark_lost_if_closed());
+    assert!(!current.cancel.is_cancelled());
+    assert!(!server.lock().await.lost);
+    assert!(current.mark_lost_if_closed());
+    assert!(current.cancel.is_cancelled());
+    assert!(server.lock().await.lost);
 }
 
 #[tokio::test]
@@ -902,11 +1002,11 @@ async fn http_session_404_marks_server_lost_and_cancels_stream_tokens() {
         call_idle: Duration::from_secs(10),
         call_hard: None,
     };
-    let (_, stream_cancel, _) = app
+    let session = app
         .ensure_events_client(&snap, "srv", deadline)
         .await
         .unwrap();
-    assert!(!stream_cancel.is_cancelled());
+    assert!(!session.cancel.is_cancelled());
 
     let dispatched = AtomicBool::new(false);
     let polling = AtomicBool::new(false);
@@ -932,7 +1032,7 @@ async fn http_session_404_marks_server_lost_and_cancels_stream_tokens() {
         .unwrap();
     assert_eq!(err.code, 4);
     assert_eq!(err.kind, "mcp_transport");
-    assert!(stream_cancel.is_cancelled());
+    assert!(session.cancel.is_cancelled());
     assert_eq!(app.status()["servers"]["srv"]["state"], "lost");
 
     let next_err = app

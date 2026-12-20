@@ -238,8 +238,8 @@ async fn handle_events_stream(
         _ = reader.read(&mut extra) => return,
         res = app.ensure_events_client(&registry, server, handshake_deadline) => res,
     };
-    let (client, server_cancel, server_state) = match connect_result {
-        Ok(triple) => triple,
+    let session = match connect_result {
+        Ok(session) => session,
         Err(error) => {
             let _ = write_stream_frame(&mut writer, &app, StreamFrameKind::Error { error }).await;
             return;
@@ -276,12 +276,10 @@ async fn handle_events_stream(
     let open_result = tokio::select! {
         biased;
         _ = app.shutdown.cancelled() => Err(Failure::new(4, "stopping", "daemon is stopping")),
-        _ = server_cancel.cancelled() => Err(event_session_lost(&client, server).await),
+        _ = session.cancel.cancelled() => Err(event_session_lost(&session.client, server).await),
         _ = reader.read(&mut extra) => return,
-        res = client.open_event_stream(params, open_budget) => {
-            if client.is_closed() {
-                App::mark_server_lost_if_closed(&server_state).await;
-            }
+        res = session.client.open_event_stream(params, open_budget) => {
+            session.mark_lost_if_closed();
             res.map_err(|e| mcp_error_for_server(e, false, Some(server)))
         }
     };
@@ -314,13 +312,13 @@ async fn handle_events_stream(
                 .await;
                 return;
             }
-            _ = server_cancel.cancelled() => {
+            _ = session.cancel.cancelled() => {
                 let _ = stream_handle.cancel().await;
                 let _ = write_stream_frame(
                     &mut writer,
                     &app,
                     StreamFrameKind::Error {
-                        error: event_session_lost(&client, &server).await,
+                        error: event_session_lost(&session.client, &server).await,
                     },
                 )
                 .await;
@@ -335,13 +333,12 @@ async fn handle_events_stream(
         };
 
         let Some(leased) = next else {
-            if client.is_closed() {
-                App::mark_server_lost_if_closed(&server_state).await;
+            if session.mark_lost_if_closed() {
                 let _ = write_stream_frame(
                     &mut writer,
                     &app,
                     StreamFrameKind::Error {
-                        error: event_session_lost(&client, &server).await,
+                        error: event_session_lost(&session.client, &server).await,
                     },
                 )
                 .await;
