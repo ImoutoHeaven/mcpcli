@@ -63,7 +63,8 @@ function Set-ExactDirAcl(
     [string]$userSid,
     [string]$userRights,
     [bool]$inheritUser,
-    [string]$denyUserRights = ''
+    [string]$denyUserRights = '',
+    [string]$extraAllowSid = ''
 ) {
     $acl = New-Object System.Security.AccessControl.DirectorySecurity
     $acl.SetAccessRuleProtection($true, $false)
@@ -74,6 +75,9 @@ function Set-ExactDirAcl(
     $denyType = [System.Security.AccessControl.AccessControlType]::Deny
     $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')), 'FullControl', $inheritAll, $propNone, $allowType)))
     $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')), 'FullControl', $inheritAll, $propNone, $allowType)))
+    if ($extraAllowSid -ne '') {
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier($extraAllowSid)), 'ReadAndExecute', $inheritAll, $propNone, $allowType)))
+    }
     if ($userRights -ne '') {
         $userInherit = $inheritNone
         if ($inheritUser) { $userInherit = $inheritAll }
@@ -253,7 +257,7 @@ try {
     Set-ExactFileAcl -path $foreignFile -userSid $userSid -userRights ''
     Set-ExactDirAcl -path $roDir -userSid $userSid -userRights 'ReadAndExecute' -inheritUser $true
     Set-ExactFileAcl -path $roSentinel -userSid $userSid -userRights 'ReadAndExecute'
-    Set-ExactDirAcl -path $stickyDir -userSid $userSid -userRights 'ReadAndExecute' -inheritUser $true -denyUserRights 'Write'
+    Set-ExactDirAcl -path $stickyDir -userSid $userSid -userRights 'ReadAndExecute' -inheritUser $true -denyUserRights 'Write' -extraAllowSid 'S-1-5-32-545'
 
     $runPath = $env:PATH
     $cmdLines = @(

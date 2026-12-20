@@ -169,7 +169,7 @@ class Tier3Tests(unittest.TestCase):
             proc.terminate.assert_called_once()
             proc.kill.assert_called_once()
 
-    def test_win7_guest_script_includes_unprivileged_and_py38(self):
+    def test_win7_guest_script_includes_unprivileged_and_py37(self):
         runner = _load_module("run-win7-kvm-suite.py", "run_win7_kvm_suite")
         manifest = {
             "workspace": r"D:\a\mcpcli\mcpcli",
@@ -183,8 +183,9 @@ class Tier3Tests(unittest.TestCase):
         self.assertIn("run-windows-unprivileged.ps1", script)
         self.assertIn("MCPCLI_TEST_WORKSPACE", script)
         self.assertIn("MCPCLI_TEST_PYTHON", script)
-        self.assertIn("py38", script)
-        self.assertIn("import raw_semantics, http.server;", script)
+        self.assertIn("py37", script)
+        self.assertNotIn("py38", script)
+        self.assertIn("import raw_semantics, http.server, socket;", script)
         self.assertNotIn("import raw_semantics, ssl, http.server;", script)
         self.assertIn(r"target\release\mcpcli.exe", script)
         self.assertIn("unprivileged-3333.exe", script)
@@ -218,6 +219,7 @@ class Tier3Tests(unittest.TestCase):
         self.assertNotIn("icacls.exe", text)
         self.assertIn("Set-ExactDirAcl", text)
         self.assertIn("Set-ExactFileAcl", text)
+        self.assertIn("-extraAllowSid 'S-1-5-32-545'", text)
         self.assertIn("Set-Acl -Path $path -AclObject $acl", text)
         self.assertIn("exit $exitCode", text)
         self.assertIn("^test result: FAILED\\.", text)

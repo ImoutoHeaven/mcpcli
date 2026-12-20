@@ -22,8 +22,8 @@ TASK_NAME = "mcpcli-ci-win7"
 UNPRIV_TEST_NAME = "unprivileged"
 UNPRIV_ENV_PREFIX = "MCPCLI"
 UNPRIV_MIN_PASSED = 4
-PY38_EMBED_URL = "https://www.python.org/ftp/python/3.8.10/python-3.8.10-embed-amd64.zip"
-PY38_EMBED_SHA256 = "abbe314e9b41603dde0a823b76f5bbbe17b3de3e5ac4ef06b759da5466711271"
+PY37_EMBED_URL = "https://www.python.org/ftp/python/3.7.9/python-3.7.9-embed-amd64.zip"
+PY37_EMBED_SHA256 = "18627a097adf47829a847053febac5532376075243e233bd9ec61d6ea09dee1f"
 
 IMAGE = Path("./win7-sp1-ci.qcow2")
 SUITE = Path("win7-suite")
@@ -61,18 +61,18 @@ def wait_ssh_banner(proc, timeout=120):
     raise SystemExit(f"FAIL: timed out waiting {timeout}s for SSH-2.0- banner on port {PORT}")
 
 
-def ensure_py38_embed(suite_dir=SUITE):
-    """Download, verify SHA-256, and extract official Python 3.8.10 embeddable ZIP host-side."""
-    py_dir = Path(suite_dir) / "py38"
+def ensure_py37_embed(suite_dir=SUITE):
+    """Download, verify SHA-256, and extract official Python 3.7.9 embeddable ZIP host-side."""
+    py_dir = Path(suite_dir) / "py37"
     if not (py_dir / "python.exe").is_file():
         with tempfile.TemporaryDirectory() as tmp:
-            zip_path = Path(tmp) / "python-3.8.10-embed-amd64.zip"
-            urllib.request.urlretrieve(PY38_EMBED_URL, zip_path)
+            zip_path = Path(tmp) / "python-3.7.9-embed-amd64.zip"
+            urllib.request.urlretrieve(PY37_EMBED_URL, zip_path)
             digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
-            if digest != PY38_EMBED_SHA256:
+            if digest != PY37_EMBED_SHA256:
                 raise SystemExit(
-                    f"FAIL: python-3.8.10-embed-amd64.zip SHA-256 mismatch: "
-                    f"expected {PY38_EMBED_SHA256}, got {digest}"
+                    f"FAIL: python-3.7.9-embed-amd64.zip SHA-256 mismatch: "
+                    f"expected {PY37_EMBED_SHA256}, got {digest}"
                 )
             if py_dir.exists():
                 shutil.rmtree(py_dir)
@@ -97,9 +97,9 @@ def pack_suite(tar_path):
             tf.add(entry, arcname=entry.name)
         tf.add(SUITE / "target", arcname="target")
         tf.add(SUITE / "manifest.json", arcname="manifest.json")
-        py_dir = SUITE / "py38"
+        py_dir = SUITE / "py37"
         if py_dir.is_dir():
-            tf.add(py_dir, arcname="py38")
+            tf.add(py_dir, arcname="py37")
 
 
 def _ps_quote(value):
@@ -166,8 +166,8 @@ def _build_guest_ps1(manifest, win_ws):
         )
     unpriv_exe = unpriv_exes[0]
     entries_block = ",\n".join(entries)
-    py_win = str(PureWindowsPath(win_ws) / "py38")
-    py_exe_win = str(PureWindowsPath(win_ws) / "py38" / "python.exe")
+    py_win = str(PureWindowsPath(win_ws) / "py37")
+    py_exe_win = str(PureWindowsPath(win_ws) / "py37" / "python.exe")
 
     return f"""$ErrorActionPreference = 'Stop'
 $env:CI = 'true'
@@ -256,13 +256,13 @@ $executables = @(
 
 try {{
     if (Test-Path -LiteralPath $pyExe) {{
-        Write-LogLine ('$ py38\\python.exe -c "import sys, pathlib; ... raw_semantics"')
-        $pyCheckCmd = '/d /s /c ""' + $pyExe + '" -c "import sys, os; sys.path.insert(0, os.path.abspath(''tests/fixtures'')); import raw_semantics, http.server; print(sys.version)" > "' + $logsDir + '\\ci-py38.log" 2>&1"'
+        Write-LogLine ('$ py37\\python.exe -c "import sys, pathlib; ... raw_semantics"')
+        $pyCheckCmd = '/d /s /c ""' + $pyExe + '" -c "import sys, os; sys.path.insert(0, os.path.abspath(''tests/fixtures'')); import raw_semantics, http.server, socket; print(sys.version)" > "' + $logsDir + '\\ci-py37.log" 2>&1"'
         $pyCheckRc = Invoke-WithTimeout -cmdArgs $pyCheckCmd -timeoutSec 30
         if ($pyCheckRc -ne 0) {{
-            Write-LogLine ('FAIL: py38 preflight exited ' + $pyCheckRc)
-            if (Test-Path -LiteralPath ($logsDir + '\\ci-py38.log')) {{
-                foreach ($line in @(Get-Content -LiteralPath ($logsDir + '\\ci-py38.log') -ErrorAction SilentlyContinue)) {{
+            Write-LogLine ('FAIL: py37 preflight exited ' + $pyCheckRc)
+            if (Test-Path -LiteralPath ($logsDir + '\\ci-py37.log')) {{
+                foreach ($line in @(Get-Content -LiteralPath ($logsDir + '\\ci-py37.log') -ErrorAction SilentlyContinue)) {{
                     Write-LogLine $line
                 }}
             }}
@@ -458,7 +458,7 @@ def main():
     if not manifest.get("executables"):
         raise SystemExit("FAIL: manifest.json contains no executables")
 
-    ensure_py38_embed(SUITE)
+    ensure_py37_embed(SUITE)
 
     qemu_cmd = [
         "qemu-system-x86_64", "-enable-kvm", "-machine", "pc", "-cpu", "host",
