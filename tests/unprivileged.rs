@@ -41,10 +41,12 @@ impl FixtureEnv {
                 )
             })
         };
+        let raw_work = PathBuf::from(req("MCPCLI_UNPRIV_WORK_DIR"));
+        let work_dir = fs::canonicalize(&raw_work).unwrap_or(raw_work);
         Self {
             bin: PathBuf::from(req("MCPCLI_UNPRIV_BIN")),
             expected_user: req("MCPCLI_UNPRIV_USER"),
-            work_dir: PathBuf::from(req("MCPCLI_UNPRIV_WORK_DIR")),
+            work_dir,
             foreign_dir: PathBuf::from(req("MCPCLI_UNPRIV_FOREIGN_DIR")),
             foreign_file: PathBuf::from(req("MCPCLI_UNPRIV_FOREIGN_FILE")),
             ro_dir: PathBuf::from(req("MCPCLI_UNPRIV_RO_DIR")),

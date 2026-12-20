@@ -104,6 +104,8 @@ USER_NAME="mcunpriv_${HEX}"
 USER_BACKEND=""
 USER_UID=0
 STAGE="$(mktemp -d /tmp/mcu-XXXXXX)"
+# Resolve OS symlinks such as macOS /tmp -> /private/tmp so O_NOFOLLOW ancestor checks succeed.
+STAGE="$(cd "$STAGE" && pwd -P)"
 
 cleanup() {
     local rc=$?
