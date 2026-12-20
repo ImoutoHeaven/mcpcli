@@ -10,6 +10,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -19,6 +20,53 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
 from platform_support import test_temp_base
+
+
+def stem_of(path):
+    """`unprivileged-1a2b3c4d` from `.../deps/unprivileged-1a2b3c4d.exe`."""
+    name = os.path.basename(path)
+    base, extension = os.path.splitext(name)
+    return base if extension in (".exe", ".dylib", ".so") else name
+
+
+def target_stem(path):
+    return stem_of(path).partition("-")[0]
+
+
+def artifact_executables(lines):
+    executables = {}
+    complete = False
+    for line in lines:
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if message.get("reason") == "build-finished":
+            complete = message.get("success") is True
+        if (
+            message.get("reason") == "compiler-artifact"
+            and (message.get("profile") or {}).get("test") is True
+            and message.get("executable")
+        ):
+            kinds = message.get("target", {}).get("kind", [])
+            executables[message["executable"]] = kinds
+    if not complete:
+        raise SystemExit("FAIL: missing successful Cargo build-finished message")
+    if not executables:
+        raise SystemExit("FAIL: no test executable in Cargo compiler-artifact messages")
+    return executables
+
+
+def find_test_executable(jsonl_path, stem):
+    with open(jsonl_path, encoding="utf-8") as manifest:
+        every = artifact_executables(manifest)
+    matches = [path for path in every if target_stem(path) == stem]
+    if len(matches) != 1:
+        raise SystemExit(
+            f"FAIL: expected exactly 1 test executable for stem {stem!r} in {jsonl_path}, "
+            f"found {len(matches)}: {matches}"
+        )
+    return matches[0]
 
 
 def outside_job():
@@ -76,36 +124,82 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--timeout", type=float, default=1200)
     parser.add_argument("--assert-outside-job", action="store_true")
+    parser.add_argument("--save-artifacts", metavar="PATH",
+                        help="save Cargo's raw JSONL stdout from cargo test --no-run")
+    parser.add_argument("--prebuilt", metavar="CARGO_JSONL",
+                        help="run only prebuilt Rust test executables from a Cargo JSONL log")
+    parser.add_argument("--find-test", metavar="STEM",
+                        help="with --prebuilt, print the single matching test executable and exit")
+    parser.add_argument("--note", action="append", default=[],
+                        help="record a platform note in test output")
+    parser.add_argument("--exclude-test", action="append", default=None,
+                        help="exclude test target stem (defaults to 'unprivileged')")
     options = parser.parse_args()
+
+    if options.find_test:
+        if not options.prebuilt:
+            parser.error("--find-test requires --prebuilt")
+        print(find_test_executable(options.prebuilt, options.find_test))
+        return
+
+    if options.save_artifacts and options.prebuilt:
+        parser.error("--save-artifacts cannot be used with --prebuilt")
+
+    excluded = set(options.exclude_test) if options.exclude_test is not None else {"unprivileged"}
+
     if options.assert_outside_job:
         outside_job()
+    for note in options.note:
+        print(f"not run here: {note}", flush=True)
     base = test_temp_base()
     env = dict(os.environ, MCPCLI_TEST_PYTHON=sys.executable, PYTHONUTF8="1")
     if os.name == "nt":
         env.update(TEMP=str(base), TMP=str(base))
     print(f"platform={sys.platform}, python={sys.executable}", flush=True)
-    build = run(["cargo", "test", "--locked", "--all-targets", "--no-run",
-                 "--message-format=json"], options.timeout, Path("ci-build-tests.log"), env, True)
-    executables = []
-    for line in build.splitlines():
-        try:
-            item = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if (item.get("reason") == "compiler-artifact" and item.get("profile", {}).get("test")
-                and item.get("executable") and item["executable"] not in executables):
-            executables.append(item["executable"])
-    if not executables:
-        raise AssertionError("Cargo emitted no test executables")
+
+    if options.prebuilt:
+        with open(options.prebuilt, encoding="utf-8") as manifest:
+            every = artifact_executables(manifest)
+    else:
+        build_log = Path("ci-build-tests.log")
+        cmd = ["cargo", "test", "--locked", "--all-targets", "--no-run",
+               "--message-format=json"]
+        print("$ " + subprocess.list2cmdline(cmd), flush=True)
+        started = time.monotonic()
+        build_proc = subprocess.run(cmd, env=env, stdout=subprocess.PIPE)
+        build_log.write_bytes(build_proc.stdout)
+        print(f"exit {build_proc.returncode} after {time.monotonic() - started:.1f}s", flush=True)
+        if build_proc.returncode != 0:
+            raise AssertionError(f"exit {build_proc.returncode}: {cmd}")
+        if options.save_artifacts:
+            Path(options.save_artifacts).write_bytes(build_proc.stdout)
+        every = artifact_executables(build_proc.stdout.splitlines())
+
+    chosen = [exe for exe in every if target_stem(exe) not in excluded]
+    if not chosen:
+        raise AssertionError("No test executables remain after exclusions")
+
     failures = []
-    for index, executable in enumerate(executables):
+    passed_kinds = set()
+    for index, executable in enumerate(chosen):
         try:
             output = run([executable, "--nocapture"], options.timeout,
                          Path(f"ci-rust-{index}.log"), env)
             if "... ignored" in output:
                 raise AssertionError("ignored tests must have an explicit CI gate, not a silent pass")
+            if re.search(r"^test result: ok\. [1-9][0-9]* passed;", output, re.MULTILINE):
+                passed_kinds.update(every[executable])
         except Exception as error:
             failures.append(str(error))
+
+    if options.prebuilt:
+        if not ({"bin", "lib"} & passed_kinds) or "test" not in passed_kinds:
+            failures.append("prebuilt suite must pass nonzero unit and integration tests")
+        if failures:
+            raise AssertionError("\n".join(failures))
+        print("PASS: prebuilt Rust unit/integration tests", flush=True)
+        return
+
     try:
         run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-t", "tests", "-v"],
             options.timeout, Path("ci-python-tests.log"), env)

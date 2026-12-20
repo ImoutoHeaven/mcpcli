@@ -51,11 +51,32 @@ jobs:
           cargo check --locked --all-targets --target x86_64-apple-darwin
       - name: Rust and CLI E2E (Unix)
         if: runner.os != 'Windows'
-        run: python3 scripts/ci/run-tests.py
+        run: python3 scripts/ci/run-tests.py --save-artifacts ci-artifacts.json
+      - name: unprivileged contract (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          bash scripts/ci/run-unix-unprivileged.sh \
+            --bin target/release/mcpcli \
+            --test-bin "$(python3 scripts/ci/run-tests.py --prebuilt ci-artifacts.json --find-test unprivileged)" \
+            --env-prefix MCPCLI \
+            --min-passed 4 \
+            --log ci-unprivileged.log
       - name: Rust and CLI E2E (Windows, outside runner Job)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./scripts/ci/windows-tests.ps1
+        run: ./scripts/ci/windows-tests.ps1 -ScriptArguments @("--assert-outside-job", "--save-artifacts", "ci-artifacts.json")
+      - name: unprivileged contract (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $unpriv = (python scripts/ci/run-tests.py --prebuilt ci-artifacts.json --find-test unprivileged)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/ci/run-windows-unprivileged.ps1 `
+            -Bin target\release\mcpcli.exe `
+            -TestBin $unpriv `
+            -EnvPrefix MCPCLI `
+            -MinPassed 4 `
+            -Log ci-unprivileged.log
       - name: evidence
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -87,8 +108,14 @@ jobs:
           docker run --rm --init -v "$GITHUB_WORKSPACE:/workspace" -w /workspace \
             -e MCPCLI_REQUIRE_ROOT_TEST=1 \
             -e PYTHONUTF8=1 "$IMAGE" sh -ec '
-              apk add --no-cache python3 build-base bash procps
-              python3 scripts/ci/run-tests.py
+              apk add --no-cache python3 build-base bash procps su-exec
+              python3 scripts/ci/run-tests.py --save-artifacts ci-artifacts.json
+              bash scripts/ci/run-unix-unprivileged.sh \
+                --bin target/release/mcpcli \
+                --test-bin "$(python3 scripts/ci/run-tests.py --prebuilt ci-artifacts.json --find-test unprivileged)" \
+                --env-prefix MCPCLI \
+                --min-passed 4 \
+                --log ci-unprivileged.log
             '
       - name: evidence
         if: failure()
@@ -129,7 +156,13 @@ jobs:
             if (
               freebsd-version &&
               rustc --version &&
-              python3 scripts/ci/run-tests.py &&
+              python3 scripts/ci/run-tests.py --save-artifacts ci-artifacts.json &&
+              bash scripts/ci/run-unix-unprivileged.sh \
+                --bin "$CARGO_TARGET_DIR/release/mcpcli" \
+                --test-bin "$(python3 scripts/ci/run-tests.py --prebuilt ci-artifacts.json --find-test unprivileged)" \
+                --env-prefix MCPCLI \
+                --min-passed 4 \
+                --log ci-unprivileged.log &&
               sh scripts/ci/freebsd-acl-tests.sh
             ) > ci-freebsd.log 2>&1; then
               status=0
@@ -321,18 +354,269 @@ jobs:
           disable-animations: true
           script: bash scripts/ci/android-runtime.sh target/x86_64-linux-android/debug
 
+  legacy-linux:
+    name: test (legacy-linux-centos7-kvm)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.92.0"
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          cache-on-failure: true
+      - name: install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - name: build legacy-linux musl binary and tests
+        run: |
+          set -euo pipefail
+          cargo build --locked --target x86_64-unknown-linux-musl
+          cargo test --locked --no-run --target x86_64-unknown-linux-musl --message-format=json-render-diagnostics > ci-legacy-linux-artifacts.json
+      - name: run host CI script unit tests
+        run: python3 scripts/ci/test-tier3-ci.py
+      - name: run targeted tests and smoke under seccomp-linux-3.10
+        run: |
+          set -euo pipefail
+          docker run --rm --init \
+            --security-opt seccomp="$GITHUB_WORKSPACE/scripts/ci/seccomp-linux-3.10.json" \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
+            alpine:3.23 sh -ec '
+              apk add --no-cache bash python3 su-exec
+              python3 - <<'\''PY'\''
+          import re, runpy, subprocess, sys
+          artifact_executables = runpy.run_path("scripts/ci/run-tests.py")["artifact_executables"]
+          with open("ci-legacy-linux-artifacts.json", encoding="utf-8") as fh:
+              found = artifact_executables(fh)
+          libs = [exe for exe, kind in found.items() if "lib" in kind]
+          if len(libs) != 1:
+              raise SystemExit(f"expected one lib test executable, got {libs}")
+          proc = subprocess.run([libs[0], "platform::"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+          sys.stdout.write(proc.stdout)
+          if proc.returncode != 0:
+              raise SystemExit(proc.returncode)
+          match = re.search(r"test result: ok\. (\d+) passed;", proc.stdout)
+          if not match or int(match.group(1)) <= 0:
+              raise SystemExit("expected > 0 passed platform tests under seccomp-linux-3.10")
+          PY
+              adduser -D smoke
+              install -o smoke -g smoke -m 0755 target/x86_64-unknown-linux-musl/debug/mcpcli /home/smoke/mcpcli
+              su-exec smoke env HOME="$PWD" /home/smoke/mcpcli --version
+            '
+      - name: install QEMU and enable KVM
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+          test -c /dev/kvm
+          sudo chmod 666 /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+      - name: cache CentOS 7.9 CI image
+        id: centos7-cache
+        uses: actions/cache@v4
+        with:
+          path: .centos7-kvm/centos7-ci.qcow2
+          key: centos7-kvm-v1-8540fcfb73b4
+      - name: provision CentOS 7.9 CI image
+        if: steps.centos7-cache.outputs.cache-hit != 'true'
+        run: python3 scripts/ci/run-centos7-kvm-suite.py --provision
+      - name: run full legacy-linux suite on CentOS 7.9
+        run: python3 scripts/ci/run-centos7-kvm-suite.py
+      - name: evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          overwrite: true
+          name: evidence-legacy-linux-centos7-kvm
+          path: |
+            ci-centos7-logs/**
+            ci-*.log
+          if-no-files-found: ignore
+
+  legacy-windows:
+    name: test (legacy-windows)
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.92.0"
+          components: clippy
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          cache-on-failure: true
+      - name: download and verify YY-Thunks v1.2.3
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\YY-Thunks-Objs.zip"
+          $dest = "$env:RUNNER_TEMP\yy-thunks"
+          Invoke-WebRequest -Uri "https://github.com/Chuyu-Team/YY-Thunks/releases/download/v1.2.3/YY-Thunks-Objs.zip" -OutFile $zip
+          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne "4dc68ec8784e0afed7284e4393aec672873608161c3a5ae52faf618875d95b81") {
+            throw "YY-Thunks SHA-256 mismatch: $hash"
+          }
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $obj = Join-Path $dest "objs\x64\YY_Thunks_for_Win7.obj"
+          $cfg = Join-Path $dest "Config\x64\6.1.7600.txt"
+          if (-not (Test-Path $obj)) { throw "missing $obj" }
+          if (-not (Test-Path $cfg)) { throw "missing $cfg" }
+          Add-Content -Path $env:GITHUB_ENV -Value "YY_THUNKS_OBJ_PATH=$obj"
+          Add-Content -Path $env:GITHUB_ENV -Value "YY_THUNKS_WIN7_CFG=$cfg"
+      - name: lint (legacy-windows)
+        run: cargo clippy --locked --all-targets --features legacy-windows -- -D warnings
+      - name: build release, debug, tests and verify Win7 IAT
+        shell: pwsh
+        run: |
+          $env:MCPCLI_YY_THUNKS_OBJ = $env:YY_THUNKS_OBJ_PATH
+          cargo build --release --locked --features legacy-windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/ci/check-win7-imports.py target/release/mcpcli.exe "$env:YY_THUNKS_WIN7_CFG"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --features legacy-windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/ci/check-win7-imports.py target/debug/mcpcli.exe "$env:YY_THUNKS_WIN7_CFG"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --no-run --features legacy-windows --message-format=json-render-diagnostics > ci-legacy-windows-artifacts.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          @'
+          import json, os, runpy, shutil, subprocess, sys
+          from pathlib import Path
+
+          ws = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          cfg = os.environ["YY_THUNKS_WIN7_CFG"]
+          out = ws / "win7-suite"
+          if out.exists():
+              shutil.rmtree(out)
+
+          def copy_rel(src):
+              rel = src.resolve().relative_to(ws)
+              dst = out / rel
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(src, dst)
+              return rel.as_posix()
+
+          artifact_executables = runpy.run_path(str(ws / "scripts/ci/run-tests.py"))["artifact_executables"]
+          with open(ws / "ci-legacy-windows-artifacts.json", encoding="utf-8") as fh:
+              found = artifact_executables(fh)
+          executables = []
+          for exe, kind in found.items():
+              rc = subprocess.run([sys.executable, str(ws / "scripts/ci/check-win7-imports.py"), exe, cfg]).returncode
+              if rc != 0:
+                  raise SystemExit(rc)
+              executables.append({"rel_path": copy_rel(Path(exe)), "kind": kind})
+
+          copy_rel(ws / "target/release/mcpcli.exe")
+          copy_rel(ws / "target/debug/mcpcli.exe")
+          for rel in ("scripts/ci/run-tests.py", "scripts/ci/run-windows-unprivileged.ps1", "tests/platform_support.py"):
+              copy_rel(ws / rel)
+          for p in (ws / "tests/fixtures").rglob("*"):
+              if p.is_file():
+                  copy_rel(p)
+          manifest = {"workspace": os.environ["GITHUB_WORKSPACE"], "executables": executables}
+          (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: upload legacy-windows test suite
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mcpcli-legacy-windows-suite
+          path: win7-suite
+          retention-days: 1
+          if-no-files-found: error
+      - name: test (legacy-windows, fork PR fallback)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        shell: pwsh
+        run: |
+          python scripts/ci/run-tests.py --prebuilt ci-legacy-windows-artifacts.json --exclude-test unprivileged
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $unpriv = (python scripts/ci/run-tests.py --prebuilt ci-legacy-windows-artifacts.json --find-test unprivileged)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/ci/run-windows-unprivileged.ps1 `
+            -Bin target\release\mcpcli.exe `
+            -TestBin $unpriv `
+            -EnvPrefix MCPCLI `
+            -MinPassed 4 `
+            -Log ci-unprivileged.log
+      - name: evidence (fork PR fallback)
+        if: failure() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          overwrite: true
+          name: evidence-legacy-windows
+          path: ci-*.log
+          if-no-files-found: ignore
+
+  legacy-windows-win7:
+    name: test (win7-sp1-kvm)
+    needs: legacy-windows
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      HF_OIDC_RESOURCE: buckets/CacEyel/win7-ci-qcow2
+      WIN7_IMAGE_SHA256: cf9106cbb6411cdfae2494c166a897a3a616e134bcb99e9643c1e56f4220b920
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: mcpcli-legacy-windows-suite
+          path: win7-suite
+      - name: install QEMU, sshpass, and hf CLI
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils sshpass
+          sudo chmod 666 /dev/kvm
+          python3 -m venv "$RUNNER_TEMP/hf-venv"
+          "$RUNNER_TEMP/hf-venv/bin/pip" install --no-cache-dir "huggingface-hub==2.8.0"
+          echo "$RUNNER_TEMP/hf-venv/bin" >> "$GITHUB_PATH"
+      - name: pull and verify Win7 SP1 CI image
+        run: |
+          set -euo pipefail
+          hf buckets cp "hf://${HF_OIDC_RESOURCE}/win7-sp1-ci.qcow2" ./win7-sp1-ci.qcow2
+          echo "${WIN7_IMAGE_SHA256}  win7-sp1-ci.qcow2" | sha256sum --check
+      - name: run full legacy-windows suite on Win7 SP1
+        run: python3 scripts/ci/run-win7-kvm-suite.py
+      - name: evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          overwrite: true
+          name: evidence-win7-sp1-kvm
+          path: ci-*.log
+          if-no-files-found: ignore
+
   gate:
     name: all supported platforms passed
     if: always()
-    needs: [native, linux-containers, freebsd, real-services, android, android-runtime]
+    needs: [native, linux-containers, freebsd, real-services, android, android-runtime, legacy-linux, legacy-windows, legacy-windows-win7]
     runs-on: ubuntu-24.04
     steps:
       - name: require every suite
         env:
           RESULTS: ${{ toJSON(needs) }}
+          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           python3 - <<'PY'
           import json, os
           results = json.loads(os.environ["RESULTS"])
-          assert results and all(job["result"] == "success" for job in results.values()), results
+          is_fork_pr = os.environ["IS_FORK_PR"].lower() == "true"
+          assert results, "empty needs results"
+          for name, job in results.items():
+              if (
+                  name == "legacy-windows-win7"
+                  and is_fork_pr
+                  and results.get("legacy-windows", {}).get("result") == "success"
+                  and job["result"] == "skipped"
+              ):
+                  continue
+              assert job["result"] == "success", (name, job, results)
           PY
