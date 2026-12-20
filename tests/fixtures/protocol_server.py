@@ -5,7 +5,6 @@ import json
 import os
 import queue
 import socketserver
-import ssl
 from pathlib import Path
 import subprocess
 import sys
@@ -313,6 +312,7 @@ if args.http:
 
     server = LoopbackServer(("127.0.0.1", 0), Handler)
     if args.tls:
+        import ssl
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         fixture = Path(__file__).resolve().parent
         context.load_cert_chain(fixture / "untrusted-test-cert.pem", fixture / "untrusted-test-key.pem")

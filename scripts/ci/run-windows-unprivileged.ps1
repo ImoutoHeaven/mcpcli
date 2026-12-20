@@ -58,6 +58,51 @@ function Write-MinimalBatchInf([string]$path, [string]$value) {
     [System.IO.File]::WriteAllText($path, $content, $utf16)
 }
 
+function Set-ExactDirAcl(
+    [string]$path,
+    [string]$userSid,
+    [string]$userRights,
+    [bool]$inheritUser,
+    [string]$denyUserRights = ''
+) {
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $inheritAll = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $inheritNone = [System.Security.AccessControl.InheritanceFlags]::None
+    $propNone = [System.Security.AccessControl.PropagationFlags]::None
+    $allowType = [System.Security.AccessControl.AccessControlType]::Allow
+    $denyType = [System.Security.AccessControl.AccessControlType]::Deny
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')), 'FullControl', $inheritAll, $propNone, $allowType)))
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')), 'FullControl', $inheritAll, $propNone, $allowType)))
+    if ($userRights -ne '') {
+        $userInherit = $inheritNone
+        if ($inheritUser) { $userInherit = $inheritAll }
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier($userSid)), $userRights, $userInherit, $propNone, $allowType)))
+    }
+    if ($denyUserRights -ne '') {
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier($userSid)), $denyUserRights, $inheritAll, $propNone, $denyType)))
+    }
+    Set-Acl -Path $path -AclObject $acl
+}
+
+function Set-ExactFileAcl(
+    [string]$path,
+    [string]$userSid,
+    [string]$userRights
+) {
+    $acl = New-Object System.Security.AccessControl.FileSecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $inheritNone = [System.Security.AccessControl.InheritanceFlags]::None
+    $propNone = [System.Security.AccessControl.PropagationFlags]::None
+    $allowType = [System.Security.AccessControl.AccessControlType]::Allow
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')), 'FullControl', $inheritNone, $propNone, $allowType)))
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')), 'FullControl', $inheritNone, $propNone, $allowType)))
+    if ($userRights -ne '') {
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier($userSid)), $userRights, $inheritNone, $propNone, $allowType)))
+    }
+    Set-Acl -Path $path -AclObject $acl
+}
+
 function Invoke-Checked([string]$exe, [string[]]$cliArgs, [string]$label) {
     & $exe @cliArgs | Out-Null
     if ($LASTEXITCODE -ne 0) {
@@ -194,30 +239,21 @@ try {
     [System.IO.File]::WriteAllText($foreignFile, "foreign-sentinel`n", $utf8NoBom)
     [System.IO.File]::WriteAllText($roSentinel, "readonly-sentinel`n", $utf8NoBom)
 
-    $stageAcl = New-Object System.Security.AccessControl.DirectorySecurity
-    $stageAcl.SetAccessRuleProtection($true, $false)
-    $inheritAll = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
-    $inheritNone = [System.Security.AccessControl.InheritanceFlags]::None
-    $propNone = [System.Security.AccessControl.PropagationFlags]::None
-    $allowType = [System.Security.AccessControl.AccessControlType]::Allow
-    $stageAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')), 'FullControl', $inheritAll, $propNone, $allowType)))
-    $stageAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')), 'FullControl', $inheritAll, $propNone, $allowType)))
-    $stageAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier($userSid)), 'ReadAndExecute', $inheritNone, $propNone, $allowType)))
-    Set-Acl -Path $stage -AclObject $stageAcl
-    Invoke-Checked 'icacls.exe' @($binDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)RX") 'icacls bin'
-    Invoke-Checked 'icacls.exe' @($stagedBin, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F', "*$($userSid):RX") 'icacls target-bin.exe'
-    Invoke-Checked 'icacls.exe' @($stagedTest, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F', "*$($userSid):RX") 'icacls unprivileged-test.exe'
+    Set-ExactDirAcl -path $stage -userSid $userSid -userRights 'ReadAndExecute' -inheritUser $false
+    Set-ExactDirAcl -path $binDir -userSid $userSid -userRights 'ReadAndExecute' -inheritUser $true
+    Set-ExactFileAcl -path $stagedBin -userSid $userSid -userRights 'ReadAndExecute'
+    Set-ExactFileAcl -path $stagedTest -userSid $userSid -userRights 'ReadAndExecute'
 
     foreach ($privDir in @($homeDir, $tmpDir, $workDir, $localAppData, $runLogs)) {
-        Invoke-Checked 'icacls.exe' @($privDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)F") "icacls $privDir"
+        Set-ExactDirAcl -path $privDir -userSid $userSid -userRights 'FullControl' -inheritUser $true
     }
 
-    Invoke-Checked 'icacls.exe' @($fixturesDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):RX") 'icacls fixtures'
-    Invoke-Checked 'icacls.exe' @($foreignDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)RX") 'icacls foreign'
-    Invoke-Checked 'icacls.exe' @($foreignFile, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F') 'icacls foreign secret.txt'
-    Invoke-Checked 'icacls.exe' @($roDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)RX") 'icacls ro-dir'
-    Invoke-Checked 'icacls.exe' @($roSentinel, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F', "*$($userSid):RX") 'icacls sentinel.txt'
-    Invoke-Checked 'icacls.exe' @($stickyDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)RX", '/deny', "*$($userSid):(OI)(CI)W") 'icacls sticky'
+    Set-ExactDirAcl -path $fixturesDir -userSid $userSid -userRights 'ReadAndExecute' -inheritUser $false
+    Set-ExactDirAcl -path $foreignDir -userSid $userSid -userRights 'ReadAndExecute' -inheritUser $true
+    Set-ExactFileAcl -path $foreignFile -userSid $userSid -userRights ''
+    Set-ExactDirAcl -path $roDir -userSid $userSid -userRights 'ReadAndExecute' -inheritUser $true
+    Set-ExactFileAcl -path $roSentinel -userSid $userSid -userRights 'ReadAndExecute'
+    Set-ExactDirAcl -path $stickyDir -userSid $userSid -userRights 'ReadAndExecute' -inheritUser $true -denyUserRights 'Write'
 
     $runPath = $env:PATH
     $cmdLines = @(
@@ -242,7 +278,7 @@ try {
         "move /Y `"$exitTmp`" `"$exitFile`" >nul"
     )
     [System.IO.File]::WriteAllText($cmdPath, (($cmdLines -join "`r`n") + "`r`n"), (New-Object System.Text.ASCIIEncoding))
-    Invoke-Checked 'icacls.exe' @($cmdPath, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F', "*$($userSid):RX") 'icacls run.cmd'
+    Set-ExactFileAcl -path $cmdPath -userSid $userSid -userRights 'ReadAndExecute'
 
     Invoke-Checked 'schtasks.exe' @('/create', '/tn', $taskName, '/tr', $cmdPath, '/sc', 'once', '/st', '00:00', '/ru', $userName, '/rp', $password, '/f') 'schtasks /create'
     $taskCreated = $true
@@ -337,8 +373,13 @@ try {
     if ($userCreated) {
         Invoke-Cleanup {
             Invoke-Checked 'net.exe' @('user', $userName, '/delete') "delete $userName"
-            $ErrorActionPreference = 'SilentlyContinue'
-            & net.exe user $userName 2>&1 | Out-Null
+            $prevEap = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'SilentlyContinue'
+                & net.exe user $userName 2>&1 | Out-Null
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
             if ($LASTEXITCODE -eq 0) {
                 $script:cleanupFailed = $true
                 Write-Warning "FAIL: temporary user $userName still exists after delete"

@@ -257,7 +257,7 @@ $executables = @(
 try {{
     if (Test-Path -LiteralPath $pyExe) {{
         Write-LogLine ('$ py38\\python.exe -c "import sys, pathlib; ... raw_semantics"')
-        $pyCheckCmd = '/d /s /c ""' + $pyExe + '" -c "import sys, os; sys.path.insert(0, os.path.abspath(''tests/fixtures'')); import raw_semantics, ssl, http.server; print(sys.version)" > "' + $logsDir + '\\ci-py38.log" 2>&1"'
+        $pyCheckCmd = '/d /s /c ""' + $pyExe + '" -c "import sys, os; sys.path.insert(0, os.path.abspath(''tests/fixtures'')); import raw_semantics, http.server; print(sys.version)" > "' + $logsDir + '\\ci-py38.log" 2>&1"'
         $pyCheckRc = Invoke-WithTimeout -cmdArgs $pyCheckCmd -timeoutSec 30
         if ($pyCheckRc -ne 0) {{
             Write-LogLine ('FAIL: py38 preflight exited ' + $pyCheckRc)
