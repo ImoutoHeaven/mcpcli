@@ -234,6 +234,33 @@ class Tier3Tests(unittest.TestCase):
             proc.terminate.assert_called_once()
             proc.kill.assert_called_once()
 
+    def test_win7_image_retry_is_bounded_and_keeps_hash_check(self):
+        workflow = (CI.parents[1] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        step = workflow.split("      - name: pull and verify Win7 SP1 CI image\n        run: |", 1)[1]
+        script = step.split("      - name:", 1)[0]
+        fixture = r"""
+            HF_OIDC_RESOURCE=fixture
+            WIN7_IMAGE_SHA256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+            sleep() { true; }
+            hf() {
+                echo called >> calls
+                case "$1:$mode" in
+                    buckets:other) echo 'download failed'; return 1 ;;
+                    buckets:bad-hash) printf wrong > "$4"; return 0 ;;
+                    buckets:recover) if [[ $(wc -l < calls) == 2 ]]; then printf abc > "$4"; return 0; fi ;;
+                esac
+                echo '429 Too Many Requests'
+                return 1
+            }
+        """
+        for mode, count, ok in [("recover", 2, True), ("limited", 4, False),
+                                ("other", 1, False), ("bad-hash", 1, False)]:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                result = subprocess.run(["bash", "-c", "mode=" + mode + "\n" + fixture + script],
+                                        cwd=tmp, text=True, capture_output=True)
+                self.assertEqual(result.returncode == 0, ok, result)
+                self.assertEqual((Path(tmp) / "calls").read_text().splitlines(), ["called"] * count)
+
     def test_win7_guest_script_includes_unprivileged_and_py37(self):
         runner = _load_module("run-win7-kvm-suite.py", "run_win7_kvm_suite")
         manifest = win7_manifest()
@@ -244,6 +271,7 @@ class Tier3Tests(unittest.TestCase):
         self.assertIn("PYTHONUTF8", script)
         self.assertIn("PYTHONIOENCODING", script)
         self.assertIn("py37", script)
+        self.assertIn("-cmdArgs $unprivCmdArgs -timeoutSec 480", script)
         self.assertNotIn("py38", script)
         self.assertIn("import raw_semantics, http.server, socket;", script)
         self.assertNotIn("import raw_semantics, ssl, http.server;", script)
@@ -321,6 +349,12 @@ class Tier3Tests(unittest.TestCase):
         self.assertIn("icacls.exe' @($target, '/setowner'", text)
         self.assertIn("Win32_UserProfile", text)
         self.assertIn("Remove-CimInstance", text)
+        self.assertIn("$timer.Elapsed.TotalSeconds -ge 90", text)
+        self.assertIn("$item.LocalPath -ne $path", text)
+        self.assertIn("$item.Special -ne $false", text)
+        self.assertIn("$unregistered -and $observed -and $directory", text)
+        self.assertIn("[System.IO.FileAttributes]::ReparsePoint", text)
+        self.assertIn("$unregistered -and (-not $directory)", text)
         self.assertIn("Assert-Fixture $stickyDir", text)
         self.assertIn("_UNPRIV_SID", text)
         self.assertIn("panicked at", text)

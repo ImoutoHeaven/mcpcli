@@ -2165,10 +2165,12 @@ def v09_cross_server_grep(f):
         ("beta", "list_tables"),
     ]
 
-    # Spec c.2: --oneshot grep across 6 servers where the first 4 hang 5s on session close
+    # Spec c.2: --oneshot grep across 6 servers where the first 4 stall for up to 5s on session close
     # releases concurrency slots immediately (no starvation on servers 5..6) and obeys deadline.
     import http.server
     import socketserver
+
+    grep_finished = threading.Event()
 
     class SlowCloseGrepServer(http.server.ThreadingHTTPServer):
         request_queue_size = 128
@@ -2192,9 +2194,11 @@ def v09_cross_server_grep(f):
 
         def do_DELETE(self):
             idx = int(self.path.rsplit("/", 1)[-1])
-            if 1 <= idx <= 4:
-                time.sleep(5.0)
+            if 1 <= idx <= 4 and grep_finished.wait(5.0):
+                self.close_connection = True
+                return
             self.send_response(200)
+            self.send_header("Connection", "close")
             self.send_header("Content-Length", "0")
             self.end_headers()
 
@@ -2250,6 +2254,7 @@ def v09_cross_server_grep(f):
         assert sc_out["errors"] == []
         assert sc_elapsed < 3.5, f"expected --oneshot --timeout 2 grep < 3.5s, got {sc_elapsed:.3f}s"
     finally:
+        grep_finished.set()
         for name in [f"sc{i}" for i in range(1, 7)]:
             f.settings["servers"].pop(name, None)
         f.save_config()
