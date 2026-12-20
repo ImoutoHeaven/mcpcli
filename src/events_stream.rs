@@ -2071,8 +2071,10 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn ready_results_are_rechecked_before_confirmation() {
+        use futures_util::FutureExt;
+
         let cancel = CancellationToken::new();
         let error = wait_for_command(None, &cancel, async {
             cancel.cancel();
@@ -2082,12 +2084,17 @@ mod tests {
         assert_eq!(error.downcast_ref::<Failure>().unwrap().code, 130);
 
         let cancel = CancellationToken::new();
-        let deadline = Instant::now() + Duration::from_millis(20);
+        let delay = Duration::from_millis(20);
+        let deadline = Instant::now() + delay;
+        let mut completed_at = None;
         let error = wait_for_command(Some(deadline), &cancel, async {
-            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            // Advance the clock in this poll. Yielding would let the timeout branch win.
+            let _ = tokio::time::advance(delay).now_or_never();
+            completed_at = Some(Instant::now());
         })
         .await
         .unwrap_err();
+        assert_eq!(completed_at, Some(deadline));
         assert_eq!(error.downcast_ref::<Failure>().unwrap().code, 5);
     }
 
