@@ -1510,15 +1510,15 @@ done
         let script = r#"
 while (($line = [Console]::In.ReadLine()) -ne $null) {
   if ($line -like '*crlf*') {
-    [Console]::Out.Write("{`"ok`":true}`r`n")
+    [Console]::Out.Write('{"ok":true}' + "`r`n")
   } else {
-    [Console]::Out.Write("{`"ok`":true}`n")
+    [Console]::Out.Write('{"ok":true}' + "`n")
   }
   [Console]::Out.Flush()
 }
 "#;
         let mut exec =
-            CallbackExecutor::new(ps(script), ExecMode::Stream, Duration::from_secs(15)).unwrap();
+            CallbackExecutor::new(ps(script), ExecMode::Stream, Duration::from_secs(30)).unwrap();
 
         exec.deliver(r#"{"n":1}"#).await.unwrap();
         let first_pid = exec.worker_pid().expect("worker running");

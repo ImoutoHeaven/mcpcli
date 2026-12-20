@@ -193,7 +193,16 @@ try {
     [System.IO.File]::WriteAllText($foreignFile, "foreign-sentinel`n", $utf8NoBom)
     [System.IO.File]::WriteAllText($roSentinel, "readonly-sentinel`n", $utf8NoBom)
 
-    Invoke-Checked 'icacls.exe' @($stage, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):RX") 'icacls stage'
+    $stageAcl = New-Object System.Security.AccessControl.DirectorySecurity
+    $stageAcl.SetAccessRuleProtection($true, $false)
+    $inheritAll = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $inheritNone = [System.Security.AccessControl.InheritanceFlags]::None
+    $propNone = [System.Security.AccessControl.PropagationFlags]::None
+    $allowType = [System.Security.AccessControl.AccessControlType]::Allow
+    $stageAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')), 'FullControl', $inheritAll, $propNone, $allowType)))
+    $stageAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')), 'FullControl', $inheritAll, $propNone, $allowType)))
+    $stageAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier($userSid)), 'ReadAndExecute', $inheritNone, $propNone, $allowType)))
+    [System.IO.Directory]::SetAccessControl($stage, $stageAcl)
     Invoke-Checked 'icacls.exe' @($binDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)RX") 'icacls bin'
     Invoke-Checked 'icacls.exe' @($stagedBin, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F', "*$($userSid):RX") 'icacls target-bin.exe'
     Invoke-Checked 'icacls.exe' @($stagedTest, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F', "*$($userSid):RX") 'icacls unprivileged-test.exe'

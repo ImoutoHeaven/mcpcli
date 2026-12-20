@@ -64,22 +64,27 @@ def wait_ssh_banner(proc, timeout=120):
 def ensure_py38_embed(suite_dir=SUITE):
     """Download, verify SHA-256, and extract official Python 3.8.10 embeddable ZIP host-side."""
     py_dir = Path(suite_dir) / "py38"
-    if (py_dir / "python.exe").is_file():
-        return py_dir
-    with tempfile.TemporaryDirectory() as tmp:
-        zip_path = Path(tmp) / "python-3.8.10-embed-amd64.zip"
-        urllib.request.urlretrieve(PY38_EMBED_URL, zip_path)
-        digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
-        if digest != PY38_EMBED_SHA256:
-            raise SystemExit(
-                f"FAIL: python-3.8.10-embed-amd64.zip SHA-256 mismatch: "
-                f"expected {PY38_EMBED_SHA256}, got {digest}"
-            )
-        if py_dir.exists():
-            shutil.rmtree(py_dir)
-        py_dir.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(zip_path) as zf:
-            zf.extractall(py_dir)
+    if not (py_dir / "python.exe").is_file():
+        with tempfile.TemporaryDirectory() as tmp:
+            zip_path = Path(tmp) / "python-3.8.10-embed-amd64.zip"
+            urllib.request.urlretrieve(PY38_EMBED_URL, zip_path)
+            digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+            if digest != PY38_EMBED_SHA256:
+                raise SystemExit(
+                    f"FAIL: python-3.8.10-embed-amd64.zip SHA-256 mismatch: "
+                    f"expected {PY38_EMBED_SHA256}, got {digest}"
+                )
+            if py_dir.exists():
+                shutil.rmtree(py_dir)
+            py_dir.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(zip_path) as zf:
+                zf.extractall(py_dir)
+    ucrt_dir = Path(suite_dir) / "ucrt"
+    if ucrt_dir.is_dir():
+        for dll in sorted(ucrt_dir.glob("*.dll")):
+            dst = py_dir / dll.name
+            if not dst.is_file():
+                shutil.copy2(dll, dst)
     return py_dir
 
 
@@ -175,6 +180,21 @@ if (Test-Path -LiteralPath $pyExe) {{
     $env:PATH = ($pyDir + ';' + $env:PATH)
 }}
 
+$ciTmp = 'C:\\ci-tmp'
+if (-not (Test-Path -LiteralPath $ciTmp)) {{
+    New-Item -ItemType Directory -Path $ciTmp | Out-Null
+}}
+$tmpAcl = New-Object System.Security.AccessControl.DirectorySecurity
+$tmpAcl.SetAccessRuleProtection($true, $false)
+$inheritAll = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+$propNone = [System.Security.AccessControl.PropagationFlags]::None
+$allowType = [System.Security.AccessControl.AccessControlType]::Allow
+$tmpAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')), 'FullControl', $inheritAll, $propNone, $allowType)))
+$tmpAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')), 'FullControl', $inheritAll, $propNone, $allowType)))
+[System.IO.Directory]::SetAccessControl($ciTmp, $tmpAcl)
+$env:TEMP = $ciTmp
+$env:TMP = $ciTmp
+
 $logsDir = {_ps_quote(GUEST_LOGS_WIN)}
 $mainLog = $logsDir + '\\ci-test.log'
 $progressLog = $logsDir + '\\ci-progress.log'
@@ -234,6 +254,19 @@ $executables = @(
 )
 
 try {{
+    if (Test-Path -LiteralPath $pyExe) {{
+        Write-LogLine ('$ py38\\python.exe -c "import sys; print(sys.version)"')
+        $pyCheckRc = Invoke-WithTimeout -cmdArgs ('/d /s /c ""' + $pyExe + '" -c "import sys; print(sys.version)" > "' + $logsDir + '\\ci-py38.log" 2>&1"') -timeoutSec 30
+        if ($pyCheckRc -ne 0) {{
+            Write-LogLine ('FAIL: py38 preflight exited ' + $pyCheckRc)
+            if (Test-Path -LiteralPath ($logsDir + '\\ci-py38.log')) {{
+                foreach ($line in @(Get-Content -LiteralPath ($logsDir + '\\ci-py38.log') -ErrorAction SilentlyContinue)) {{
+                    Write-LogLine $line
+                }}
+            }}
+            $failed = 1
+        }}
+    }}
     foreach ($item in $executables) {{
         $stem = $item.Stem
         $logPath = $logsDir + '\\ci-' + $stem + '.log'

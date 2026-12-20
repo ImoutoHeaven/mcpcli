@@ -81,7 +81,14 @@ pub fn initialize_standard_handles() -> io::Result<()> {
                 && handle != INVALID_HANDLE_VALUE
                 && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
             {
-                return Err(io::Error::last_os_error());
+                let err = io::Error::last_os_error();
+                #[cfg(feature = "legacy-windows")]
+                if err.raw_os_error()
+                    == Some(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32)
+                {
+                    continue;
+                }
+                return Err(err);
             }
         }
     }
