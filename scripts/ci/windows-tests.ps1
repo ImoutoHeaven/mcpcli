@@ -16,7 +16,7 @@ if ($contract) {
     $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
     try {
         if ($identity.IsSystem) { throw "cannot run the account launcher as SYSTEM" }
-        $principal = @('/ru', $identity.Name, '/np', '/rl', 'HIGHEST')
+        $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType S4U -RunLevel Highest
     } finally {
         $identity.Dispose()
     }
@@ -80,13 +80,24 @@ $registered = $false
 $taskStarted = $false
 try {
     Set-Content -LiteralPath $cmd -Encoding ASCII -Value $batch
-    schtasks /create /tn $taskName /tr $cmd /sc once /st 00:00 @principal /f | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "could not register test task" }
+    if ($contract) {
+        $action = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\cmd.exe') `
+            -Argument ('/d /s /c ""{0}""' -f $cmd) -WorkingDirectory $env:GITHUB_WORKSPACE
+        Write-Host "Registering on-demand S4U task $taskName for the Windows account launcher"
+        Register-ScheduledTask -TaskName $taskName -Principal $principal -Action $action -ErrorAction Stop | Out-Null
+    } else {
+        schtasks /create /tn $taskName /tr $cmd /sc once /st 00:00 @principal /f | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "could not register test task" }
+    }
     $registered = $true
     $started = Get-Date
     $lastStatus = $started.AddSeconds(-30)
-    schtasks /run /tn $taskName | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "could not start test task" }
+    if ($contract) {
+        Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
+    } else {
+        schtasks /run /tn $taskName | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "could not start test task" }
+    }
     $taskStarted = $true
     while ($true) {
         Write-NewLog
