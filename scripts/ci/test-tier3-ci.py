@@ -338,6 +338,19 @@ class Tier3Tests(unittest.TestCase):
         self.assertIn("($sid -eq '') -or (($userSid -ne '') -and ($sid -ne $userSid))", cleanup)
         self.assertLess(cleanup.index("Remove-TestProfile $sid"), cleanup.index("'/delete'"))
 
+    def test_windows_ci_starts_the_account_launcher_outside_the_runner_job(self):
+        workflow = (CI.parents[1] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertEqual(workflow.count("windows-tests.ps1 -UnprivilegedTest $unpriv"), 2)
+        task = (CI / "windows-tests.ps1").read_text(encoding="utf-8")
+        self.assertIn("'/ru', $identity.Name, '/np', '/rl', 'HIGHEST'", task)
+        self.assertIn("[guid]::NewGuid()", task)
+        self.assertIn("$info.LastTaskResult -ne 0", task)
+        self.assertIn("$summaries.Count -ne 1", task)
+        self.assertIn("$success.Count -ne 1", task)
+        self.assertIn("[int]$Matches[1] -lt 4", task)
+        self.assertIn("if ($registered) { Remove-TestTask }", task)
+        self.assertIn("$deleteCode -ne 0", task)
+
     def test_standard_account_launch_does_not_load_a_profile_on_modern_windows(self):
         text = (CI / "run-windows-unprivileged.ps1").read_text(encoding="utf-8")
         self.assertIn("$useScheduledTask = [Environment]::OSVersion.Version -lt [Version]'6.2'", text)

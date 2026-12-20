@@ -73,6 +73,21 @@ impl FixtureEnv {
     }
 }
 
+// Only the test account can remove its private directories after a failed assertion.
+// Declare this guard before the daemon stop guard so shutdown runs first.
+struct RemoveOnPanic<'a>(&'a Path);
+
+impl Drop for RemoveOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking()
+            && let Err(error) = fs::remove_dir_all(self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("cannot remove test directory {:?}: {error}", self.0);
+        }
+    }
+}
+
 fn run_cli(bin: &Path, args: &[&str], runtime_dir: &Path, config: Option<&Path>) -> Output {
     let mut cmd = Command::new(bin);
     cmd.env("MCPCLI_RUNTIME_DIR", runtime_dir)
@@ -293,7 +308,9 @@ else:
 async fn ordinary_operations() {
     let env = FixtureEnv::from_env();
     let case_dir = unique_sub(&env.work_dir, "ordinary");
+    let _case_cleanup = RemoveOnPanic(&case_dir);
     let runtime_dir = env.default_runtime();
+    let _runtime_cleanup = RemoveOnPanic(&runtime_dir);
     platform::private_dir(&runtime_dir).expect("create private runtime dir");
 
     let skills_dir = case_dir.join("skills");
@@ -484,7 +501,9 @@ async fn ordinary_operations() {
 async fn daemon_lifecycle_and_peer_check() {
     let env = FixtureEnv::from_env();
     let case_dir = unique_sub(&env.work_dir, "daemon");
+    let _case_cleanup = RemoveOnPanic(&case_dir);
     let runtime_dir = env.default_runtime();
+    let _runtime_cleanup = RemoveOnPanic(&runtime_dir);
     let cfg_path = case_dir.join("mcp.json");
     let server = write_mock(&case_dir);
     fs::write(
@@ -591,6 +610,7 @@ async fn daemon_lifecycle_and_peer_check() {
 fn permission_denied_and_no_residue() {
     let env = FixtureEnv::from_env();
     let case_dir = unique_sub(&env.work_dir, "perm");
+    let _case_cleanup = RemoveOnPanic(&case_dir);
 
     assert_eq!(
         fs::File::open(&env.foreign_file).unwrap_err().kind(),
