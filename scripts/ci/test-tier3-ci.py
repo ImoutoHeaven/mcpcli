@@ -186,6 +186,11 @@ class Tier3Tests(unittest.TestCase):
         self.assertIn("py38", script)
         self.assertIn(r"target\release\mcpcli.exe", script)
         self.assertIn("unprivileged-3333.exe", script)
+        self.assertIn("$ErrorActionPreference = 'Stop'", script)
+        self.assertIn("[System.IO.Directory]::SetAccessControl($ciTmp, $tmpAcl)", script)
+        self.assertIn("^PASS: unprivileged Windows contract tests passed", script)
+        self.assertIn("^test result: FAILED\\.", script)
+        self.assertIn("ci-smoke.log", script)
 
         with self.assertRaises(SystemExit):
             runner.build_guest_script({
@@ -207,6 +212,10 @@ class Tier3Tests(unittest.TestCase):
         self.assertIn("cleanupFailed", text)
         self.assertIn("-EnvPrefix", text)
         self.assertIn("-MinPassed", text)
+        self.assertNotIn("Set-Acl -LiteralPath", text)
+        self.assertIn("Set-Acl -Path $stage -AclObject $stageAcl", text)
+        self.assertIn("exit $exitCode", text)
+        self.assertIn("^test result: FAILED\\.", text)
 
 
 if __name__ == "__main__":

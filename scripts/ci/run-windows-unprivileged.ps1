@@ -129,6 +129,7 @@ function Invoke-Cleanup([scriptblock]$operation) {
     }
 }
 
+$exitCode = 0
 try {
     New-Item -ItemType Directory -Path $policyDir | Out-Null
     $policyDirCreated = $true
@@ -202,7 +203,7 @@ try {
     $stageAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')), 'FullControl', $inheritAll, $propNone, $allowType)))
     $stageAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')), 'FullControl', $inheritAll, $propNone, $allowType)))
     $stageAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier($userSid)), 'ReadAndExecute', $inheritNone, $propNone, $allowType)))
-    Set-Acl -LiteralPath $stage -AclObject $stageAcl
+    Set-Acl -Path $stage -AclObject $stageAcl
     Invoke-Checked 'icacls.exe' @($binDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)RX") 'icacls bin'
     Invoke-Checked 'icacls.exe' @($stagedBin, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F', "*$($userSid):RX") 'icacls target-bin.exe'
     Invoke-Checked 'icacls.exe' @($stagedTest, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F', "*$($userSid):RX") 'icacls unprivileged-test.exe'
@@ -280,11 +281,18 @@ try {
     $allLines = @(Get-Content -LiteralPath $outLog -ErrorAction SilentlyContinue)
     $passedCount = 0
     $summaryFound = $false
+    $failedFound = $false
     foreach ($line in $allLines) {
+        if ($line -cmatch '^test result: FAILED\.') {
+            $failedFound = $true
+        }
         if ($line -cmatch '^test result: ok\. ([0-9]+) passed; 0 failed; 0 ignored;') {
             $passedCount = [int]$Matches[1]
             $summaryFound = $true
         }
+    }
+    if ($failedFound) {
+        throw 'FAIL: test output contains a FAILED summary line'
     }
     if (-not $summaryFound) {
         throw 'FAIL: missing passing summary line with 0 failed and 0 ignored'
@@ -292,6 +300,9 @@ try {
     if ($passedCount -lt $MinPassed) {
         throw "FAIL: expected at least $MinPassed passed tests, got $passedCount"
     }
+} catch {
+    Write-Output $_
+    $exitCode = 1
 } finally {
     if ($taskCreated) {
         Invoke-Cleanup {
@@ -337,7 +348,12 @@ try {
     }
 }
 if ($cleanupFailed) {
-    throw "FAIL: unprivileged Windows cleanup failed for $userName"
+    Write-Output "FAIL: unprivileged Windows cleanup failed for $userName"
+    $exitCode = 1
+}
+if ($exitCode -ne 0) {
+    Write-Output "FAIL: unprivileged Windows contract failed (exit $exitCode)"
+    exit $exitCode
 }
 Write-Output "PASS: unprivileged Windows contract tests passed as $userName"
 exit 0

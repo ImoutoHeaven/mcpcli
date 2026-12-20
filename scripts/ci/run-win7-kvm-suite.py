@@ -169,7 +169,7 @@ def _build_guest_ps1(manifest, win_ws):
     py_win = str(PureWindowsPath(win_ws) / "py38")
     py_exe_win = str(PureWindowsPath(win_ws) / "py38" / "python.exe")
 
-    return f"""$ErrorActionPreference = 'Continue'
+    return f"""$ErrorActionPreference = 'Stop'
 $env:CI = 'true'
 $ws = {_ps_quote(str(win_ws))}
 $env:MCPCLI_TEST_WORKSPACE = $ws
@@ -182,7 +182,7 @@ if (Test-Path -LiteralPath $pyExe) {{
 
 $ciTmp = 'C:\\ci-tmp'
 if (-not (Test-Path -LiteralPath $ciTmp)) {{
-    New-Item -ItemType Directory -Path $ciTmp | Out-Null
+    New-Item -ItemType Directory -Path $ciTmp -ErrorAction Stop | Out-Null
 }}
 $tmpAcl = New-Object System.Security.AccessControl.DirectorySecurity
 $tmpAcl.SetAccessRuleProtection($true, $false)
@@ -191,7 +191,7 @@ $propNone = [System.Security.AccessControl.PropagationFlags]::None
 $allowType = [System.Security.AccessControl.AccessControlType]::Allow
 $tmpAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')), 'FullControl', $inheritAll, $propNone, $allowType)))
 $tmpAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')), 'FullControl', $inheritAll, $propNone, $allowType)))
-Set-Acl -LiteralPath $ciTmp -AclObject $tmpAcl
+[System.IO.Directory]::SetAccessControl($ciTmp, $tmpAcl)
 $env:TEMP = $ciTmp
 $env:TMP = $ciTmp
 
@@ -206,9 +206,10 @@ $binRel = 'target\\release\\{BIN_NAME}'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 if (-not (Test-Path -LiteralPath $logsDir)) {{
-    New-Item -ItemType Directory -Path $logsDir | Out-Null
+    New-Item -ItemType Directory -Path $logsDir -ErrorAction Stop | Out-Null
 }}
-Set-Location -LiteralPath $ws
+Set-Location -LiteralPath $ws -ErrorAction Stop
+$ErrorActionPreference = 'Continue'
 [System.IO.File]::WriteAllText($mainLog, '', $utf8NoBom)
 [System.IO.File]::WriteAllText($progressLog, '', $utf8NoBom)
 
@@ -255,8 +256,9 @@ $executables = @(
 
 try {{
     if (Test-Path -LiteralPath $pyExe) {{
-        Write-LogLine ('$ py38\\python.exe -c "import sys; print(sys.version)"')
-        $pyCheckRc = Invoke-WithTimeout -cmdArgs ('/d /s /c ""' + $pyExe + '" -c "import sys; print(sys.version)" > "' + $logsDir + '\\ci-py38.log" 2>&1"') -timeoutSec 30
+        Write-LogLine ('$ py38\\python.exe -c "import sys, pathlib; ... raw_semantics"')
+        $pyCheckCmd = '/d /s /c ""' + $pyExe + '" -c "import sys, os; sys.path.insert(0, os.path.abspath(''tests/fixtures'')); import raw_semantics, ssl, http.server; print(sys.version)" > "' + $logsDir + '\\ci-py38.log" 2>&1"'
+        $pyCheckRc = Invoke-WithTimeout -cmdArgs $pyCheckCmd -timeoutSec 30
         if ($pyCheckRc -ne 0) {{
             Write-LogLine ('FAIL: py38 preflight exited ' + $pyCheckRc)
             if (Test-Path -LiteralPath ($logsDir + '\\ci-py38.log')) {{
@@ -294,13 +296,20 @@ try {{
         }}
         Write-LogLine ('exit ' + $rc + ' (' + $stem + ')')
         $passedMatch = $false
+        $failedMatch = $false
         foreach ($line in $content) {{
-            if ($line -cmatch '^test result: ok\\. [1-9][0-9]* passed;') {{
+            if ($line -cmatch '^test result: FAILED\\.') {{
+                $failedMatch = $true
+            }}
+            if ($line -cmatch '^test result: ok\\. [1-9][0-9]* passed; 0 failed;') {{
                 $passedMatch = $true
-                break
             }}
         }}
-        if ($passedMatch) {{
+        if ($failedMatch -or (-not $passedMatch)) {{
+            Write-LogLine ('FAIL: ' + $stem + ' did not report clean passing nonzero tests')
+            $failed = 1
+        }}
+        if ($passedMatch -and (-not $failedMatch)) {{
             if ($item.HasUnit) {{ $unitOk = $true }}
             if ($item.HasTest) {{ $testOk = $true }}
         }}
@@ -312,31 +321,58 @@ try {{
     }}
 
     Write-LogLine ('$ ' + $binRel + ' --version')
-    $smokeRc = Invoke-WithTimeout -cmdArgs ('/d /s /c ""' + $binRel + '" --version > "' + $logsDir + '\\ci-smoke.log" 2>&1"') -timeoutSec 60
+    $smokeLog = $logsDir + '\\ci-smoke.log'
+    $smokeRc = Invoke-WithTimeout -cmdArgs ('/d /s /c ""' + $binRel + '" --version > "' + $smokeLog + '" 2>&1"') -timeoutSec 60
     if ($smokeRc -ne 0) {{
+        if (Test-Path -LiteralPath $smokeLog) {{
+            foreach ($line in @(Get-Content -LiteralPath $smokeLog -ErrorAction SilentlyContinue)) {{
+                Write-LogLine $line
+            }}
+        }}
         Write-LogLine ('FAIL: Win7 binary smoke exited ' + $smokeRc)
         $failed = 1
     }}
 
     Write-LogLine ('$ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\\ci\\run-windows-unprivileged.ps1 -Bin ' + $binRel + ' -TestBin ' + $unprivExe + ' -EnvPrefix {UNPRIV_ENV_PREFIX} -MinPassed {UNPRIV_MIN_PASSED}')
-    $unprivCmdArgs = '/d /s /c "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\\ci\\run-windows-unprivileged.ps1 -Bin ' + $binRel + ' -TestBin "' + $unprivExe + '" -EnvPrefix {UNPRIV_ENV_PREFIX} -MinPassed {UNPRIV_MIN_PASSED} -Log "' + $unprivLog + '" > "' + $logsDir + '\\ci-unpriv-runner.log" 2>&1"'
+    $unprivRunnerLog = $logsDir + '\\ci-unpriv-runner.log'
+    $unprivCmdArgs = '/d /s /c "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\\ci\\run-windows-unprivileged.ps1 -Bin ' + $binRel + ' -TestBin "' + $unprivExe + '" -EnvPrefix {UNPRIV_ENV_PREFIX} -MinPassed {UNPRIV_MIN_PASSED} -Log "' + $unprivLog + '" > "' + $unprivRunnerLog + '" 2>&1"'
     $unprivRc = Invoke-WithTimeout -cmdArgs $unprivCmdArgs -timeoutSec 360
     if ($unprivRc -eq 124) {{
         Write-LogLine 'TIMEOUT after 360s (win7-unprivileged)'
     }}
+    $unprivLogLines = @()
     if (Test-Path -LiteralPath $unprivLog) {{
-        foreach ($line in @(Get-Content -LiteralPath $unprivLog -ErrorAction SilentlyContinue)) {{
+        $unprivLogLines = @(Get-Content -LiteralPath $unprivLog -ErrorAction SilentlyContinue)
+        foreach ($line in $unprivLogLines) {{
             Write-LogLine $line
         }}
     }}
-    if ($unprivRc -ne 0) {{
-        $unprivRunnerLog = $logsDir + '\\ci-unpriv-runner.log'
-        if (Test-Path -LiteralPath $unprivRunnerLog) {{
-            foreach ($line in @(Get-Content -LiteralPath $unprivRunnerLog -ErrorAction SilentlyContinue)) {{
-                Write-LogLine $line
-            }}
+    $unprivRunnerLines = @()
+    if (Test-Path -LiteralPath $unprivRunnerLog) {{
+        $unprivRunnerLines = @(Get-Content -LiteralPath $unprivRunnerLog -ErrorAction SilentlyContinue)
+    }}
+    $unprivRunnerPass = $false
+    foreach ($line in $unprivRunnerLines) {{
+        if ($line -cmatch '^PASS: unprivileged Windows contract tests passed') {{
+            $unprivRunnerPass = $true
+            break
         }}
-        Write-LogLine ('FAIL: Win7 unprivileged contract failed (exit ' + $unprivRc + ')')
+    }}
+    $unprivTestPass = $false
+    $unprivTestFailed = $false
+    foreach ($line in $unprivLogLines) {{
+        if ($line -cmatch '^test result: FAILED\\.') {{
+            $unprivTestFailed = $true
+        }}
+        if ($line -cmatch '^test result: ok\\. [1-9][0-9]* passed; 0 failed; 0 ignored;') {{
+            $unprivTestPass = $true
+        }}
+    }}
+    if (($unprivRc -ne 0) -or (-not $unprivRunnerPass) -or (-not $unprivTestPass) -or $unprivTestFailed) {{
+        foreach ($line in $unprivRunnerLines) {{
+            Write-LogLine $line
+        }}
+        Write-LogLine ('FAIL: Win7 unprivileged contract failed (exit ' + $unprivRc + ', runnerPass=' + $unprivRunnerPass + ', testPass=' + $unprivTestPass + ', testFailed=' + $unprivTestFailed + ')')
         $failed = 1
     }}
 }} catch {{

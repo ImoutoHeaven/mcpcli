@@ -1242,8 +1242,6 @@ done
     const ONESHOT_STDIN_HELPER: &str = "events_exec::tests::windows_oneshot_stdin_helper_entry";
     #[cfg(windows)]
     const ONESHOT_FAILURE_HELPER: &str = "events_exec::tests::windows_oneshot_failure_helper_entry";
-    #[cfg(windows)]
-    const STREAM_ACK_HELPER: &str = "events_exec::tests::windows_stream_ack_helper_entry";
 
     #[cfg(windows)]
     fn selected_helper(name: &str) -> bool {
@@ -1293,27 +1291,6 @@ done
         writeln!(stderr, "win fatal").unwrap();
         stderr.flush().unwrap();
         std::process::exit(7);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_stream_ack_helper_entry() {
-        if !selected_helper(STREAM_ACK_HELPER) {
-            return;
-        }
-        use std::io::BufRead;
-        let stdin = std::io::stdin();
-        let mut stdout = std::io::stdout().lock();
-        for line in stdin.lock().lines() {
-            let line = line.unwrap();
-            let ack = if line.contains("crlf") {
-                "{\"ok\":true}\r\n"
-            } else {
-                "{\"ok\":true}\n"
-            };
-            stdout.write_all(ack.as_bytes()).unwrap();
-            stdout.flush().unwrap();
-        }
     }
 
     #[cfg(windows)]
@@ -1530,8 +1507,10 @@ done
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_stream_handles_lf_and_crlf_acks_and_reuses_worker() {
+        let python = std::env::var("MCPCLI_TEST_PYTHON").unwrap_or_else(|_| "python".to_owned());
+        let script = "import sys\nfor l in sys.stdin:\n    sys.stdout.buffer.write(b'{\"ok\":true}\\r\\n' if 'crlf' in l else b'{\"ok\":true}\\n')\n    sys.stdout.buffer.flush()\n";
         let mut exec = CallbackExecutor::new(
-            native_callback_argv(STREAM_ACK_HELPER),
+            vec![python, "-u".to_owned(), "-c".to_owned(), script.to_owned()],
             ExecMode::Stream,
             Duration::from_secs(15),
         )
