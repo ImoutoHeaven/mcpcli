@@ -128,7 +128,7 @@ fn identity_is_unprivileged() {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows_sys::Win32::Security::{
             GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
         };

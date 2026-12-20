@@ -169,9 +169,11 @@ impl Job {
 
     fn adopt(child: &Child) -> io::Result<Self> {
         let job = Self::create_kill_on_close()?;
+        #[cfg(not(feature = "legacy-windows"))]
+        let JobInner::Job(handle) = &job.0;
+        #[cfg(feature = "legacy-windows")]
         let handle = match &job.0 {
             JobInner::Job(handle) => handle,
-            #[cfg(feature = "legacy-windows")]
             JobInner::ToolHelpFallback { .. } => unreachable!(),
         };
         let process = child
