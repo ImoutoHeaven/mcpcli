@@ -492,7 +492,11 @@ def run_suite():
                     raise
 
                 test_cmd = (
-                    f"cd {ws_q} && MCPCLI_TEST_WORKSPACE={ws_q} python3 scripts/ci/run-tests.py "
+                    f"umask 0022 && cd {ws_q} && "
+                    f"tmp_dir=$(mktemp -d /tmp/mcpcli-ci-XXXXXX) && chmod 0700 \"$tmp_dir\" && "
+                    f"trap 'rm -rf \"$tmp_dir\"' EXIT && "
+                    f"TMPDIR=\"$tmp_dir\" PYTHONIOENCODING=utf-8 MCPCLI_TEST_WORKSPACE={ws_q} "
+                    f"python3 scripts/ci/run-tests.py "
                     f"--prebuilt {shlex.quote(MANIFEST.as_posix())} "
                     f"--exclude-test {shlex.quote(UNPRIV_TEST_NAME)} "
                     f"--timeout 1200 --note {shlex.quote(TEST_NOTE)}"

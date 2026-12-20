@@ -684,9 +684,9 @@ fn open_relative(
         } else {
             FILE_READ_DATA
         };
-    let mut handle = std::ptr::null_mut();
-    let mut status_block = IO_STATUS_BLOCK::default();
     let mut open = |security, attr_flags| {
+        let mut handle = std::ptr::null_mut();
+        let mut status_block = IO_STATUS_BLOCK::default();
         let attributes = OBJECT_ATTRIBUTES {
             Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
             RootDirectory: parent.as_raw_handle(),
@@ -696,7 +696,7 @@ fn open_relative(
             ..Default::default()
         };
         // The single name, parent, optional protected descriptor and status buffer stay live.
-        unsafe {
+        let status = unsafe {
             NtCreateFile(
                 &mut handle,
                 access,
@@ -716,7 +716,8 @@ fn open_relative(
                 std::ptr::null(),
                 0,
             )
-        }
+        };
+        (status, handle)
     };
     let mut call_open = |attr_flags| {
         if let Some(security) = create {
@@ -730,20 +731,18 @@ fn open_relative(
             open(std::ptr::null_mut(), attr_flags)
         }
     };
-    let status = call_open(OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE);
+    let (status, handle) = call_open(OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE);
     #[cfg(feature = "legacy-windows")]
-    let status = if status == windows_sys::Win32::Foundation::STATUS_INVALID_PARAMETER {
+    let (status, handle) = if status == windows_sys::Win32::Foundation::STATUS_INVALID_PARAMETER {
         if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
             // SAFETY: close any partial handle returned by the failed call before retrying.
             unsafe { CloseHandle(handle) };
         }
-        handle = std::ptr::null_mut();
-        status_block = IO_STATUS_BLOCK::default();
         // shortcut: OBJ_DONT_REPARSE requires Windows 10 RS1+; Win7/8/8.1 rely on single-segment
         // names, FILE_OPEN_REPARSE_POINT, and the post-open FILE_ATTRIBUTE_REPARSE_POINT check.
         call_open(OBJ_CASE_INSENSITIVE)
     } else {
-        status
+        (status, handle)
     };
     if status != 0 {
         if !handle.is_null() && handle != INVALID_HANDLE_VALUE {

@@ -48,7 +48,7 @@ impl Drop for Job {
 
 pub(crate) fn spawn_in_job(command: &mut Command) -> io::Result<(Child, Job)> {
     command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-    let mut child = command.spawn()?;
+    let child = command.spawn()?;
     match Job::adopt(&child) {
         Ok(job) => Ok((child, job)),
         Err(error) => {
@@ -169,8 +169,10 @@ impl Job {
 
     fn adopt(child: &Child) -> io::Result<Self> {
         let job = Self::create_kill_on_close()?;
-        let JobInner::Job(ref handle) = job.0 else {
-            unreachable!();
+        let handle = match &job.0 {
+            JobInner::Job(handle) => handle,
+            #[cfg(feature = "legacy-windows")]
+            JobInner::ToolHelpFallback { .. } => unreachable!(),
         };
         let process = child
             .raw_handle()

@@ -323,6 +323,7 @@ try {
                 $script:cleanupFailed = $true
                 Write-Warning "FAIL: temporary user $userName still exists after delete"
             }
+            $global:LASTEXITCODE = 0
         }
     }
 }
@@ -330,3 +331,4 @@ if ($cleanupFailed) {
     throw "FAIL: unprivileged Windows cleanup failed for $userName"
 }
 Write-Output "PASS: unprivileged Windows contract tests passed as $userName"
+exit 0

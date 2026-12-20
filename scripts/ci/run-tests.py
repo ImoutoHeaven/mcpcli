@@ -83,10 +83,22 @@ def outside_job():
         raise RuntimeError("Windows daemon tests must run outside the runner's Job")
 
 
+def write_stdout(text):
+    if not text:
+        return
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        buf.write(text.encode(sys.stdout.encoding or "utf-8", errors="replace"))
+        buf.flush()
+    else:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+
+
 def run(command, timeout, log, env, capture=False):
     print("$ " + subprocess.list2cmdline(command), flush=True)
     started = time.monotonic()
-    with log.open("w", encoding="utf-8") as output, log.open("r", encoding="utf-8", errors="replace") as progress:
+    with log.open("w", encoding="utf-8", errors="replace") as output, log.open("r", encoding="utf-8", errors="replace") as progress:
         child = subprocess.Popen(command, env=env, stdout=output, stderr=subprocess.STDOUT,
                                  start_new_session=os.name != "nt")
         try:
@@ -96,12 +108,12 @@ def run(command, timeout, log, env, capture=False):
                     code = child.wait(timeout=min(1, remaining))
                 except subprocess.TimeoutExpired:
                     if not capture:
-                        print(progress.read(), end="", flush=True)
+                        write_stdout(progress.read())
                     if time.monotonic() >= started + timeout:
                         raise
                 else:
                     if not capture:
-                        print(progress.read(), end="", flush=True)
+                        write_stdout(progress.read())
                     break
         except subprocess.TimeoutExpired:
             if os.name == "nt":
@@ -113,7 +125,7 @@ def run(command, timeout, log, env, capture=False):
             raise AssertionError(f"command exceeded {timeout}s: {command}")
     text = log.read_text(encoding="utf-8", errors="replace")
     if capture and code:
-        print(text, end="", flush=True)
+        write_stdout(text)
     print(f"exit {code} after {time.monotonic() - started:.1f}s", flush=True)
     if code:
         raise AssertionError(f"exit {code}: {command}")
