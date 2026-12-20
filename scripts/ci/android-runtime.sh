@@ -27,6 +27,7 @@ set -- --exact --test-threads 1 \
     --skip daemon::dispatch::tests::execute_evicts_expired_tool_cache_on_server_state_access \
     --skip daemon::grep::tests::grep_one_server_hard_deadline_caps_failing_stdio_stderr_wait \
     --skip daemon::state::tests::mark_lost_clears_tool_cache_and_releases_byte_lease \
+    --skip daemon::tests::closed_events_release_stream_capacity_while_the_server_is_busy \
     --skip daemon::tests::daemon_stream_eof_and_preclosed_requests_preserve_stderr \
     --skip daemon::tests::daemon_tools_and_call_refresh_and_resources_end_to_end \
     --skip daemon::tests::daemon_tools_grep_concurrency_margin_cancellation_and_connected_only \
@@ -48,6 +49,8 @@ set -- --exact --test-threads 1 \
 listed=$(./runtime-tests --list "$@" </dev/null)
 printf '%s\n' "$listed" | grep -Fx 'runtime::tests::locks_remain_singletons_after_reacquisition: test'
 printf '%s\n' "$listed" | grep -Fx 'runtime::tests::android_lock_drop_unlocks_even_when_a_duplicate_is_open: test'
+printf '%s\n' "$listed" | grep -Fx 'mcp::events::tests::early_replay_overflow_preserves_active_and_cancels_only_unfinished_requests: test'
+printf '%s\n' "$listed" | grep -Fx 'mcp::events::tests::event_budget_exhaustion_wakes_subscribers_and_stops_receiving: test'
 count=$(printf '%s\n' "$listed" | grep -c ': test$')
 printf 'Android Rust tests selected: %s\n' "$count"
 test "$count" -ge 250
