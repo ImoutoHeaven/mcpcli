@@ -2,8 +2,12 @@
 pub mod local;
 #[cfg(unix)]
 mod unix;
+#[cfg(all(test, windows, target_env = "msvc", feature = "legacy-windows"))]
+mod win7_ole32_thunk;
 #[cfg(windows)]
 mod windows;
+#[cfg(any(test, all(windows, feature = "legacy-windows")))]
+mod windows_ancestry;
 #[cfg(windows)]
 pub(crate) mod windows_job;
 #[cfg(unix)]

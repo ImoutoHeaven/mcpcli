@@ -1,3 +1,6 @@
+#[cfg(all(windows, target_env = "msvc", feature = "legacy-windows"))]
+#[path = "../src/platform/win7_ole32_thunk.rs"]
+mod win7_ole32_thunk;
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader},
@@ -35,11 +38,11 @@ impl Fixture {
     fn log(&self) -> PathBuf {
         self.dir.path().join("wire.log")
     }
+    fn workspace() -> String {
+        std::env::var("MCPCLI_TEST_WORKSPACE").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").into())
+    }
     fn script() -> String {
-        format!(
-            "{}/tests/fixtures/protocol_server.py",
-            env!("CARGO_MANIFEST_DIR")
-        )
+        format!("{}/tests/fixtures/protocol_server.py", Self::workspace())
     }
     fn args(&self, modern: bool, mode: &str) -> Vec<String> {
         let mut args = vec![
@@ -142,7 +145,7 @@ fn running(pid: u32) -> bool {
     let status = Command::new(python())
         .arg(format!(
             "{}/tests/platform_support.py",
-            env!("CARGO_MANIFEST_DIR")
+            Fixture::workspace()
         ))
         .args(["--running", &pid.to_string()])
         .status()

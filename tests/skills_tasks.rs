@@ -1,5 +1,8 @@
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(all(windows, target_env = "msvc", feature = "legacy-windows"))]
+#[path = "../src/platform/win7_ole32_thunk.rs"]
+mod win7_ole32_thunk;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -1665,7 +1668,10 @@ async fn sigint_oneshot_and_daemon_tasks_and_sync_immediate_exit() {
 async fn oneshot_task_interrupt_waits_for_cancel_and_child_cleanup() {
     let (_tmp, cfg, run_dir) = make_temp_env("slow-cancel");
     let log = cfg.with_file_name("shutdown.log");
-    let python = std::env::var("MCPCLI_TEST_PYTHON").unwrap_or_else(|_| "python3".into());
+    let python = std::env::var("MCPCLI_TEST_PYTHON")
+        .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
+    let workspace = std::env::var("MCPCLI_TEST_WORKSPACE")
+        .unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").into());
     std::fs::write(
         &cfg,
         serde_json::to_vec(&json!({
@@ -1674,7 +1680,7 @@ async fn oneshot_task_interrupt_waits_for_cancel_and_child_cleanup() {
                     "transport": "stdio",
                     "command": python,
                     "args": [
-                        format!("{}/tests/fixtures/slow_task_shutdown.py", env!("CARGO_MANIFEST_DIR")),
+                        format!("{workspace}/tests/fixtures/slow_task_shutdown.py"),
                         log
                     ]
                 }

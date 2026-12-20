@@ -1,7 +1,11 @@
 //! A child starts suspended so it cannot create descendants before joining its job.
+#[cfg(feature = "legacy-windows")]
+use super::windows_ancestry::verified;
+#[cfg(feature = "legacy-windows")]
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use tokio::process::Child;
+use tokio::process::{Child, Command};
 use windows_sys::Win32::{
     Foundation::INVALID_HANDLE_VALUE,
     System::{
@@ -15,13 +19,127 @@ use windows_sys::Win32::{
             QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
         },
         Threading::{
-            GetProcessIdOfThread, OpenThread, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION,
-            THREAD_SUSPEND_RESUME,
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, GetProcessIdOfThread, OpenThread, ResumeThread,
+            THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
         },
     },
 };
 
-pub(crate) struct Job(OwnedHandle);
+enum JobInner {
+    Job(OwnedHandle),
+    #[cfg(feature = "legacy-windows")]
+    ToolHelpFallback {
+        root: OwnedHandle,
+        root_pid: u32,
+        root_creation_time: u64,
+    },
+}
+
+pub(crate) struct Job(JobInner);
+
+#[cfg(feature = "legacy-windows")]
+impl Drop for Job {
+    fn drop(&mut self) {
+        if matches!(self.0, JobInner::ToolHelpFallback { .. }) {
+            let _ = self.terminate();
+        }
+    }
+}
+
+pub(crate) fn spawn_in_job(command: &mut Command) -> io::Result<(Child, Job)> {
+    command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+    let mut child = command.spawn()?;
+    match Job::adopt(&child) {
+        Ok(job) => Ok((child, job)),
+        Err(error) => {
+            kill_and_reap(child);
+            #[cfg(feature = "legacy-windows")]
+            if error.raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32)
+            {
+                return spawn_in_job_legacy_fallback(command);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn kill_and_reap(mut child: Child) {
+    let _ = child.start_kill();
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+}
+
+#[cfg(feature = "legacy-windows")]
+fn spawn_in_job_legacy_fallback(command: &mut Command) -> io::Result<(Child, Job)> {
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_BREAKAWAY_FROM_JOB, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE,
+    };
+
+    let breakaway = command
+        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_BREAKAWAY_FROM_JOB)
+        .spawn();
+    match breakaway {
+        Ok(child) => match Job::adopt(&child) {
+            Ok(job) => return Ok((child, job)),
+            Err(error) => {
+                kill_and_reap(child);
+                if error.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) {
+                    return Err(error);
+                }
+            }
+        },
+        Err(error) if error.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) => {
+            return Err(error);
+        }
+        Err(_) => {}
+    }
+
+    // shortcut: under a breakaway-forbidding Win7 parent Job, nested Jobs are unavailable;
+    // a grandchild whose intermediate parent already exited cannot be guaranteed killed.
+    let child = command
+        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+        .spawn()?;
+    let pid = match child.id() {
+        Some(pid) => pid,
+        None => {
+            kill_and_reap(child);
+            return Err(io::Error::other("MCP child has no PID"));
+        }
+    };
+    let root = match open_process(
+        pid,
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
+    ) {
+        Ok(handle) => handle,
+        Err(error) => {
+            kill_and_reap(child);
+            return Err(error);
+        }
+    };
+    let root_creation_time = match creation_time(&root) {
+        Ok(time) => time,
+        Err(error) => {
+            kill_and_reap(child);
+            return Err(error);
+        }
+    };
+    if let Err(error) = resume(pid) {
+        kill_and_reap(child);
+        return Err(error);
+    }
+    Ok((
+        child,
+        Job(JobInner::ToolHelpFallback {
+            root,
+            root_pid: pid,
+            root_creation_time,
+        }),
+    ))
+}
 
 impl Job {
     fn create_kill_on_close() -> io::Result<Self> {
@@ -31,13 +149,13 @@ impl Job {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: this is the newly created handle, owned exactly once.
-        let job = Self(unsafe { OwnedHandle::from_raw_handle(raw) });
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         // SAFETY: the handle and correctly sized information buffer are live.
         if unsafe {
             SetInformationJobObject(
-                job.0.as_raw_handle(),
+                handle.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
                 std::mem::size_of_val(&limits) as u32,
@@ -46,16 +164,19 @@ impl Job {
         {
             return Err(io::Error::last_os_error());
         }
-        Ok(job)
+        Ok(Self(JobInner::Job(handle)))
     }
 
-    pub(crate) fn adopt(child: &Child) -> io::Result<Self> {
+    fn adopt(child: &Child) -> io::Result<Self> {
         let job = Self::create_kill_on_close()?;
+        let JobInner::Job(ref handle) = job.0 else {
+            unreachable!();
+        };
         let process = child
             .raw_handle()
             .ok_or_else(|| io::Error::other("MCP child has no process handle"))?;
         // SAFETY: the suspended child and job handles remain live through assignment.
-        if unsafe { AssignProcessToJobObject(job.0.as_raw_handle(), process) } == 0 {
+        if unsafe { AssignProcessToJobObject(handle.as_raw_handle(), process) } == 0 {
             return Err(io::Error::last_os_error());
         }
         resume(
@@ -67,29 +188,49 @@ impl Job {
     }
 
     pub(crate) fn terminate(&self) -> io::Result<()> {
-        // SAFETY: this owned handle has JOB_OBJECT_TERMINATE access.
-        if unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) } == 0 {
-            return Err(io::Error::last_os_error());
+        match &self.0 {
+            JobInner::Job(handle) => {
+                // SAFETY: this owned handle has JOB_OBJECT_TERMINATE access.
+                if unsafe { TerminateJobObject(handle.as_raw_handle(), 1) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            }
+            #[cfg(feature = "legacy-windows")]
+            JobInner::ToolHelpFallback {
+                root,
+                root_pid,
+                root_creation_time,
+            } => toolhelp_kill(root, *root_pid, *root_creation_time),
         }
-        Ok(())
     }
 
     pub(crate) fn is_empty(&self) -> io::Result<bool> {
-        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-        // SAFETY: the information class matches the live output buffer.
-        if unsafe {
-            QueryInformationJobObject(
-                self.0.as_raw_handle(),
-                JobObjectBasicAccountingInformation,
-                (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
-                std::mem::size_of_val(&info) as u32,
-                std::ptr::null_mut(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
+        match &self.0 {
+            JobInner::Job(handle) => {
+                let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+                // SAFETY: the information class matches the live output buffer.
+                if unsafe {
+                    QueryInformationJobObject(
+                        handle.as_raw_handle(),
+                        JobObjectBasicAccountingInformation,
+                        (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                        std::mem::size_of_val(&info) as u32,
+                        std::ptr::null_mut(),
+                    )
+                } == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(info.ActiveProcesses == 0)
+            }
+            #[cfg(feature = "legacy-windows")]
+            JobInner::ToolHelpFallback {
+                root,
+                root_pid,
+                root_creation_time,
+            } => toolhelp_is_empty(root, *root_pid, *root_creation_time),
         }
-        Ok(info.ActiveProcesses == 0)
     }
 }
 
@@ -147,6 +288,252 @@ fn resume_owned_thread(pid: u32, tid: u32) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(feature = "legacy-windows")]
+fn open_process(pid: u32, rights: u32) -> io::Result<OwnedHandle> {
+    // SAFETY: Windows checks the requested access; a non-null result is a new owned handle.
+    let raw = unsafe { windows_sys::Win32::System::Threading::OpenProcess(rights, 0, pid) };
+    if raw.is_null() {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+    }
+}
+
+#[cfg(feature = "legacy-windows")]
+fn creation_time(process: &OwnedHandle) -> io::Result<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: all four output structs are writable and the process handle stays live.
+    if unsafe {
+        GetProcessTimes(
+            process.as_raw_handle(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+}
+
+#[cfg(feature = "legacy-windows")]
+fn gone(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32)
+}
+
+#[cfg(feature = "legacy-windows")]
+fn signaled(process: &OwnedHandle) -> bool {
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    // SAFETY: nonblocking wait on a live handle with SYNCHRONIZE access.
+    unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+}
+
+#[cfg(feature = "legacy-windows")]
+fn gone_or_exited(pid: u32) -> bool {
+    match open_process(
+        pid,
+        windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE,
+    ) {
+        Ok(process) => signaled(&process),
+        Err(error) => gone(&error),
+    }
+}
+
+#[cfg(feature = "legacy-windows")]
+struct Pin {
+    process: OwnedHandle,
+    can_wait: bool,
+    born: u64,
+}
+
+#[cfg(feature = "legacy-windows")]
+impl Pin {
+    fn open(pid: u32) -> io::Result<Self> {
+        use windows_sys::Win32::System::Threading::{
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+        let (process, can_wait) =
+            match open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE) {
+                Ok(process) => (process, true),
+                Err(error) if !gone(&error) => {
+                    (open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?, false)
+                }
+                Err(error) => return Err(error),
+            };
+        let born = creation_time(&process)?;
+        Ok(Self {
+            process,
+            can_wait,
+            born,
+        })
+    }
+
+    fn exited(&self) -> bool {
+        use windows_sys::Win32::Foundation::STILL_ACTIVE;
+        use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+        if self.can_wait {
+            return signaled(&self.process);
+        }
+        let mut code = 0;
+        // SAFETY: the query handle is live and code is writable.
+        unsafe {
+            GetExitCodeProcess(self.process.as_raw_handle(), &mut code) != 0
+                && code != STILL_ACTIVE as u32
+        }
+    }
+}
+
+#[cfg(feature = "legacy-windows")]
+fn has_entry(ok: i32) -> io::Result<bool> {
+    if ok != 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES as i32) {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+#[cfg(feature = "legacy-windows")]
+fn descendants(root: u32) -> io::Result<Vec<(u32, u32)>> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    // SAFETY: TH32CS_SNAPPROCESS ignores the PID argument.
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: newly created snapshot handle owned here.
+    let snap = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    // SAFETY: live snapshot and properly sized entry buffer.
+    let mut more = has_entry(unsafe { Process32FirstW(snap.as_raw_handle(), &mut entry) })?;
+    while more {
+        if entry.th32ProcessID != 0 {
+            children
+                .entry(entry.th32ParentProcessID)
+                .or_default()
+                .push(entry.th32ProcessID);
+        }
+        // SAFETY: as for Process32FirstW.
+        more = has_entry(unsafe { Process32NextW(snap.as_raw_handle(), &mut entry) })?;
+    }
+    let mut visited = HashSet::from([root]);
+    let mut queue = VecDeque::from([root]);
+    let mut edges = Vec::new();
+    while let Some(parent) = queue.pop_front() {
+        if let Some(ids) = children.remove(&parent) {
+            for child in ids {
+                if visited.insert(child) {
+                    edges.push((parent, child));
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+    Ok(edges)
+}
+
+#[cfg(feature = "legacy-windows")]
+fn candidates(root: u32, born: u64) -> io::Result<Vec<(u32, io::Result<Pin>)>> {
+    let pins = descendants(root)?
+        .into_iter()
+        .map(|(_, pid)| (pid, Pin::open(pid)))
+        .collect();
+    Ok(verified((root, born), descendants(root)?, pins, |p| p.born))
+}
+
+#[cfg(feature = "legacy-windows")]
+fn terminate_process(handle: &OwnedHandle) -> io::Result<()> {
+    // SAFETY: handle grants termination access and stays live.
+    if unsafe { windows_sys::Win32::System::Threading::TerminateProcess(handle.as_raw_handle(), 1) }
+        != 0
+    {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(feature = "legacy-windows")]
+fn toolhelp_is_empty(root: &OwnedHandle, pid: u32, born: u64) -> io::Result<bool> {
+    if !signaled(root) {
+        return Ok(false);
+    }
+    for (child, candidate) in candidates(pid, born)? {
+        match candidate {
+            Ok(pin) if !pin.exited() => return Ok(false),
+            Err(_) if !gone_or_exited(child) => return Ok(false),
+            _ => {}
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "legacy-windows")]
+fn toolhelp_kill(root: &OwnedHandle, pid: u32, born: u64) -> io::Result<()> {
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::Threading::PROCESS_TERMINATE;
+    if let Err(error) = terminate_process(root)
+        && !signaled(root)
+    {
+        return Err(error);
+    }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let mut remaining = !signaled(root);
+        let mut failure = None;
+        for (child, candidate) in candidates(pid, born)? {
+            match candidate {
+                Ok(pin) if !pin.exited() => {
+                    let result =
+                        open_process(child, PROCESS_TERMINATE).and_then(|h| terminate_process(&h));
+                    if let Err(error) = result
+                        && !gone(&error)
+                        && !pin.exited()
+                    {
+                        failure = Some(error);
+                    }
+                    remaining = true;
+                }
+                Err(error) if !gone_or_exited(child) => {
+                    failure = Some(error);
+                    remaining = true;
+                }
+                _ => {}
+            }
+        }
+        if !remaining {
+            return Ok(());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(failure.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "descendants remain after TerminateProcess",
+                )
+            }));
+        }
+        std::thread::sleep(left.min(Duration::from_millis(10)));
+    }
 }
 
 #[cfg(test)]

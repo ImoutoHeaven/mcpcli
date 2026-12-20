@@ -270,25 +270,15 @@ impl ChildTransport<ChildStdout, ChildStdin> {
         #[cfg(unix)]
         crate::platform::configure_child_process_group(&mut command);
         #[cfg(windows)]
-        command
-            .creation_flags(
-                windows_sys::Win32::System::Threading::CREATE_SUSPENDED
-                    | windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
-            )
-            .kill_on_drop(true);
+        command.kill_on_drop(true);
+        #[cfg(unix)]
         let mut child = command.spawn()?;
         #[cfg(unix)]
         let group = child.id().map(|id| id as i32);
         #[cfg(windows)]
-        let job = match windows_job::Job::adopt(&child) {
-            Ok(job) => Some(job),
-            Err(error) => {
-                let _ = child.start_kill();
-                tokio::spawn(async move {
-                    let _ = child.wait().await;
-                });
-                return Err(error);
-            }
+        let (mut child, job) = {
+            let (child, job) = windows_job::spawn_in_job(&mut command)?;
+            (child, Some(job))
         };
         let stdout = child.stdout.take().expect("piped stdout");
         let stdin = child.stdin.take().expect("piped stdin");

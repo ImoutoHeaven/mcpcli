@@ -1,4 +1,8 @@
 mod cli;
+#[cfg(all(windows, target_env = "msvc", feature = "legacy-windows"))]
+mod win7_ole32_thunk {
+    include!("platform/win7_ole32_thunk.rs");
+}
 
 use crate::cli::args::{Cli, Command, DaemonCommand, EventsCommand, TopLevelHelpProbe};
 use crate::cli::events::run_events_stream;

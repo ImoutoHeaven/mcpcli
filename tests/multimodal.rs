@@ -1,3 +1,6 @@
+#[cfg(all(windows, target_env = "msvc", feature = "legacy-windows"))]
+#[path = "../src/platform/win7_ole32_thunk.rs"]
+mod win7_ole32_thunk;
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader},

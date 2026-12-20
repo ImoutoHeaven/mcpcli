@@ -479,9 +479,28 @@ pub fn spawn_daemon(command: &mut Command) -> io::Result<Child> {
         } else {
             0
         };
-    let mut child = command.creation_flags(flags).spawn().map_err(|error| {
-        if inside != 0 { io::Error::other(format!("daemon cannot leave the starter's Job; start it from a terminal outside the host, or use daemon run: {error}")) } else { error }
-    })?;
+    let mut child = match command.creation_flags(flags).spawn() {
+        Ok(child) => child,
+        #[cfg(feature = "legacy-windows")]
+        Err(error)
+            if inside != 0
+                && error.raw_os_error()
+                    == Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32) =>
+        {
+            command
+                .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+                .spawn()?
+        }
+        Err(error) => {
+            return Err(if inside != 0 {
+                io::Error::other(format!(
+                    "daemon cannot leave the starter's Job; start it from a terminal outside the host, or use daemon run: {error}"
+                ))
+            } else {
+                error
+            });
+        }
+    };
     let mut child_inside = 0;
     if unsafe {
         IsProcessInJob(
@@ -490,11 +509,28 @@ pub fn spawn_daemon(command: &mut Command) -> io::Result<Child> {
             &mut child_inside,
         )
     } == 0
-        || child_inside != 0
     {
+        let err = io::Error::last_os_error();
         let _ = child.kill();
         let _ = child.wait();
-        return Err(io::Error::other("daemon did not escape the starter's Job"));
+        return Err(err);
+    }
+    if child_inside != 0 {
+        #[cfg(feature = "legacy-windows")]
+        {
+            // shortcut: under a breakaway-forbidding Win7 parent Job, daemon lifetime is bounded
+            // by that Job; run outside it when persistent daemon lifetime is required.
+            eprintln!(
+                "mcpcli: warning: daemon could not leave the starter's Job (legacy-windows); lifetime is bounded by the parent Job"
+            );
+            return Ok(child);
+        }
+        #[cfg(not(feature = "legacy-windows"))]
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other("daemon did not escape the starter's Job"));
+        }
     }
     Ok(child)
 }
@@ -620,8 +656,13 @@ fn open_relative(
     if name == "." || name == ".." {
         return Err(refuse("dot directory entries are not supported"));
     }
-    if name.encode_wide().any(|unit| unit == u16::from(b':')) {
-        return Err(refuse("alternate data streams are not supported"));
+    if name
+        .encode_wide()
+        .any(|unit| unit == u16::from(b':') || unit == u16::from(b'/') || unit == u16::from(b'\\'))
+    {
+        return Err(refuse(
+            "alternate data streams and path separators are not supported",
+        ));
     }
     let mut name = wide(name)?;
     let length = u16::try_from((name.len() - 1) * 2)
@@ -645,12 +686,12 @@ fn open_relative(
         };
     let mut handle = std::ptr::null_mut();
     let mut status_block = IO_STATUS_BLOCK::default();
-    let mut open = |security| {
+    let mut open = |security, attr_flags| {
         let attributes = OBJECT_ATTRIBUTES {
             Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
             RootDirectory: parent.as_raw_handle(),
             ObjectName: &mut name,
-            Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+            Attributes: attr_flags,
             SecurityDescriptor: security,
             ..Default::default()
         };
@@ -677,14 +718,32 @@ fn open_relative(
             )
         }
     };
-    let status = if let Some(security) = create {
-        security.with_raw(|raw| {
-            // SAFETY: with_raw supplies a live SECURITY_ATTRIBUTES and owns its descriptor.
-            let raw = unsafe { &*raw.cast::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>() };
-            open(raw.lpSecurityDescriptor.cast())
-        })
+    let mut call_open = |attr_flags| {
+        if let Some(security) = create {
+            security.with_raw(|raw| {
+                // SAFETY: with_raw supplies a live SECURITY_ATTRIBUTES and owns its descriptor.
+                let raw =
+                    unsafe { &*raw.cast::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>() };
+                open(raw.lpSecurityDescriptor.cast(), attr_flags)
+            })
+        } else {
+            open(std::ptr::null_mut(), attr_flags)
+        }
+    };
+    let status = call_open(OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE);
+    #[cfg(feature = "legacy-windows")]
+    let status = if status == windows_sys::Win32::Foundation::STATUS_INVALID_PARAMETER {
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            // SAFETY: close any partial handle returned by the failed call before retrying.
+            unsafe { CloseHandle(handle) };
+        }
+        handle = std::ptr::null_mut();
+        status_block = IO_STATUS_BLOCK::default();
+        // shortcut: OBJ_DONT_REPARSE requires Windows 10 RS1+; Win7/8/8.1 rely on single-segment
+        // names, FILE_OPEN_REPARSE_POINT, and the post-open FILE_ATTRIBUTE_REPARSE_POINT check.
+        call_open(OBJ_CASE_INSENSITIVE)
     } else {
-        open(std::ptr::null_mut())
+        status
     };
     if status != 0 {
         if !handle.is_null() && handle != INVALID_HANDLE_VALUE {

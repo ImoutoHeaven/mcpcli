@@ -278,28 +278,15 @@ impl ProcessTree {
         #[cfg(unix)]
         platform::configure_child_process_group(&mut command);
 
-        #[cfg(windows)]
-        command.creation_flags(
-            windows_sys::Win32::System::Threading::CREATE_NO_WINDOW
-                | windows_sys::Win32::System::Threading::CREATE_SUSPENDED,
-        );
-
+        #[cfg(unix)]
         let child = command.spawn()?;
-        #[cfg(windows)]
-        let mut child = child;
         #[cfg(unix)]
         let group = child.id().map(|id| id as i32);
 
         #[cfg(windows)]
-        let job = match windows_job::Job::adopt(&child) {
-            Ok(job) => Some(job),
-            Err(error) => {
-                let _ = child.start_kill();
-                tokio::spawn(async move {
-                    let _ = child.wait().await;
-                });
-                return Err(error);
-            }
+        let (child, job) = {
+            let (child, job) = windows_job::spawn_in_job(&mut command)?;
+            (child, Some(job))
         };
 
         Ok(Self {

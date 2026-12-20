@@ -470,7 +470,10 @@ fn daemon_spawn_respects_job_breakaway_policy() {
         if mode == "allow" {
             assert!(result.unwrap().wait().unwrap().success());
         } else {
+            #[cfg(not(feature = "legacy-windows"))]
             assert!(result.unwrap_err().to_string().contains("Job"));
+            #[cfg(feature = "legacy-windows")]
+            assert!(result.unwrap().wait().unwrap().success());
         }
         return;
     }
@@ -526,12 +529,16 @@ fn daemon_spawn_respects_job_breakaway_policy() {
             std::thread::sleep(Duration::from_millis(20));
         }
         let output = child.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}{stderr}");
+        #[cfg(feature = "legacy-windows")]
+        if !allow {
+            assert!(
+                stderr.contains("could not leave the starter's Job"),
+                "expected legacy-windows warning on stderr, got: {stderr}"
+            );
+        }
     }
 }
 

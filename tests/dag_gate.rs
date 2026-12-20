@@ -1,4 +1,7 @@
 //! Static DAG gate enforcing the full-repo L0-L8 strict lower-triangular module hierarchy.
+#[cfg(all(windows, target_env = "msvc", feature = "legacy-windows"))]
+#[path = "../src/platform/win7_ole32_thunk.rs"]
+mod win7_ole32_thunk;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
