@@ -315,11 +315,14 @@ try {
         Invoke-Cleanup { Remove-Item -LiteralPath $policyDir -Recurse -Force }
     }
     if ($userCreated) {
-        Invoke-Cleanup { Invoke-Checked 'net.exe' @('user', $userName, '/delete') "delete $userName" }
-        & net.exe user $userName *> $null
-        if ($LASTEXITCODE -eq 0) {
-            $cleanupFailed = $true
-            Write-Warning "FAIL: temporary user $userName still exists after delete"
+        Invoke-Cleanup {
+            Invoke-Checked 'net.exe' @('user', $userName, '/delete') "delete $userName"
+            $ErrorActionPreference = 'SilentlyContinue'
+            & net.exe user $userName 2>&1 | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                $script:cleanupFailed = $true
+                Write-Warning "FAIL: temporary user $userName still exists after delete"
+            }
         }
     }
 }
