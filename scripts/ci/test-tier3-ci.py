@@ -183,6 +183,8 @@ class Tier3Tests(unittest.TestCase):
         self.assertIn("run-windows-unprivileged.ps1", script)
         self.assertIn("MCPCLI_TEST_WORKSPACE", script)
         self.assertIn("MCPCLI_TEST_PYTHON", script)
+        self.assertIn("PYTHONUTF8", script)
+        self.assertIn("PYTHONIOENCODING", script)
         self.assertIn("py37", script)
         self.assertNotIn("py38", script)
         self.assertIn("import raw_semantics, http.server, socket;", script)

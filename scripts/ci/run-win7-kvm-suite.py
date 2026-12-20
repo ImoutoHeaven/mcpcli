@@ -177,6 +177,8 @@ $pyDir = {_ps_quote(py_win)}
 $pyExe = {_ps_quote(py_exe_win)}
 if (Test-Path -LiteralPath $pyExe) {{
     $env:MCPCLI_TEST_PYTHON = $pyExe
+    $env:PYTHONUTF8 = '1'
+    $env:PYTHONIOENCODING = 'utf-8'
     $env:PATH = ($pyDir + ';' + $env:PATH)
 }}
 

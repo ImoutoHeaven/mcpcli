@@ -661,8 +661,8 @@ async fn stdio_progress_timeout_and_stderr_tail_diagnostics() {
 
 mode = sys.argv[1]
 if mode == "fail_handshake":
-    sys.stderr.write("startup-failure-你好\n")
-    sys.stderr.flush()
+    sys.stderr.buffer.write("startup-failure-你好\n".encode("utf-8"))
+    sys.stderr.buffer.flush()
     sys.exit(1)
 
 sys.stderr.write("startup-noise-ok\n")
