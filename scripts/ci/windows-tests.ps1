@@ -12,21 +12,12 @@ $cmd = Join-Path $env:RUNNER_TEMP "$taskName.cmd"
 $python = (Get-Command python).Source
 if ($contract) {
     if ($env:GITHUB_ACTIONS -ne 'true') { throw "this task is only for Windows CI" }
-    # The account launcher needs a non-SYSTEM administrator outside the runner Job.
-    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
-    try {
-        if ($identity.IsSystem) { throw "cannot run the account launcher as SYSTEM" }
-        $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType S4U -RunLevel Highest
-    } finally {
-        $identity.Dispose()
-    }
     $shell = (Get-Command pwsh.exe).Source
     $test = (Resolve-Path -LiteralPath $UnprivilegedTest).Path
-    $command = '"{0}" -NoProfile -NonInteractive -File "scripts\ci\run-windows-unprivileged.ps1" -Bin "target\release\mcpcli.exe" -TestBin "{1}" -EnvPrefix MCPCLI -MinPassed 4 -Log ci-unprivileged.log' -f $shell, $test
+    $command = '"{0}" -NoProfile -NonInteractive -File "scripts\ci\run-windows-unprivileged.ps1" -Bin "target\release\mcpcli.exe" -TestBin "{1}" -EnvPrefix MCPCLI -MinPassed 4 -Log ci-unprivileged.log -CiSystemTask' -f $shell, $test
     $timeoutSeconds = 480
     $evidence = 'ci-unprivileged-launcher.log'
 } else {
-    $principal = @('/ru', 'SYSTEM')
     $quotedArguments = ($ScriptArguments | ForEach-Object { '"' + $_.Replace('"', '\"') + '"' }) -join ' '
     $command = '"{0}" "{1}" {2}' -f $python, $PythonScript, $quotedArguments
     $timeoutSeconds = 2700
@@ -80,24 +71,13 @@ $registered = $false
 $taskStarted = $false
 try {
     Set-Content -LiteralPath $cmd -Encoding ASCII -Value $batch
-    if ($contract) {
-        $action = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\cmd.exe') `
-            -Argument ('/d /s /c ""{0}""' -f $cmd) -WorkingDirectory $env:GITHUB_WORKSPACE
-        Write-Host "Registering on-demand S4U task $taskName for the Windows account launcher"
-        Register-ScheduledTask -TaskName $taskName -Principal $principal -Action $action -ErrorAction Stop | Out-Null
-    } else {
-        schtasks /create /tn $taskName /tr $cmd /sc once /st 00:00 @principal /f | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "could not register test task" }
-    }
+    schtasks /create /tn $taskName /tr $cmd /sc once /st 00:00 /ru SYSTEM /f | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "could not register test task" }
     $registered = $true
     $started = Get-Date
     $lastStatus = $started.AddSeconds(-30)
-    if ($contract) {
-        Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
-    } else {
-        schtasks /run /tn $taskName | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "could not start test task" }
-    }
+    schtasks /run /tn $taskName | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "could not start test task" }
     $taskStarted = $true
     while ($true) {
         Write-NewLog
@@ -135,9 +115,10 @@ try {
     }
     if ($contract) {
         $lines = [System.IO.File]::ReadAllLines($log)
+        $runner = @($lines -ceq 'Windows contract launcher: SYSTEM outside a Job')
         $summaries = @($lines -cmatch '^test result:')
         $success = @($lines -cmatch '^PASS: unprivileged Windows contract tests passed as mcsmk[0-9a-f]{6}$')
-        if (($success.Count -ne 1) -or ($summaries.Count -ne 1) -or
+        if (($runner.Count -ne 1) -or ($success.Count -ne 1) -or ($summaries.Count -ne 1) -or
             ($summaries[0] -cnotmatch '^test result: ok\. ([1-9][0-9]*) passed; 0 failed; 0 ignored;') -or
             ([int]$Matches[1] -lt 4) -or ($lines -cmatch 'panicked at|test result: FAILED\.')) {
             throw "missing or invalid standard-account test results"

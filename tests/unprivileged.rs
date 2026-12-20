@@ -167,25 +167,76 @@ fn identity_is_unprivileged() {
                 .unwrap()
                 .eq_ignore_ascii_case(&env.expected_user)
         );
-        let whoami = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-            .join("System32")
-            .join("whoami.exe");
-        let groups = Command::new(whoami)
-            .args(["/groups", "/fo", "csv", "/nh"])
-            .output()
-            .unwrap();
-        assert!(groups.status.success());
-        let output = String::from_utf8_lossy(&groups.stdout);
-        // whoami includes deny-only groups and uses the same SID fields in every locale.
-        assert!(
-            output.contains("\"S-1-5-32-545\""),
-            "missing Users group: {output}"
-        );
-        assert!(
-            !output.contains("\"S-1-5-32-544\""),
-            "Administrators group present: {output}"
-        );
+        assert_standard_groups();
     }
+}
+
+#[cfg(windows)]
+fn assert_standard_groups() {
+    use std::mem::offset_of;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, IsWellKnownSid, SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_QUERY,
+        TokenGroups, WinBuiltinAdministratorsSid, WinBuiltinUsersSid,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: query only this process, with space to receive the token handle.
+    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) };
+    assert_ne!(opened, 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: a successful OpenProcessToken transfers ownership of the handle.
+    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut needed = 0;
+    // SAFETY: a null buffer with zero length requests the size of the token data.
+    unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenGroups,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    assert!(needed as usize >= size_of::<TOKEN_GROUPS>());
+    let mut buffer = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+    // SAFETY: the token stays open and the aligned buffer holds at least needed bytes.
+    let filled = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenGroups,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    };
+    assert_ne!(filled, 0, "{}", std::io::Error::last_os_error());
+    let offset = offset_of!(TOKEN_GROUPS, Groups);
+    // SAFETY: the successful call wrote a TOKEN_GROUPS header and a variable-length array.
+    let count = unsafe { (*buffer.as_ptr().cast::<TOKEN_GROUPS>()).GroupCount as usize };
+    assert!(offset + count * size_of::<SID_AND_ATTRIBUTES>() <= needed as usize);
+    // SAFETY: the array fits in buffer and the SID pointers stay valid for its lifetime.
+    let entries = unsafe {
+        std::slice::from_raw_parts(
+            buffer
+                .as_ptr()
+                .byte_add(offset)
+                .cast::<SID_AND_ATTRIBUTES>(),
+            count,
+        )
+    };
+    // Check every SID, including groups marked SE_GROUP_USE_FOR_DENY_ONLY.
+    let has = |kind| {
+        // SAFETY: each SID belongs to the live token information buffer.
+        entries
+            .iter()
+            .any(|entry| unsafe { IsWellKnownSid(entry.Sid, kind) != 0 })
+    };
+    assert!(has(WinBuiltinUsersSid), "missing Users group");
+    assert!(
+        !has(WinBuiltinAdministratorsSid),
+        "Administrators group present"
+    );
 }
 
 #[cfg(windows)]

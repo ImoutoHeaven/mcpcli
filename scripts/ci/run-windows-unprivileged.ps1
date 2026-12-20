@@ -8,7 +8,8 @@ param(
     [Parameter(Mandatory=$true)][string]$TestBin,
     [string]$EnvPrefix = 'MCPCLI',
     [int]$MinPassed = 4,
-    [string]$Log = ''
+    [string]$Log = '',
+    [switch]$CiSystemTask
 )
 
 $ErrorActionPreference = 'Stop'
@@ -141,6 +142,14 @@ $userCreated = $false
 $userSid = ''
 # Win7 runs this script as SYSTEM, where CreateProcessWithLogonW is unavailable.
 $useScheduledTask = [Environment]::OSVersion.Version -lt [Version]'6.2'
+if ($CiSystemTask) {
+    if ($useScheduledTask -or ($env:CI -cne 'true') -or ($EnvPrefix -cne 'MCPCLI') -or ($MinPassed -ne 4)) {
+        throw 'FAIL: expected the modern Windows CI contract'
+    }
+    Add-Type -Path (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'WindowsContract.cs')
+    [WindowsContract]::RequireRunner()
+    Write-Output 'Windows contract launcher: SYSTEM outside a Job'
+}
 $taskCreated = $false
 $policyModified = $false
 $stageCreated = $false
@@ -403,34 +412,43 @@ try {
             }
         }
     } else {
-        $secret = ConvertTo-SecureString -String $password -AsPlainText -Force
-        $process = New-Object System.Diagnostics.Process
+        $process = $null
+        $secret = $null
         try {
-            $start = New-Object System.Diagnostics.ProcessStartInfo
-            $start.UseShellExecute = $false
-            $start.LoadUserProfile = $false
-            $start.CreateNoWindow = $true
-            $start.UserName = $userName
-            $start.Domain = $env:COMPUTERNAME
-            $start.Password = $secret
-            $start.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'
-            $start.Arguments = "/d /c $cmdPath"
-            $start.WorkingDirectory = $stage
+            if ($CiSystemTask) {
+                if ((-not $stageCreated) -or (-not $userCreated) -or ($userSid -eq '')) {
+                    throw 'FAIL: missing ephemeral account or test stage'
+                }
+                $process = [WindowsContract]::Start($hex, $password)
+            } else {
+                $secret = ConvertTo-SecureString -String $password -AsPlainText -Force
+                $process = New-Object System.Diagnostics.Process
+                $start = New-Object System.Diagnostics.ProcessStartInfo
+                $start.UseShellExecute = $false
+                $start.LoadUserProfile = $false
+                $start.CreateNoWindow = $true
+                $start.UserName = $userName
+                $start.Domain = $env:COMPUTERNAME
+                $start.Password = $secret
+                $start.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'
+                $start.Arguments = "/d /c $cmdPath"
+                $start.WorkingDirectory = $stage
 
-            # Start with system paths and the test identity. run.cmd sets the fixture paths.
-            $start.EnvironmentVariables.Clear()
-            foreach ($name in @('SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'COMPUTERNAME',
-                               'PATHEXT', 'OS', 'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS',
-                               'ProgramFiles', 'ProgramFiles(x86)', 'ProgramData', 'PUBLIC')) {
-                $value = [Environment]::GetEnvironmentVariable($name)
-                if ($value) { $start.EnvironmentVariables[$name] = $value }
+                # Start with system paths and the test identity. run.cmd sets the fixture paths.
+                $start.EnvironmentVariables.Clear()
+                foreach ($name in @('SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'COMPUTERNAME',
+                                   'PATHEXT', 'OS', 'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS',
+                                   'ProgramFiles', 'ProgramFiles(x86)', 'ProgramData', 'PUBLIC')) {
+                    $value = [Environment]::GetEnvironmentVariable($name)
+                    if ($value) { $start.EnvironmentVariables[$name] = $value }
+                }
+                $start.EnvironmentVariables['USERNAME'] = $userName
+                $start.EnvironmentVariables['USERDOMAIN'] = $env:COMPUTERNAME
+                $start.EnvironmentVariables['PATH'] = $runPath
+                $start.EnvironmentVariables['APPDATA'] = $homeDir
+                $process.StartInfo = $start
+                if (-not $process.Start()) { throw 'FAIL: cannot start standard-account process' }
             }
-            $start.EnvironmentVariables['USERNAME'] = $userName
-            $start.EnvironmentVariables['USERDOMAIN'] = $env:COMPUTERNAME
-            $start.EnvironmentVariables['PATH'] = $runPath
-            $start.EnvironmentVariables['APPDATA'] = $homeDir
-            $process.StartInfo = $start
-            if (-not $process.Start()) { throw 'FAIL: cannot start standard-account process' }
             $timedOut = -not $process.WaitForExit(300000)
             if ($timedOut) {
                 Invoke-Checked 'taskkill.exe' @('/F', '/T', '/FI', $userFilter, '/PID', $process.Id) 'stop test process tree'
@@ -438,8 +456,8 @@ try {
             }
             $launcherExit = $process.ExitCode
         } finally {
-            $process.Dispose()
-            $secret.Dispose()
+            if ($null -ne $process) { $process.Dispose() }
+            if ($null -ne $secret) { $secret.Dispose() }
         }
     }
     $allLines = @([System.IO.File]::ReadAllLines($outLog))
