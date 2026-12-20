@@ -207,7 +207,7 @@ try {
     Invoke-Checked 'icacls.exe' @($foreignFile, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F') 'icacls foreign secret.txt'
     Invoke-Checked 'icacls.exe' @($roDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)RX") 'icacls ro-dir'
     Invoke-Checked 'icacls.exe' @($roSentinel, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F', "*$($userSid):RX") 'icacls sentinel.txt'
-    Invoke-Checked 'icacls.exe' @($stickyDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '/deny', "*$($userSid):(OI)(CI)F") 'icacls sticky'
+    Invoke-Checked 'icacls.exe' @($stickyDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)RX", '/deny', "*$($userSid):(OI)(CI)W") 'icacls sticky'
 
     $runPath = $env:PATH
     $cmdLines = @(
@@ -316,6 +316,11 @@ try {
     }
     if ($userCreated) {
         Invoke-Cleanup { Invoke-Checked 'net.exe' @('user', $userName, '/delete') "delete $userName" }
+        & net.exe user $userName *> $null
+        if ($LASTEXITCODE -eq 0) {
+            $cleanupFailed = $true
+            Write-Warning "FAIL: temporary user $userName still exists after delete"
+        }
     }
 }
 if ($cleanupFailed) {

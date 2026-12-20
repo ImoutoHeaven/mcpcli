@@ -137,6 +137,8 @@ def main():
     options = parser.parse_args()
 
     if options.find_test:
+        if options.save_artifacts:
+            parser.error("--find-test only accepts --prebuilt")
         if not options.prebuilt:
             parser.error("--find-test requires --prebuilt")
         print(find_test_executable(options.prebuilt, options.find_test))

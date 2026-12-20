@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from pathlib import Path, PureWindowsPath
+import shlex
 import shutil
 import socket
 import subprocess
@@ -330,8 +331,8 @@ def build_guest_script(manifest):
         "set -u",
         f"rm -rf {GUEST_LOGS_POSIX}",
         f"mkdir -p {GUEST_LOGS_POSIX} || exit 1",
-        f'mkdir -p "{stage_posix}" || exit 1',
-        f'tar -xf "$HOME/suite.tar" -C "{stage_posix}" || exit 1',
+        f"mkdir -p {shlex.quote(stage_posix)} || exit 1",
+        f'tar -xf "$HOME/suite.tar" -C {shlex.quote(stage_posix)} || exit 1',
         f"cat <<'EOF_CMD' > {GUEST_CMD_POSIX}",
         cmd_script.rstrip("\n"),
         "EOF_CMD",
