@@ -263,7 +263,7 @@ struct ProcessTree {
 }
 
 impl ProcessTree {
-    fn spawn(argv: &[String], mode: ExecMode) -> io::Result<Self> {
+    async fn spawn(argv: &[String], mode: ExecMode) -> io::Result<Self> {
         let mut command = Command::new(&argv[0]);
         command
             .args(&argv[1..])
@@ -285,7 +285,7 @@ impl ProcessTree {
 
         #[cfg(windows)]
         let (child, job) = {
-            let (child, job) = windows_job::spawn_in_job(&mut command)?;
+            let (child, job) = windows_job::spawn_in_job(&mut command).await?;
             (child, Some(job))
         };
 
@@ -316,6 +316,11 @@ impl ProcessTree {
     }
 
     async fn wait_exit(&mut self) -> io::Result<std::process::ExitStatus> {
+        #[cfg(unix)]
+        if !platform::wait_child_success_unreaped(&mut self.group).await? {
+            // Stop helpers before a retry, while the leader still pins the PGID.
+            self.signal_group(libc::SIGKILL);
+        }
         let child = self
             .child
             .as_mut()
@@ -362,13 +367,7 @@ impl ProcessTree {
             let _ = self.wait_unreaped(grace).await;
         }
         // The unreaped leader still pins the PGID until SIGKILL reaches every member.
-        self.signal_group(libc::SIGKILL);
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-        }
-        self.group = None;
-        self.child = None;
+        self.finish_group().await;
     }
 
     /// Close stdin, wait grace period for clean exit, then kill remaining process tree.
@@ -387,9 +386,16 @@ impl ProcessTree {
                 .wait_unreaped(Duration::from_millis(500).min(grace))
                 .await;
         }
+        self.finish_group().await;
+    }
+
+    #[cfg(unix)]
+    async fn finish_group(&mut self) {
         self.signal_group(libc::SIGKILL);
         if let Some(child) = self.child.as_mut() {
-            let _ = child.start_kill();
+            if self.group.is_some() {
+                let _ = child.start_kill();
+            }
             let _ = child.wait().await;
         }
         self.group = None;
@@ -471,8 +477,10 @@ struct StreamWorker {
 }
 
 impl StreamWorker {
-    fn spawn(argv: &[String]) -> Result<Self, ExecError> {
-        let mut tree = ProcessTree::spawn(argv, ExecMode::Stream).map_err(ExecError::Spawn)?;
+    async fn spawn(argv: &[String]) -> Result<Self, ExecError> {
+        let mut tree = ProcessTree::spawn(argv, ExecMode::Stream)
+            .await
+            .map_err(ExecError::Spawn)?;
         let stdin = tree.take_stdin().expect("piped stdin");
         let stdout = tree.take_stdout().expect("piped stdout");
         let stderr = tree.take_stderr().expect("piped stderr");
@@ -638,8 +646,9 @@ impl CallbackExecutor {
     }
 
     async fn deliver_oneshot(&self, event_json: &str) -> Result<(), ExecError> {
-        let mut tree =
-            ProcessTree::spawn(&self.argv, ExecMode::Oneshot).map_err(ExecError::Spawn)?;
+        let mut tree = ProcessTree::spawn(&self.argv, ExecMode::Oneshot)
+            .await
+            .map_err(ExecError::Spawn)?;
         let mut stdin = tree.take_stdin().expect("piped stdin");
         let stderr = tree.take_stderr().expect("piped stderr");
         let (stderr_store, mut stderr_task) = BoundedStderr::spawn(stderr);
@@ -706,7 +715,7 @@ impl CallbackExecutor {
     async fn deliver_stream(&mut self, event_json: &str) -> Result<(), ExecError> {
         let line = format_ndjson_line(event_json)?;
         if self.worker.is_none() {
-            self.worker = Some(StreamWorker::spawn(&self.argv)?);
+            self.worker = Some(StreamWorker::spawn(&self.argv).await?);
         }
 
         let worker = self.worker.as_mut().expect("worker spawned");
@@ -945,6 +954,63 @@ mod tests {
                 assert!(stderr.contains("early exit"), "stderr={stderr:?}");
             }
             other => panic!("expected NonZeroExit after BrokenPipe, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_oneshot_stops_helpers_without_losing_exit_status() {
+        use std::os::unix::process::ExitStatusExt;
+        for (script, code, signal) in [
+            ("sleep 10 & exit 7", Some(7), None),
+            ("sleep 10 & kill -TERM $$", None, Some(libc::SIGTERM)),
+        ] {
+            let mut tree = ProcessTree::spawn(&sh(script), ExecMode::Oneshot)
+                .await
+                .unwrap();
+            let mut stderr = tree.take_stderr().unwrap();
+            let status = timeout(Duration::from_secs(3), tree.wait_exit())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(status.code(), code);
+            assert_eq!(status.signal(), signal);
+            timeout(Duration::from_secs(2), stderr.read_to_end(&mut Vec::new()))
+                .await
+                .expect("helper still holds the callback stderr pipe")
+                .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn successful_or_already_reaped_oneshot_leaves_helpers_running() {
+        for already_reaped in [false, true] {
+            let script = r#"exec 3<&0; (read -r line <&3 && printf '%s' "$line" >&2) & exit 0"#;
+            let mut tree = ProcessTree::spawn(&sh(script), ExecMode::Oneshot)
+                .await
+                .unwrap();
+            let mut stdin = tree.take_stdin().unwrap();
+            let mut stderr = tree.take_stderr().unwrap();
+            if already_reaped {
+                tree.child.as_mut().unwrap().wait().await.unwrap();
+                assert_eq!(
+                    tree.wait_exit().await.unwrap_err().raw_os_error(),
+                    Some(libc::ECHILD)
+                );
+                assert!(tree.group.is_none());
+                tree.kill_tree(Duration::ZERO).await;
+            } else {
+                assert!(tree.wait_exit().await.unwrap().success());
+            }
+            stdin.write_all(b"done\n").await.unwrap();
+            drop(stdin);
+            let mut reply = String::new();
+            timeout(Duration::from_secs(3), stderr.read_to_string(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply, "done");
         }
     }
 
@@ -1407,7 +1473,7 @@ done
 
         async fn start_callback(mode: ExecMode) -> (ProcessTree, Worker) {
             let argv = native_callback_argv(PARENT_HELPER);
-            let mut tree = ProcessTree::spawn(&argv, mode).unwrap();
+            let mut tree = ProcessTree::spawn(&argv, mode).await.unwrap();
             let mut stderr =
                 BufReader::new(tree.take_stderr().expect("piped callback stderr")).lines();
             let mut diagnostics = String::new();

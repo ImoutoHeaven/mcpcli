@@ -46,103 +46,92 @@ impl Drop for Job {
     }
 }
 
-pub(crate) fn spawn_in_job(command: &mut Command) -> io::Result<(Child, Job)> {
-    command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-    let child = command.spawn()?;
-    match Job::adopt(&child) {
-        Ok(job) => Ok((child, job)),
-        Err(error) => {
-            kill_and_reap(child);
-            #[cfg(feature = "legacy-windows")]
-            if error.raw_os_error()
-                == Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32)
-            {
-                return spawn_in_job_legacy_fallback(command);
-            }
-            Err(error)
-        }
-    }
+const SUSPENDED: u32 = CREATE_NO_WINDOW | CREATE_SUSPENDED;
+
+pub(crate) async fn spawn_in_job(command: &mut Command) -> io::Result<(Child, Job)> {
+    spawn_and_resume(command, Job::assign, resume).await
 }
 
-fn kill_and_reap(mut child: Child) {
-    let _ = child.start_kill();
-    tokio::spawn(async move {
-        let _ = child.wait().await;
-    });
+async fn spawn_and_resume(
+    command: &mut Command,
+    mut assign: impl FnMut(&OwnedHandle, &Child) -> io::Result<()>,
+    resume: impl FnOnce(u32) -> io::Result<()>,
+) -> io::Result<(Child, Job)> {
+    let handle = Job::create_kill_on_close()?;
+    let mut child = command.creation_flags(SUSPENDED).spawn()?;
+    let (mut child, job) = match assign(&handle, &child) {
+        Ok(()) => (child, Job(JobInner::Job(handle))),
+        Err(error) => {
+            // Tokio's kill waits for exit. Never retry if the suspended child may still exist.
+            child.kill().await?;
+            #[cfg(not(feature = "legacy-windows"))]
+            return Err(error);
+            #[cfg(feature = "legacy-windows")]
+            {
+                if !access_denied(&error) {
+                    return Err(error);
+                }
+                try_breakaway(command, handle, assign).await?
+            }
+        }
+    };
+    if let Err(error) = child_pid(&child).and_then(resume) {
+        child.kill().await?;
+        return Err(error);
+    }
+    Ok((child, job))
+}
+
+fn child_pid(child: &Child) -> io::Result<u32> {
+    child
+        .id()
+        .ok_or_else(|| io::Error::other("MCP child has no PID"))
 }
 
 #[cfg(feature = "legacy-windows")]
-fn spawn_in_job_legacy_fallback(command: &mut Command) -> io::Result<(Child, Job)> {
-    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
-    use windows_sys::Win32::System::Threading::{
-        CREATE_BREAKAWAY_FROM_JOB, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-        PROCESS_TERMINATE,
-    };
+fn access_denied(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32)
+}
 
-    let breakaway = command
-        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_BREAKAWAY_FROM_JOB)
-        .spawn();
-    match breakaway {
-        Ok(child) => match Job::adopt(&child) {
-            Ok(job) => return Ok((child, job)),
+#[cfg(feature = "legacy-windows")]
+async fn try_breakaway(
+    command: &mut Command,
+    handle: OwnedHandle,
+    assign: impl FnOnce(&OwnedHandle, &Child) -> io::Result<()>,
+) -> io::Result<(Child, Job)> {
+    use windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
+
+    match command
+        .creation_flags(SUSPENDED | CREATE_BREAKAWAY_FROM_JOB)
+        .spawn()
+    {
+        Ok(mut child) => match assign(&handle, &child) {
+            Ok(()) => return Ok((child, Job(JobInner::Job(handle)))),
             Err(error) => {
-                kill_and_reap(child);
-                if error.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) {
+                child.kill().await?;
+                if !access_denied(&error) {
                     return Err(error);
                 }
             }
         },
-        Err(error) if error.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) => {
-            return Err(error);
-        }
+        Err(error) if !access_denied(&error) => return Err(error),
         Err(_) => {}
     }
 
     // shortcut: under a breakaway-forbidding Win7 parent Job, nested Jobs are unavailable;
     // a grandchild whose intermediate parent already exited cannot be guaranteed killed.
-    let child = command
-        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
-        .spawn()?;
-    let pid = match child.id() {
-        Some(pid) => pid,
-        None => {
-            kill_and_reap(child);
-            return Err(io::Error::other("MCP child has no PID"));
-        }
-    };
-    let root = match open_process(
-        pid,
-        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
-    ) {
-        Ok(handle) => handle,
+    let mut child = command.creation_flags(SUSPENDED).spawn()?;
+    match Job::pin_root(&child) {
+        Ok(job) => Ok((child, job)),
         Err(error) => {
-            kill_and_reap(child);
-            return Err(error);
+            child.kill().await?;
+            Err(error)
         }
-    };
-    let root_creation_time = match creation_time(&root) {
-        Ok(time) => time,
-        Err(error) => {
-            kill_and_reap(child);
-            return Err(error);
-        }
-    };
-    if let Err(error) = resume(pid) {
-        kill_and_reap(child);
-        return Err(error);
     }
-    Ok((
-        child,
-        Job(JobInner::ToolHelpFallback {
-            root,
-            root_pid: pid,
-            root_creation_time,
-        }),
-    ))
 }
 
 impl Job {
-    fn create_kill_on_close() -> io::Result<Self> {
+    fn create_kill_on_close() -> io::Result<OwnedHandle> {
         // SAFETY: null arguments create a new unnamed, non-inheritable job.
         let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if raw.is_null() {
@@ -164,18 +153,10 @@ impl Job {
         {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self(JobInner::Job(handle)))
+        Ok(handle)
     }
 
-    fn adopt(child: &Child) -> io::Result<Self> {
-        let job = Self::create_kill_on_close()?;
-        #[cfg(not(feature = "legacy-windows"))]
-        let JobInner::Job(handle) = &job.0;
-        #[cfg(feature = "legacy-windows")]
-        let handle = match &job.0 {
-            JobInner::Job(handle) => handle,
-            JobInner::ToolHelpFallback { .. } => unreachable!(),
-        };
+    fn assign(handle: &OwnedHandle, child: &Child) -> io::Result<()> {
         let process = child
             .raw_handle()
             .ok_or_else(|| io::Error::other("MCP child has no process handle"))?;
@@ -183,12 +164,25 @@ impl Job {
         if unsafe { AssignProcessToJobObject(handle.as_raw_handle(), process) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        resume(
-            child
-                .id()
-                .ok_or_else(|| io::Error::other("MCP child has no PID"))?,
+        Ok(())
+    }
+
+    #[cfg(feature = "legacy-windows")]
+    fn pin_root(child: &Child) -> io::Result<Self> {
+        use windows_sys::Win32::System::Threading::{
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        };
+        let root_pid = child_pid(child)?;
+        let root = open_process(
+            root_pid,
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
         )?;
-        Ok(job)
+        let root_creation_time = creation_time(&root)?;
+        Ok(Self(JobInner::ToolHelpFallback {
+            root,
+            root_pid,
+            root_creation_time,
+        }))
     }
 
     pub(crate) fn terminate(&self) -> io::Result<()> {
@@ -543,6 +537,48 @@ fn toolhelp_kill(root: &OwnedHandle, pid: u32, born: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "legacy-windows")]
+    #[tokio::test]
+    async fn retries_only_assignment_denials_after_reaping_the_suspended_child() {
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+        let denied = || io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "no_such_test"]).kill_on_drop(true);
+        for deny_assignment in [false, true] {
+            let mut attempts = Vec::new();
+            let mut resumed = None;
+            let result = spawn_and_resume(
+                &mut command,
+                |_, child| {
+                    assert!(attempts.iter().all(Pin::exited));
+                    attempts.push(Pin::open(child_pid(child)?)?);
+                    if deny_assignment {
+                        Err(denied())
+                    } else {
+                        Ok(())
+                    }
+                },
+                |pid| {
+                    resumed = Some(Pin::open(pid)?);
+                    Err(denied())
+                },
+            )
+            .await;
+            assert_eq!(
+                result.err().unwrap().raw_os_error(),
+                denied().raw_os_error()
+            );
+            if deny_assignment {
+                assert!((1..=2).contains(&attempts.len()));
+            } else {
+                assert_eq!(attempts.len(), 1, "resume errors cannot trigger breakaway");
+            }
+            assert!(attempts.iter().all(Pin::exited));
+            assert!(resumed.unwrap().exited());
+        }
+    }
+
     #[test]
     fn refuses_thread_outside_owned_child_before_resuming() {
         // SAFETY: GetCurrentThreadId has no preconditions; PID zero cannot own this thread.

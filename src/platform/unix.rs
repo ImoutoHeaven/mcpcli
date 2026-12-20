@@ -534,8 +534,31 @@ pub fn signal_process_group(group: i32, signal: i32) {
 
 /// Check whether the process group leader has exited without reaping it (keeps PGID pinned).
 pub fn child_exited_unreaped(group: &mut Option<i32>) -> io::Result<bool> {
+    Ok(group.is_none() || child_exit_success_unreaped(group)?.is_some())
+}
+
+/// Wait for the leader's exit status while keeping its process group pinned.
+pub(crate) async fn wait_child_success_unreaped(group: &mut Option<i32>) -> io::Result<bool> {
+    use tokio::signal::unix::{SignalKind, signal};
+    // Subscribe before checking waitid so an exit between the two cannot get lost.
+    let mut exits = signal(SignalKind::child())?;
+    loop {
+        match child_exit_success_unreaped(group) {
+            Ok(Some(success)) => return Ok(success),
+            Ok(None) => exits
+                .recv()
+                .await
+                .ok_or_else(|| io::Error::other("SIGCHLD listener closed"))?,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Return None while the child is running. A signal counts as a failed exit.
+fn child_exit_success_unreaped(group: &mut Option<i32>) -> io::Result<Option<bool>> {
     let Some(pid) = *group else {
-        return Ok(true);
+        return Err(io::Error::from_raw_os_error(libc::ECHILD));
     };
     let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
     // SAFETY: WNOWAIT inspects exit status without reaping, keeping PGID pinned.
@@ -555,7 +578,13 @@ pub fn child_exited_unreaped(group: &mut Option<i32>) -> io::Result<bool> {
         }
         return Err(error);
     }
-    Ok(unsafe { info.si_pid() } == pid)
+    if unsafe { info.si_pid() } != pid {
+        return Ok(None);
+    }
+    // SAFETY: waitid reported this child's exit, so si_status holds the exit code for CLD_EXITED.
+    Ok(Some(
+        info.si_code == libc::CLD_EXITED && unsafe { info.si_status() } == 0,
+    ))
 }
 
 pub async fn wait_child_unreaped(

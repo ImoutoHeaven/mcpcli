@@ -208,6 +208,7 @@ impl McpConnection {
                         limits.stderr_tail_bytes,
                         limits.budget.clone(),
                     )
+                    .await
                     .map_err(|e| {
                         failure(
                             FailureKind::Transport,

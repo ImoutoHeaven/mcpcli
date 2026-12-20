@@ -479,17 +479,18 @@ pub fn spawn_daemon(command: &mut Command) -> io::Result<Child> {
         } else {
             0
         };
-    let mut child = match command.creation_flags(flags).spawn() {
-        Ok(child) => child,
+    let (child, retried) = match command.creation_flags(flags).spawn() {
+        Ok(child) => (child, false),
         #[cfg(feature = "legacy-windows")]
         Err(error)
             if inside != 0
                 && error.raw_os_error()
                     == Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32) =>
         {
-            command
+            let child = command
                 .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-                .spawn()?
+                .spawn()?;
+            (child, true)
         }
         Err(error) => {
             return Err(if inside != 0 {
@@ -501,6 +502,11 @@ pub fn spawn_daemon(command: &mut Command) -> io::Result<Child> {
             });
         }
     };
+    verify_daemon_job(child, retried)
+}
+
+pub(super) fn verify_daemon_job(mut child: Child, retried: bool) -> io::Result<Child> {
+    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
     let mut child_inside = 0;
     if unsafe {
         IsProcessInJob(
@@ -516,8 +522,7 @@ pub fn spawn_daemon(command: &mut Command) -> io::Result<Child> {
         return Err(err);
     }
     if child_inside != 0 {
-        #[cfg(feature = "legacy-windows")]
-        {
+        if cfg!(feature = "legacy-windows") && retried {
             // shortcut: under a breakaway-forbidding Win7 parent Job, daemon lifetime is bounded
             // by that Job; run outside it when persistent daemon lifetime is required.
             eprintln!(
@@ -525,12 +530,9 @@ pub fn spawn_daemon(command: &mut Command) -> io::Result<Child> {
             );
             return Ok(child);
         }
-        #[cfg(not(feature = "legacy-windows"))]
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(io::Error::other("daemon did not escape the starter's Job"));
-        }
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other("daemon did not escape the starter's Job"));
     }
     Ok(child)
 }

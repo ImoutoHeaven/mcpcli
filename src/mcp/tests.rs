@@ -50,6 +50,7 @@ mod unix_child_transport_tests {
             0,
             ByteBudget::new(MAX_RESPONSE_BYTES),
         )
+        .await
         .unwrap();
         assert!(transport.wait_unreaped().await.unwrap());
         // A second WNOWAIT observation must still find our waitable leader.
@@ -73,6 +74,7 @@ mod unix_child_transport_tests {
             0,
             ByteBudget::new(MAX_RESPONSE_BYTES),
         )
+        .await
         .unwrap();
         let message = serde_json::from_value(serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -103,6 +105,7 @@ mod unix_child_transport_tests {
             0,
             ByteBudget::new(MAX_RESPONSE_BYTES),
         )
+        .await
         .unwrap();
         let pid = transport.group.unwrap();
         assert!(
@@ -1841,6 +1844,7 @@ mod stderr_capture_tests {
             4_097,
             budget.clone(),
         )
+        .await
         .unwrap();
         assert!(capture.is_none());
         assert_eq!(budget.used(), 0);
@@ -1873,6 +1877,7 @@ mod stderr_capture_tests {
             DEFAULT_STDERR_TAIL_BYTES,
             budget.clone(),
         )
+        .await
         .unwrap();
         let capture = capture.expect("stderr capture enabled");
         let _ = transport.wait_unreaped().await.unwrap();
@@ -1903,6 +1908,7 @@ mod stderr_capture_tests {
             DEFAULT_STDERR_TAIL_BYTES,
             budget.clone(),
         )
+        .await
         .unwrap();
         let big_capture = big_capture.expect("stderr capture enabled");
         assert!(
@@ -1933,6 +1939,7 @@ mod stderr_capture_tests {
             DEFAULT_STDERR_TAIL_BYTES,
             budget.clone(),
         )
+        .await
         .unwrap();
         let grand_capture = grand_capture.expect("stderr capture enabled");
         assert_eq!(budget.used(), DEFAULT_STDERR_TAIL_BYTES);

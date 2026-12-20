@@ -466,6 +466,20 @@ fn daemon_spawn_respects_job_breakaway_policy() {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        let nested = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::tests::daemon_spawn_respects_job_breakaway_policy",
+            ])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(
+            windows::verify_daemon_job(nested, false)
+                .unwrap_err()
+                .to_string()
+                .contains("did not escape")
+        );
         let result = spawn_daemon(&mut command);
         if mode == "allow" {
             assert!(result.unwrap().wait().unwrap().success());
@@ -532,13 +546,11 @@ fn daemon_spawn_respects_job_breakaway_policy() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stdout}{stderr}");
-        #[cfg(feature = "legacy-windows")]
-        if !allow {
-            assert!(
-                stderr.contains("could not leave the starter's Job"),
-                "expected legacy-windows warning on stderr, got: {stderr}"
-            );
-        }
+        assert_eq!(
+            stderr.contains("could not leave the starter's Job"),
+            !allow && cfg!(feature = "legacy-windows"),
+            "unexpected daemon warning policy: {stderr}"
+        );
     }
 }
 

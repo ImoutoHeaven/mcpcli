@@ -610,6 +610,19 @@ async fn cold_events_connections_wait_for_work_capacity() {
         shutdown: CancellationToken::new(),
     };
     let snap = app.registry_snapshot();
+    let held = snap.servers["srv"].state.lock().await;
+    let error = timeout(
+        Duration::from_secs(2),
+        app.ensure_events_client(&snap, "srv", Instant::now() + Duration::from_millis(50)),
+    )
+    .await
+    .expect("an event handshake must time out while the server is busy")
+    .err()
+    .expect("the server lock is still held");
+    assert_eq!(error.code, 5);
+    assert_eq!(error.kind, "timeout");
+    drop(held);
+
     let mut running = Vec::new();
     for _ in 0..MAX_IN_FLIGHT {
         running.push(app.work.acquire().await.unwrap());

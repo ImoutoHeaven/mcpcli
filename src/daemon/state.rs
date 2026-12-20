@@ -322,14 +322,14 @@ impl App {
             Failure::new(2, "unknown_server", format!("unknown server {server:?}"))
         })?;
         let server_state = entry.state.clone();
-        let mut state = server_state.lock().await;
+        let queued_timeout =
+            || Failure::new(5, "timeout", "request deadline exceeded while queued");
+        let mut state = timeout_at(deadline, server_state.lock())
+            .await
+            .map_err(|_| queued_timeout())?;
         state.evict_expired_tool_cache();
         if Instant::now() >= deadline {
-            return Err(Failure::new(
-                5,
-                "timeout",
-                "request deadline exceeded while queued",
-            ));
+            return Err(queued_timeout());
         }
         if state.lost
             || state
@@ -342,7 +342,7 @@ impl App {
         if state.connection.is_none() {
             let _work = timeout_at(deadline, self.work.acquire())
                 .await
-                .map_err(|_| Failure::new(5, "timeout", "request deadline exceeded while queued"))?
+                .map_err(|_| queued_timeout())?
                 .map_err(|_| Failure::new(1, "stopping", "daemon is stopping"))?;
             let budget = deadline
                 .saturating_duration_since(Instant::now())

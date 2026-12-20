@@ -241,7 +241,7 @@ pub(super) struct ChildTransport<R = ChildStdout, W = ChildStdin> {
 }
 
 impl ChildTransport<ChildStdout, ChildStdin> {
-    pub(super) fn spawn_observed(
+    pub(super) async fn spawn_observed(
         mut command: Command,
         cleanup: CleanupState,
         ingress: Ingress,
@@ -277,7 +277,7 @@ impl ChildTransport<ChildStdout, ChildStdin> {
         let group = child.id().map(|id| id as i32);
         #[cfg(windows)]
         let (mut child, job) = {
-            let (child, job) = windows_job::spawn_in_job(&mut command)?;
+            let (child, job) = windows_job::spawn_in_job(&mut command).await?;
             (child, Some(job))
         };
         let stdout = child.stdout.take().expect("piped stdout");
