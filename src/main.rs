@@ -204,10 +204,13 @@ async fn entry(cli: Cli) -> i32 {
         };
         output = output.cleanup(cleanup);
     }
-    if let Some(error) = &output.diagnostic {
-        report(error);
-    }
+    let report_diagnostic = || {
+        if let Some(error) = &output.diagnostic {
+            report(error);
+        }
+    };
     if output.value.is_none() {
+        report_diagnostic();
         drop(output.lease.take());
         if let Some(inflight) = output.inflight.take()
             && let Err(error) = inflight.abort().await
@@ -224,6 +227,7 @@ async fn entry(cli: Cli) -> i32 {
     if let Some(inflight) = &output.inflight
         && let Err(error) = inflight.begin_writeback()
     {
+        report_diagnostic();
         report(&Failure::new(
             1,
             "media_cache",
@@ -247,6 +251,7 @@ async fn entry(cli: Cli) -> i32 {
             .write_stdout(&mut stdout, &mut stderr, json_output)
             .and_then(|()| stdout.flush())
     };
+    report_diagnostic();
     drop(output.value.take());
     drop(output.lease.take());
     let finalized = if let Some(inflight) = output.inflight.take() {

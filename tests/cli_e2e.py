@@ -924,10 +924,14 @@ def http_cleanup_failure(f, mode):
 
 def http_delete_error_is_reported(f):
     redirect_log = f.use_http("delete_redirect")
-    redirect_result = f.invoke("--json", "--oneshot", "call", "state", "get", code=1)
-    assert json.loads(redirect_result.stdout)["result"]["structuredContent"] == {"name": "get"}
-    assert error_value(redirect_result)["kind"] == "cleanup"
-    assert "do not replay" in error_value(redirect_result)["message"]
+    # A single pipe observes the order in which the result and cleanup diagnostic are flushed.
+    redirect_result = subprocess.run(f.command("--json", "--oneshot", "call", "state", "get"),
+                                     env=f.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=40)
+    assert redirect_result.returncode == 1, redirect_result.stdout
+    result, diagnostic = map(json.loads, redirect_result.stdout.splitlines())
+    assert result["result"]["structuredContent"] == {"name": "get"}
+    assert diagnostic["error"]["kind"] == "cleanup"
+    assert "do not replay" in diagnostic["error"]["message"]
     assert redirect_log.read_text().splitlines().count("DELETE") == 1
     assert redirect_log.read_text().splitlines().count("tools/call") == 1
     http_cleanup_failure(f, "delete_error")
