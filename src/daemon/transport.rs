@@ -696,14 +696,7 @@ pub(super) fn is_fd_exhaustion_error(error: &io::Error) -> bool {
 
 pub(super) fn is_transient_accept_error(error: &io::Error) -> bool {
     #[cfg(windows)]
-    let windows_disconnect = {
-        use windows_sys::Win32::Foundation::{ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED};
-        matches!(
-            error.raw_os_error(),
-            Some(code)
-                if code == ERROR_NO_DATA as i32 || code == ERROR_PIPE_NOT_CONNECTED as i32
-        )
-    };
+    let windows_disconnect = platform::local::is_pipe_disconnect(error);
     #[cfg(not(windows))]
     let windows_disconnect = false;
 
@@ -756,66 +749,34 @@ pub async fn run_with_options(
     let interrupted = platform::interrupted();
     tokio::pin!(interrupted);
     let mut accept_error: Option<anyhow::Error> = None;
+    let accept = async |listener: &mut Listener, slots: &Arc<Semaphore>| {
+        let permit = slots.clone().acquire_owned().await.ok()?;
+        Some((listener.accept().await, permit))
+    };
     loop {
-        tokio::select! {
+        let (accepted, permit, control) = tokio::select! {
             _ = app.shutdown.cancelled() => break,
             signal = &mut interrupted => { signal?; break; },
-            _ = tasks.join_next(), if !tasks.is_empty() => {},
-            accepted = async {
-                let permit = connections.clone().acquire_owned().await.ok()?;
-                Some((listener.accept().await, permit))
-            } => {
-                if let Some((accepted, permit)) = accepted {
-                    match accepted {
-                        Ok(stream) => {
-                            let app = app.clone();
-                            tasks.spawn(async move {
-                                handle(stream, app, false, permit).await;
-                            });
-                        }
-                        Err(error) if is_transient_accept_error(&error) => {
-                            drop(permit);
-                            if is_fd_exhaustion_error(&error) {
-                                tokio::select! {
-                                    _ = app.shutdown.cancelled() => break,
-                                    _ = tokio::time::sleep(Duration::from_millis(50)) => {},
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            accept_error = Some(error.into());
-                            break;
-                        }
+            _ = tasks.join_next(), if !tasks.is_empty() => continue,
+            Some((result, permit)) = accept(&mut listener, &connections) => (result, permit, false),
+            Some((result, permit)) = accept(&mut control_listener, &control_connections) => (result, permit, true),
+        };
+        match accepted {
+            Ok(stream) => {
+                tasks.spawn(handle(stream, app.clone(), control, permit));
+            }
+            Err(error) if is_transient_accept_error(&error) => {
+                drop(permit);
+                if is_fd_exhaustion_error(&error) {
+                    tokio::select! {
+                        _ = app.shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {},
                     }
                 }
             }
-            accepted = async {
-                let permit = control_connections.clone().acquire_owned().await.ok()?;
-                Some((control_listener.accept().await, permit))
-            } => {
-                if let Some((accepted, permit)) = accepted {
-                    match accepted {
-                        Ok(stream) => {
-                            let app = app.clone();
-                            tasks.spawn(async move {
-                                handle(stream, app, true, permit).await;
-                            });
-                        }
-                        Err(error) if is_transient_accept_error(&error) => {
-                            drop(permit);
-                            if is_fd_exhaustion_error(&error) {
-                                tokio::select! {
-                                    _ = app.shutdown.cancelled() => break,
-                                    _ = tokio::time::sleep(Duration::from_millis(50)) => {},
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            accept_error = Some(error.into());
-                            break;
-                        }
-                    }
-                }
+            Err(error) => {
+                accept_error = Some(error.into());
+                break;
             }
         }
     }

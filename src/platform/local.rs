@@ -127,7 +127,7 @@ impl Listener {
 }
 
 #[cfg(windows)]
-fn is_pipe_disconnect(error: &io::Error) -> bool {
+pub(crate) fn is_pipe_disconnect(error: &io::Error) -> bool {
     use windows_sys::Win32::Foundation::{ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED};
 
     error.kind() == io::ErrorKind::BrokenPipe
