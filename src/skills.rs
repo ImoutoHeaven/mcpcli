@@ -12,6 +12,7 @@ const MAX_ENTRIES: usize = 4096;
 const MAX_SKILLS: usize = 1024;
 const MAX_RESOURCE_DEPTH: usize = 16;
 pub const MAX_REMOTE_SKILL_DEPTH: usize = 16;
+pub const MAX_REMOTE_SKILL_REL_PATH_BYTES: usize = 2048;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Skill {
@@ -345,6 +346,10 @@ fn open_beneath(root: &Path, relative: &Path, directory: bool) -> Result<File> {
 
 pub fn validate_clean_skill_rel_path(rel_path: &str) -> Result<()> {
     ensure!(!rel_path.is_empty(), "remote skill path must not be empty");
+    ensure!(
+        rel_path.len() <= MAX_REMOTE_SKILL_REL_PATH_BYTES,
+        "remote skill path exceeds {MAX_REMOTE_SKILL_REL_PATH_BYTES} bytes"
+    );
     ensure!(
         !rel_path
             .bytes()
@@ -825,6 +830,11 @@ mod tests {
         assert!(validate_clean_skill_rel_path(&max_depth).is_ok());
         let too_deep = format!("{max_depth}/extra");
         assert!(validate_clean_skill_rel_path(&too_deep).is_err());
+
+        let max_bytes = "a".repeat(MAX_REMOTE_SKILL_REL_PATH_BYTES);
+        assert!(validate_clean_skill_rel_path(&max_bytes).is_ok());
+        let too_long = "a".repeat(MAX_REMOTE_SKILL_REL_PATH_BYTES + 1);
+        assert!(validate_clean_skill_rel_path(&too_long).is_err());
 
         for bad in [
             "",

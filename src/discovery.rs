@@ -397,13 +397,13 @@ pub fn write_safe_text(stdout: &mut impl Write, text: &str) -> io::Result<()> {
     stdout.write_all(&text.as_bytes()[start..])
 }
 
-/// Write a single-line metadata slot by folding `\r`/`\n`/`\t` runs to `' '` and escaping hazards.
+/// Write a single-line metadata slot by folding line/tab breaks to `' '` and escaping hazards.
 pub fn write_single_line(stdout: &mut impl Write, text: &str) -> io::Result<()> {
     let mut pending_fold = false;
     let mut emitted_any = false;
     let mut prev_space = false;
     for character in text.chars() {
-        if matches!(character, '\r' | '\n' | '\t') {
+        if matches!(character, '\r' | '\n' | '\t' | '\u{2028}' | '\u{2029}') {
             pending_fold = emitted_any;
             continue;
         }
@@ -643,13 +643,14 @@ pub fn write_remote_skills_list(stdout: &mut impl Write, skills: &[Value]) -> io
             })
             .and_then(summary_description)
             .unwrap_or_default();
-        writeln!(
+        write!(
             stdout,
-            "{}\t{}\t{}",
+            "{}\t{}\t",
             single_line(name, 256),
             single_line(uri, 2048),
-            desc
         )?;
+        write_single_line(stdout, &desc)?;
+        stdout.write_all(b"\n")?;
     }
     Ok(())
 }
@@ -1470,6 +1471,26 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "demo\\u{1b}[31m\tskill://demo/SKILL.md\\r\tfirst\\u{1b}[0m line\n"
+        );
+
+        let mut out = Vec::new();
+        write_remote_skills_list(
+            &mut out,
+            &[json!({
+                "name": "tsv-safe",
+                "uri": "skill://tsv/SKILL.md",
+                "description": "col1\tcol2\u{2028}col3\u{2029}col4"
+            })],
+        )
+        .unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(!rendered.contains('\u{2028}') && !rendered.contains('\u{2029}'));
+        assert_eq!(
+            rendered
+                .trim_end_matches('\n')
+                .split('\t')
+                .collect::<Vec<_>>(),
+            vec!["tsv-safe", "skill://tsv/SKILL.md", "col1 col2 col3 col4"]
         );
 
         let mut out = Vec::new();

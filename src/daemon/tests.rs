@@ -4769,3 +4769,47 @@ fn reload_rejects_mismatched_build() {
     assert_eq!(err.kind, "daemon_mismatch");
     assert_eq!(err.message, "daemon binary changed; run daemon restart");
 }
+
+#[test]
+fn accept_error_classification_matches_transient_and_fd_exhaustion_cases() {
+    use std::io;
+
+    for kind in [
+        io::ErrorKind::ConnectionAborted,
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::BrokenPipe,
+        io::ErrorKind::Interrupted,
+        io::ErrorKind::WouldBlock,
+    ] {
+        let err = io::Error::new(kind, "transient");
+        assert!(is_transient_accept_error(&err), "{kind:?}");
+        assert!(!is_fd_exhaustion_error(&err), "{kind:?}");
+    }
+
+    for kind in [
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::AddrInUse,
+        io::ErrorKind::InvalidInput,
+    ] {
+        let err = io::Error::new(kind, "fatal");
+        assert!(!is_transient_accept_error(&err), "{kind:?}");
+        assert!(!is_fd_exhaustion_error(&err), "{kind:?}");
+    }
+
+    #[cfg(windows)]
+    for code in [
+        windows_sys::Win32::Foundation::ERROR_NO_DATA as i32,
+        windows_sys::Win32::Foundation::ERROR_PIPE_NOT_CONNECTED as i32,
+    ] {
+        let err = io::Error::from_raw_os_error(code);
+        assert!(is_transient_accept_error(&err), "code {code}");
+        assert!(!is_fd_exhaustion_error(&err), "code {code}");
+    }
+
+    #[cfg(unix)]
+    for code in [libc::EMFILE, libc::ENFILE] {
+        let err = io::Error::from_raw_os_error(code);
+        assert!(is_transient_accept_error(&err), "errno {code}");
+        assert!(is_fd_exhaustion_error(&err), "errno {code}");
+    }
+}

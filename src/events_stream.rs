@@ -4,6 +4,7 @@ use crate::{
     budget::{ByteBudget, ByteLease, Leased},
     config::LoadedConfig,
     daemon,
+    discovery::safe_text,
     events_exec::{CallbackExecutor, CursorStore, ExecMode},
     ipc::{Failure, Operation, StreamFrameKind},
     mcp::{
@@ -650,8 +651,11 @@ impl<'a> Sink<'a> {
                 Ok(()) => return Ok(()),
                 Err(err) => {
                     eprintln!(
-                        "mcpcli: callback failed ({err}); retrying in {}ms",
-                        backoff.as_millis()
+                        "{}",
+                        format_stream_warning(&format!(
+                            "callback failed ({err}); retrying in {}ms",
+                            backoff.as_millis()
+                        ))
                     );
                     sleep_interruptible(jittered_duration(backoff), deadline, cancel).await?;
                     backoff = next_backoff(backoff, timings.max_backoff);
@@ -665,6 +669,10 @@ impl<'a> Sink<'a> {
             executor.shutdown().await;
         }
     }
+}
+
+fn format_stream_warning(message: &str) -> String {
+    format!("mcpcli: {}", safe_text(message))
 }
 
 fn persist_cursor(
@@ -777,8 +785,11 @@ async fn run_stream_inner<T: EventTransport>(
             Ok(()) => return Ok(()),
             Err(err) if config.mode == StreamMode::Auto && is_unsupported_error(&err) => {
                 eprintln!(
-                    "mcpcli: event {:?} does not support push; falling back to poll",
-                    config.event
+                    "{}",
+                    format_stream_warning(&format!(
+                        "event {:?} does not support push; falling back to poll",
+                        config.event
+                    ))
                 );
                 effective_mode = StreamMode::Poll;
             }
@@ -844,8 +855,11 @@ async fn run_poll_loop<T: EventTransport>(
             Err(err) if is_fatal_error(&err) => return Err(err),
             Err(err) => {
                 eprintln!(
-                    "mcpcli: poll failed ({err:#}); retrying in {}ms",
-                    backoff.as_millis()
+                    "{}",
+                    format_stream_warning(&format!(
+                        "poll failed ({err:#}); retrying in {}ms",
+                        backoff.as_millis()
+                    ))
                 );
                 sleep_interruptible(jittered_duration(backoff), deadline, cancel).await?;
                 backoff = next_backoff(backoff, timings.max_backoff);
@@ -855,8 +869,11 @@ async fn run_poll_loop<T: EventTransport>(
 
         if response.get("truncated").and_then(Value::as_bool) == Some(true) {
             eprintln!(
-                "mcpcli: event stream {:?} truncated on server; some events may have been missed",
-                config.event
+                "{}",
+                format_stream_warning(&format!(
+                    "event stream {:?} truncated on server; some events may have been missed",
+                    config.event
+                ))
             );
         }
 
@@ -955,8 +972,11 @@ async fn run_push_loop<T: EventTransport>(
             Err(err) if is_fatal_error(&err) => return Err(err),
             Err(err) => {
                 eprintln!(
-                    "mcpcli: failed to open event stream ({err:#}); reconnecting in {}ms",
-                    backoff.as_millis()
+                    "{}",
+                    format_stream_warning(&format!(
+                        "failed to open event stream ({err:#}); reconnecting in {}ms",
+                        backoff.as_millis()
+                    ))
                 );
                 sleep_interruptible(jittered_duration(backoff), deadline, cancel).await?;
                 backoff = next_backoff(backoff, timings.max_backoff);
@@ -1072,13 +1092,19 @@ async fn run_push_loop<T: EventTransport>(
                     {
                         if was_active {
                             eprintln!(
-                                "mcpcli: event stream {:?} truncated mid-stream; some events may have been missed",
-                                config.event
+                                "{}",
+                                format_stream_warning(&format!(
+                                    "event stream {:?} truncated mid-stream; some events may have been missed",
+                                    config.event
+                                ))
                             );
                         } else {
                             eprintln!(
-                                "mcpcli: event stream {:?} truncated on server; some events may have been missed",
-                                config.event
+                                "{}",
+                                format_stream_warning(&format!(
+                                    "event stream {:?} truncated on server; some events may have been missed",
+                                    config.event
+                                ))
                             );
                         }
                     }
@@ -1145,7 +1171,10 @@ async fn run_push_loop<T: EventTransport>(
                         .and_then(|e| e.get("message"))
                         .and_then(Value::as_str)
                         .unwrap_or("recoverable upstream event stream error");
-                    eprintln!("mcpcli: event stream error: {msg}");
+                    eprintln!(
+                        "{}",
+                        format_stream_warning(&format!("event stream error: {msg}"))
+                    );
                 }
                 "notifications/events/terminated" => {
                     let msg = params
@@ -1172,8 +1201,11 @@ async fn run_push_loop<T: EventTransport>(
 
         channel.close().await;
         eprintln!(
-            "mcpcli: {reconnect_reason}; reconnecting in {}ms",
-            backoff.as_millis()
+            "{}",
+            format_stream_warning(&format!(
+                "{reconnect_reason}; reconnecting in {}ms",
+                backoff.as_millis()
+            ))
         );
         sleep_interruptible(jittered_duration(backoff), deadline, cancel).await?;
         backoff = next_backoff(backoff, timings.max_backoff);
@@ -2328,5 +2360,28 @@ mod tests {
             .unwrap(),
             StreamMode::Push
         );
+    }
+
+    #[test]
+    fn stream_warning_escapes_terminal_hazards() {
+        let payload = "bad\x1b]52;c=YWJj\x07\rbare\u{202e}spoof";
+        for formatted in [
+            format_stream_warning(&format!("callback failed ({payload}); retrying in 10ms")),
+            format_stream_warning(&format!("poll failed ({payload}); retrying in 10ms")),
+            format_stream_warning(&format!(
+                "failed to open event stream ({payload}); reconnecting in 10ms"
+            )),
+            format_stream_warning(&format!("event stream error: {payload}")),
+            format_stream_warning(&format!("stream error: {payload}; reconnecting in 10ms")),
+        ] {
+            assert!(formatted.starts_with("mcpcli: "), "{formatted}");
+            assert!(!formatted.contains('\x1b'), "{formatted}");
+            assert!(!formatted.contains('\x07'), "{formatted}");
+            assert!(!formatted.contains('\r'), "{formatted}");
+            assert!(!formatted.contains('\u{202e}'), "{formatted}");
+            assert!(formatted.contains("\\u{1b}"), "{formatted}");
+            assert!(formatted.contains("\\r"), "{formatted}");
+            assert!(formatted.contains("\\u{202e}"), "{formatted}");
+        }
     }
 }

@@ -857,6 +857,16 @@ pub async fn skills_files(
     } else {
         format!("{root}/{rel_dir}")
     };
+    validate_resource_uri(&dir_uri).map_err(|err| {
+        Failure::new(
+            4,
+            "skill_integrity",
+            format!(
+                "Remote skill directory URI failed validation: {}",
+                err.message
+            ),
+        )
+    })?;
     let (resources, mut lease) = walk_directory(conn, server, &dir_uri, deadline).await?;
     lease.merge(directory_lease);
     let mut out = Map::new();
@@ -1721,7 +1731,7 @@ mod tests {
         );
         assert!(validate_resource_uri(&near_limit_uri).is_ok());
         let near_skill = Skill::new(
-            near_limit_uri,
+            near_limit_uri.clone(),
             SkillFrontmatter::new("demo", "desc"),
             SkillResources::Dynamic,
         );
@@ -1748,6 +1758,39 @@ mod tests {
         .await;
         let Err(err) = read_fut.await else {
             panic!("expected error for oversized skill resource URI");
+        };
+        assert_eq!(err.code, 4);
+        assert_eq!(err.kind, "skill_integrity");
+
+        // Near-limit remote skill.uri (< 8 KiB) + valid local rel_dir exceeding 8 KiB
+        // after concatenation must reject locally before calling resources/directory/read.
+        let near_skill = Skill::new(
+            near_limit_uri,
+            SkillFrontmatter::new("demo", "desc"),
+            SkillResources::Dynamic,
+        );
+        let mut files_fut = Box::pin(skills_files(
+            &conn,
+            "srv",
+            "demo",
+            Some("references/extra-long-guide-dir"),
+            Duration::from_secs(5),
+        ));
+        let get_req = tokio::select! {
+            _ = &mut files_fut => panic!("early finish"),
+            req = request(&mut server) => req,
+        };
+        assert_eq!(get_req["method"], "skills/get");
+        reply(
+            &mut server,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": get_req["id"],
+                "result": {"skill": near_skill}
+            }),
+        )
+        .await;
+        let Err(err) = files_fut.await else {
+            panic!("expected error for oversized skill directory URI");
         };
         assert_eq!(err.code, 4);
         assert_eq!(err.kind, "skill_integrity");

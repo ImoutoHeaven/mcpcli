@@ -4261,3 +4261,81 @@ async fn cli_login_override_preserves_session_until_config_edit_without_leaking_
         }
     }
 }
+
+#[test]
+fn read_store_at_reads_readonly_store_and_skips_creating_missing_file() {
+    let dir = crate::platform::test_tempdir().unwrap();
+    let state_dir = dir.path().canonicalize().unwrap().join("state");
+    platform::private_dir(&state_dir).unwrap();
+
+    let missing = state_dir.join("missing.json");
+    let empty = read_store_at(&missing).unwrap();
+    assert!(empty.resources.is_empty());
+    assert!(!missing.exists());
+
+    let cred_path = state_dir.join("credentials.json");
+    let mut store = CredentialsStoreFile::default();
+    store.resources.insert(
+        "https://example.com/mcp".into(),
+        StoredCredential {
+            resource: "https://example.com/mcp".into(),
+            issuer: "https://auth.example.com".into(),
+            token_endpoint: "https://auth.example.com/token".into(),
+            revocation_endpoint: None,
+            client_id: "cid".into(),
+            token_endpoint_auth_method: None,
+            grant_type: None,
+            oauth_policy_digest: None,
+            access_token: "tok".into(),
+            refresh_token: None,
+            expires_at: None,
+            scopes: vec![],
+        },
+    );
+    let encoded = serde_json::to_vec(&store).unwrap();
+    let mut file = platform::new_private_file(&cred_path).unwrap();
+    file.write_all(&encoded).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+
+    #[cfg(windows)]
+    {
+        let mut perms = std::fs::metadata(&cred_path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&cred_path, perms).unwrap();
+        assert!(platform::secure_file(&cred_path).is_err());
+
+        let loaded = read_store_at(&cred_path);
+
+        let mut writable = std::fs::metadata(&cred_path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        writable.set_readonly(false);
+        std::fs::set_permissions(&cred_path, writable).unwrap();
+
+        let loaded = loaded.unwrap();
+        assert_eq!(
+            loaded.resources["https://example.com/mcp"].access_token,
+            "tok"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Private files on Unix strictly require mode 0600, so exercise read-only access via
+        // a 0500 parent directory where any file creation or write-mode open would fail.
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let missing_in_ro = read_store_at(&missing);
+        let loaded = read_store_at(&cred_path);
+
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(missing_in_ro.unwrap().resources.is_empty());
+        assert!(!missing.exists());
+        assert_eq!(
+            loaded.unwrap().resources["https://example.com/mcp"].access_token,
+            "tok"
+        );
+    }
+}

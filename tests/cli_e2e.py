@@ -1095,7 +1095,14 @@ def text_mode_crlf_and_empty_outputs(f):
             (crlf_skill / name).write_text("resource", encoding="utf-8")
         assert f.value("skills", "files", "crlf-doc")["files"] == ["first\r", "second"]
         assert f.invoke("skills", "files", "crlf-doc").stdout == "first\\r\nsecond\n"
-    shown = f.invoke("skills", "show", "crlf-doc").stdout
+    proc = subprocess.run(
+        f.command("skills", "show", "crlf-doc"),
+        env=f.env,
+        capture_output=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, proc.stderr
+    shown = proc.stdout.decode("utf-8")
     assert "\\r\n" not in shown and "\r" not in shown
     assert "Line 1\nSpoof\\rCheck\n" in shown
     assert not shown.endswith("\n\n")

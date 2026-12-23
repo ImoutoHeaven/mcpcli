@@ -390,7 +390,7 @@ pub(crate) enum Command {
         )]
         force: bool,
     },
-    /// Discover and read explicitly configured local skill directories.
+    /// Discover and read local or remote MCP skills, or print the built-in guide.
     #[command(alias = "skill")]
     Skills {
         #[command(subcommand)]

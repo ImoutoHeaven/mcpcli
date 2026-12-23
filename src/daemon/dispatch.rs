@@ -230,32 +230,19 @@ impl App {
             crate::mcp::skills::validate_selector(selector)
                 .map_err(|e| mcp_op_error(e, Some(server)))?;
         }
-        if let Operation::SkillsFiles { dir: Some(dir), .. } = &request.operation {
-            if dir.len() > 2048 {
-                return Err(Failure::new(
+        if let Operation::SkillsFiles { dir: Some(dir), .. } = &request.operation
+            && !dir.is_empty()
+            && dir != "."
+        {
+            crate::skills::validate_clean_skill_rel_path(dir).map_err(|err| {
+                Failure::new(
                     2,
                     "invalid_skill_path",
-                    "invalid remote skill directory",
-                ));
-            }
-            if !dir.is_empty() && dir != "." {
-                crate::skills::validate_clean_skill_rel_path(dir).map_err(|err| {
-                    Failure::new(
-                        2,
-                        "invalid_skill_path",
-                        format!("Invalid remote skill directory {dir:?}: {err}"),
-                    )
-                })?;
-            }
+                    format!("Invalid remote skill directory {dir:?}: {err}"),
+                )
+            })?;
         }
         if let Operation::SkillsRead { path, .. } = &request.operation {
-            if path.len() > 2048 {
-                return Err(Failure::new(
-                    2,
-                    "invalid_skill_path",
-                    "invalid remote skill path",
-                ));
-            }
             if path.contains('\\') {
                 return Err(Failure::new(
                     2,

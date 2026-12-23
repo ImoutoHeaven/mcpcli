@@ -94,14 +94,17 @@ impl Listener {
     pub async fn accept(&mut self) -> io::Result<Conn> {
         #[cfg(windows)]
         {
-            self.current.connect().await?;
+            if let Err(error) = self.current.connect().await {
+                if is_pipe_disconnect(&error) {
+                    // Replace the broken pipe instance so subsequent accept() calls do not
+                    // keep polling a disconnected handle.
+                    self.current = self.next_instance()?;
+                }
+                return Err(error);
+            }
             // The next instance exists before the accepted one is handed out: a client that
             // connects the moment this returns finds a pipe to open rather than a busy name.
-            let options = server_options(false);
-            let next = self.attributes.with_raw(|raw| {
-                // SAFETY: `raw` points at valid attributes for the length of this call.
-                unsafe { options.create_with_security_attributes_raw(&self.name, raw) }
-            })?;
+            let next = self.next_instance()?;
             Ok(std::mem::replace(&mut self.current, next))
         }
         #[cfg(unix)]
@@ -110,6 +113,29 @@ impl Listener {
             Ok(stream)
         }
     }
+}
+
+#[cfg(windows)]
+impl Listener {
+    fn next_instance(&self) -> io::Result<Conn> {
+        let options = server_options(false);
+        self.attributes.with_raw(|raw| {
+            // SAFETY: `raw` points at valid attributes for the length of this call.
+            unsafe { options.create_with_security_attributes_raw(&self.name, raw) }
+        })
+    }
+}
+
+#[cfg(windows)]
+fn is_pipe_disconnect(error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED};
+
+    error.kind() == io::ErrorKind::BrokenPipe
+        || matches!(
+            error.raw_os_error(),
+            Some(code)
+                if code == ERROR_NO_DATA as i32 || code == ERROR_PIPE_NOT_CONNECTED as i32
+        )
 }
 
 /// Connects to the listener on `name`.
@@ -396,6 +422,28 @@ async fn named_pipe_requires_the_same_user_and_elevation() {
             "pipe peer has a different account or elevation"
         );
     }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn pipe_disconnect_error_classification() {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED,
+    };
+
+    assert!(is_pipe_disconnect(&io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "broken"
+    )));
+    assert!(is_pipe_disconnect(&io::Error::from_raw_os_error(
+        ERROR_NO_DATA as i32
+    )));
+    assert!(is_pipe_disconnect(&io::Error::from_raw_os_error(
+        ERROR_PIPE_NOT_CONNECTED as i32
+    )));
+    assert!(!is_pipe_disconnect(&io::Error::from_raw_os_error(
+        ERROR_ACCESS_DENIED as i32
+    )));
 }
 
 #[cfg(windows)]

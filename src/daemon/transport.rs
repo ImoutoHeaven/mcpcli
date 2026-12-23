@@ -667,6 +667,45 @@ pub(super) async fn handle(
     .await;
 }
 
+pub(super) fn is_fd_exhaustion_error(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(
+            error.raw_os_error(),
+            Some(code) if code == libc::EMFILE || code == libc::ENFILE
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+pub(super) fn is_transient_accept_error(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    let windows_disconnect = {
+        use windows_sys::Win32::Foundation::{ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED};
+        matches!(
+            error.raw_os_error(),
+            Some(code)
+                if code == ERROR_NO_DATA as i32 || code == ERROR_PIPE_NOT_CONNECTED as i32
+        )
+    };
+    #[cfg(not(windows))]
+    let windows_disconnect = false;
+
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    ) || is_fd_exhaustion_error(error)
+        || windows_disconnect
+}
+
 pub async fn run(paths: Paths, config: LoadedConfig) -> Result<()> {
     run_with_options(paths, config, DaemonOptions::default()).await
 }
@@ -704,6 +743,7 @@ pub async fn run_with_options(
     let mut tasks = JoinSet::new();
     let interrupted = platform::interrupted();
     tokio::pin!(interrupted);
+    let mut accept_error: Option<anyhow::Error> = None;
     loop {
         tokio::select! {
             _ = app.shutdown.cancelled() => break,
@@ -714,11 +754,27 @@ pub async fn run_with_options(
                 Some((listener.accept().await, permit))
             } => {
                 if let Some((accepted, permit)) = accepted {
-                    let stream = accepted?;
-                    let app = app.clone();
-                    tasks.spawn(async move {
-                        handle(stream, app, false, permit).await;
-                    });
+                    match accepted {
+                        Ok(stream) => {
+                            let app = app.clone();
+                            tasks.spawn(async move {
+                                handle(stream, app, false, permit).await;
+                            });
+                        }
+                        Err(error) if is_transient_accept_error(&error) => {
+                            drop(permit);
+                            if is_fd_exhaustion_error(&error) {
+                                tokio::select! {
+                                    _ = app.shutdown.cancelled() => break,
+                                    _ = tokio::time::sleep(Duration::from_millis(50)) => {},
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            accept_error = Some(error.into());
+                            break;
+                        }
+                    }
                 }
             }
             accepted = async {
@@ -726,11 +782,27 @@ pub async fn run_with_options(
                 Some((control_listener.accept().await, permit))
             } => {
                 if let Some((accepted, permit)) = accepted {
-                    let stream = accepted?;
-                    let app = app.clone();
-                    tasks.spawn(async move {
-                        handle(stream, app, true, permit).await;
-                    });
+                    match accepted {
+                        Ok(stream) => {
+                            let app = app.clone();
+                            tasks.spawn(async move {
+                                handle(stream, app, true, permit).await;
+                            });
+                        }
+                        Err(error) if is_transient_accept_error(&error) => {
+                            drop(permit);
+                            if is_fd_exhaustion_error(&error) {
+                                tokio::select! {
+                                    _ = app.shutdown.cancelled() => break,
+                                    _ = tokio::time::sleep(Duration::from_millis(50)) => {},
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            accept_error = Some(error.into());
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -777,6 +849,9 @@ pub async fn run_with_options(
     state.store(&paths)?;
     if !state.clean_stop {
         anyhow::bail!("daemon cleanup failed: {}", state.cleanup_errors.join("; "));
+    }
+    if let Some(error) = accept_error {
+        return Err(error);
     }
     Ok(())
 }
