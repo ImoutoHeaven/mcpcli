@@ -8,7 +8,7 @@ use mcpcli::{
     ipc::Failure,
     schema::SchemaMode,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Parser)]
@@ -23,10 +23,9 @@ pub(crate) struct Cli {
         short,
         long,
         global = true,
-        env = "MCPCLI_CONFIG",
-        default_value = "mcpcli.json"
+        help = "[env: MCPCLI_CONFIG] [default: mcpcli.json]"
     )]
-    pub(crate) config: PathBuf,
+    config: Option<PathBuf>,
     #[arg(long, global = true, env = "MCPCLI_SESSION", default_value = "default")]
     pub(crate) session: String,
     #[arg(
@@ -53,6 +52,26 @@ pub(crate) struct Cli {
 }
 
 impl Cli {
+    // Clap's env attribute reads and displays the value even for --help.
+    pub(crate) fn with_config_env(mut self) -> Result<Self, clap::Error> {
+        if let Some(path) = std::env::var_os("MCPCLI_CONFIG") {
+            if path.is_empty() {
+                return Err(clap::Error::raw(
+                    clap::error::ErrorKind::InvalidValue,
+                    "MCPCLI_CONFIG must not be empty\n",
+                ));
+            }
+            self.config.get_or_insert_with(|| path.into());
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn config_path(&self) -> &Path {
+        self.config
+            .as_deref()
+            .unwrap_or_else(|| Path::new("mcpcli.json"))
+    }
+
     pub(crate) fn timeout_secs_for(&self, server: &ServerConfig) -> u64 {
         self.timeout
             .or_else(|| server.timeout())
@@ -656,5 +675,6 @@ pub(crate) fn usage(kind: &str, error: impl std::fmt::Display) -> anyhow::Error 
 }
 
 pub(crate) fn load(cli: &Cli) -> Result<LoadedConfig> {
-    LoadedConfig::load(&cli.config).map_err(|error| usage("configuration", format!("{error:#}")))
+    LoadedConfig::load(cli.config_path())
+        .map_err(|error| usage("configuration", format!("{error:#}")))
 }

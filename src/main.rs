@@ -285,7 +285,7 @@ fn main() -> std::process::ExitCode {
         eprintln!("mcpcli: cannot initialize standard handles: {error}");
         return std::process::ExitCode::FAILURE;
     }
-    let cli = match Cli::try_parse() {
+    let cli = match Cli::try_parse().and_then(Cli::with_config_env) {
         Ok(cli) => cli,
         Err(error) => {
             if error.print().is_err() {

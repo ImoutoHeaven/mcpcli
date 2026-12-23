@@ -618,7 +618,8 @@ pub(super) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<Out
             "daemon commands cannot be used with --oneshot",
         ));
     }
-    let locator = config::locate(&cli.config).map_err(|error| usage("configuration", error))?;
+    let locator =
+        config::locate(cli.config_path()).map_err(|error| usage("configuration", error))?;
     let paths = Paths::new(locator, &cli.session)?;
     match command {
         DaemonCommand::Status => {

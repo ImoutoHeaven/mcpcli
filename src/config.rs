@@ -1179,6 +1179,7 @@ impl LoadedConfig {
             }
         }
         if let Some(agents) = &mut config.agents {
+            crate::agents::validate_path(agents)?;
             *agents = expand_tilde_path(agents)?;
             crate::agents::validate_path(agents)?;
             *agents = from_config_directory(parent, agents)?;

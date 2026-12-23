@@ -369,8 +369,19 @@ def global_agents(f):
     f.save_config()
 
     scoped_env = dict(f.env, MCPCLI_CONFIG=str(f.config))
-    for extra in ([], ["--config", str(f.config)]):
-        proc = subprocess.run([str(f.binary), *extra, "--json", "catalog"], env=scoped_env, cwd=project_dir,
+    empty_env = dict(f.env, MCPCLI_CONFIG="")
+    for extra in ([], ["-c", str(f.config)]):
+        empty = subprocess.run([str(f.binary), *extra, "catalog"], env=empty_env, cwd=f.root,
+                               capture_output=True, timeout=5)
+        assert empty.returncode == 2 and not empty.stdout
+    selections = [(f.env, f.root, []), (scoped_env, project_dir, []),
+                  (dict(f.env, MCPCLI_CONFIG="missing.json"), project_dir, ["--config", str(f.config)])]
+    if LINUX:
+        raw_cfg = f.root / os.fsdecode(b"config-\xff.json")
+        raw_cfg.write_bytes(f.config.read_bytes())
+        selections.append((dict(f.env, MCPCLI_CONFIG=str(raw_cfg)), project_dir, []))
+    for env, cwd, extra in selections:
+        proc = subprocess.run([str(f.binary), "--json", "catalog", *extra], env=env, cwd=cwd,
                               text=True, encoding="utf-8", capture_output=True, timeout=5)
         assert proc.returncode == 0, proc.stderr
         catalog = json.loads(proc.stdout)
@@ -411,10 +422,12 @@ def global_agents(f):
 
     for help_args in (["-h"], ["--help"], ["--help", "--timeout", "not-a-number", "--json", "--json"],
                       ["--help", "catalog"], ["--help", "--version"], ["-hV"],
-                      ["--help", "--unknown"]):
+                      ["--help", "--unknown"], ["catalog", "--help"], ["skills", "show", "-h"]):
         help_with_agents = subprocess.run([str(f.binary), *help_args], env=scoped_env, cwd=project_dir,
                                           text=True, encoding="utf-8", capture_output=True, timeout=3)
         assert help_with_agents.returncode == 0
+        assert "MCPCLI_CONFIG" in help_with_agents.stdout and "mcpcli.json" in help_with_agents.stdout
+        assert str(f.config) not in help_with_agents.stdout
         assert "Global AGENTS.md" not in help_with_agents.stdout
         assert "# Global MCP Guide" not in help_with_agents.stdout
         assert "Always inspect tool schemas before calling." not in help_with_agents.stdout
@@ -547,6 +560,12 @@ def global_agents(f):
                                  env=f.env, text=True, encoding="utf-8", capture_output=True, timeout=3)
     assert broken_help.returncode == 0
     assert "Global AGENTS.md" not in broken_help.stdout
+
+    f.env["USERPROFILE" if WINDOWS else "HOME"] = str(f.root)
+    for directory in (["~/", "~\\"] if WINDOWS else ["~/"]):
+        f.settings["agents"] = directory
+        f.save_config()
+        assert f.fail("search", "ops")["kind"] == "configuration"
     assert not f.runtime.exists() and not f.log.exists()
 
 
