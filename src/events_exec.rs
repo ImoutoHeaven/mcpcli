@@ -969,7 +969,7 @@ mod tests {
         #[cfg(unix)]
         let argv = sh("exit 0");
         #[cfg(windows)]
-        let argv = ps("exit 0");
+        let argv = native_callback_argv(ONESHOT_EARLY_EXIT_HELPER);
         let mut exec =
             CallbackExecutor::new(argv, ExecMode::Oneshot, Duration::from_secs(15)).unwrap();
         let event = format!(r#"{{"data":"{}"}}"#, "x".repeat(256 * 1024));
@@ -978,6 +978,8 @@ mod tests {
             matches!(&err, ExecError::Io { source, .. } if is_broken_pipe(source)),
             "got {err:?}"
         );
+        #[cfg(windows)]
+        assert!(err.stderr().contains("exiting without reading stdin"));
     }
 
     #[cfg(unix)]
@@ -1331,6 +1333,9 @@ done
     const ONESHOT_STDIN_HELPER: &str = "events_exec::tests::windows_oneshot_stdin_helper_entry";
     #[cfg(windows)]
     const ONESHOT_FAILURE_HELPER: &str = "events_exec::tests::windows_oneshot_failure_helper_entry";
+    #[cfg(windows)]
+    const ONESHOT_EARLY_EXIT_HELPER: &str =
+        "events_exec::tests::windows_oneshot_early_exit_helper_entry";
 
     #[cfg(windows)]
     fn selected_helper(name: &str) -> bool {
@@ -1380,6 +1385,15 @@ done
         writeln!(stderr, "win fatal").unwrap();
         stderr.flush().unwrap();
         std::process::exit(7);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_oneshot_early_exit_helper_entry() {
+        // A shell may consume redirected input before executing its exit command.
+        if selected_helper(ONESHOT_EARLY_EXIT_HELPER) {
+            eprintln!("exiting without reading stdin");
+        }
     }
 
     #[cfg(windows)]
