@@ -1295,6 +1295,51 @@ async fn tasks_call_transparent_poll_detach_update_cancel_custom_result_and_medi
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_stop_preserves_owned_task_id_and_leaves_observed_tasks_running() {
+    let state = Arc::new(MockState::default());
+    let (url, server) = start_mock_mcp_server(state.clone()).await;
+    let (_tmp, cfg, run_dir) = make_temp_env("stop");
+    write_http_config(&cfg, &url);
+
+    for args in [
+        &["tasks", "get", "srv", "t-slow", "--wait"][..],
+        &["call", "srv", "task_slow"],
+    ] {
+        let owns_task = args[0] == "call";
+        let before = state.tasks_get_calls.load(Ordering::SeqCst);
+        let (config, runtime) = (cfg.clone(), run_dir.clone());
+        let poller = tokio::task::spawn_blocking(move || {
+            let mut command = vec!["--json", "--timeout", "10"];
+            command.extend_from_slice(args);
+            command.extend(["--max-timeout", "30"]);
+            run_cli(&config, &runtime, "stop", &command)
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.tasks_get_calls.load(Ordering::SeqCst) == before && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let stopped = run_cli(&cfg, &run_dir, "stop", &["daemon", "stop"]);
+        let out = poller.await.unwrap();
+        assert!(stopped.status.success(), "{stopped:?}");
+        assert!(state.tasks_get_calls.load(Ordering::SeqCst) > before);
+        assert_eq!(out.status.code(), Some(4), "{out:?}");
+        let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(err["error"]["kind"], "stopping", "{err}");
+        if owns_task {
+            assert_eq!(err["error"]["outcome_unknown"], true);
+            assert_eq!(err["error"]["data"]["taskId"], "t-slow");
+        } else {
+            assert_ne!(err["error"]["outcome_unknown"], true);
+        }
+        assert_eq!(
+            state.tasks_cancel_calls.load(Ordering::SeqCst),
+            usize::from(owns_task)
+        );
+    }
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tasks_max_timeout_grace_window_delivers_cancel_and_task_id() {
     let state = Arc::new(MockState::default());
     // Delay tasks/cancel by 500ms so +3s/+5s grace window is exercised after 1s max-timeout.

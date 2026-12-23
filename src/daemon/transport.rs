@@ -30,6 +30,8 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
+const TASK_CANCEL_GRACE: Duration = Duration::from_millis(2_500);
+
 pub(super) async fn send<W: AsyncWrite + Unpin>(
     stream: &mut W,
     app: &App,
@@ -558,12 +560,22 @@ pub(super) async fn handle(
             tokio::select! {
                 biased;
                 _ = app.shutdown.cancelled() => {
-                    break Err(Failure::new(
+                    let mut stopping = Failure::new(
                         4,
                         "stopping",
                         "daemon is stopping; interrupted calls are not replayed",
                     )
-                    .uncertain(dispatched.load(Ordering::Acquire)));
+                    .uncertain(dispatched.load(Ordering::Acquire));
+                    if owns_task && polling_started.load(Ordering::Acquire) {
+                        // Let the poller cancel its task and return the ID before teardown.
+                        client_cancel.cancel();
+                        match timeout(TASK_CANCEL_GRACE, &mut exec_fut).await {
+                            Ok(Err(err)) if err.kind == "cancelled" => stopping.data = err.data,
+                            Ok(result) => break result,
+                            Err(_) => {}
+                        }
+                    }
+                    break Err(stopping);
                 }
                 read_res = reader.read(&mut extra), if !sentinel_received => {
                     if (dispatched.load(Ordering::Acquire) || polling_started.load(Ordering::Acquire))
@@ -582,7 +594,7 @@ pub(super) async fn handle(
                             // Real client disconnect: best-effort cancel if we own a running task.
                             if owns_task && polling_started.load(Ordering::Acquire) {
                                 client_cancel.cancel();
-                                let _ = timeout(Duration::from_millis(2_500), &mut exec_fut).await;
+                                let _ = timeout(TASK_CANCEL_GRACE, &mut exec_fut).await;
                             }
                             return;
                         }
