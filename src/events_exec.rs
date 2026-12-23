@@ -315,9 +315,12 @@ impl ProcessTree {
         self.child.as_ref().and_then(Child::id)
     }
 
-    async fn wait_exit(&mut self) -> io::Result<std::process::ExitStatus> {
+    async fn wait_exit(
+        &mut self,
+        write_res: io::Result<()>,
+    ) -> io::Result<std::process::ExitStatus> {
         #[cfg(unix)]
-        if !platform::wait_child_success_unreaped(&mut self.group).await? {
+        if !platform::wait_child_success_unreaped(&mut self.group).await? || write_res.is_err() {
             // Stop helpers before a retry, while the leader still pins the PGID.
             self.signal_group(libc::SIGKILL);
         }
@@ -331,6 +334,10 @@ impl ProcessTree {
             self.group = None;
         }
         self.child = None;
+        // A nonzero exit explains an early close, but exit 0 cannot confirm a failed write.
+        if status.success() {
+            write_res?;
+        }
         Ok(status)
     }
 
@@ -665,16 +672,16 @@ impl CallbackExecutor {
         let run = timeout(self.exec_timeout, async {
             let write_res = async {
                 stdin.write_all(&payload).await?;
+                // On Windows the final write runs in the background until flushed.
+                stdin.flush().await?;
                 stdin.shutdown().await
             }
             .await;
             drop(stdin);
-            if let Err(err) = write_res
-                && !is_broken_pipe(&err)
-            {
-                return Err(err);
+            match write_res {
+                Err(err) if !is_broken_pipe(&err) => Err(err),
+                result => tree.wait_exit(result).await,
             }
-            tree.wait_exit().await
         })
         .await;
 
@@ -957,6 +964,22 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn oneshot_rejects_early_success_after_broken_pipe() {
+        #[cfg(unix)]
+        let argv = sh("exit 0");
+        #[cfg(windows)]
+        let argv = ps("exit 0");
+        let mut exec =
+            CallbackExecutor::new(argv, ExecMode::Oneshot, Duration::from_secs(15)).unwrap();
+        let event = format!(r#"{{"data":"{}"}}"#, "x".repeat(256 * 1024));
+        let err = exec.deliver(&event).await.unwrap_err();
+        assert!(
+            matches!(&err, ExecError::Io { source, .. } if is_broken_pipe(source)),
+            "got {err:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn failed_oneshot_stops_helpers_without_losing_exit_status() {
@@ -969,7 +992,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut stderr = tree.take_stderr().unwrap();
-            let status = timeout(Duration::from_secs(3), tree.wait_exit())
+            let status = timeout(Duration::from_secs(3), tree.wait_exit(Ok(())))
                 .await
                 .unwrap()
                 .unwrap();
@@ -995,13 +1018,13 @@ mod tests {
             if already_reaped {
                 tree.child.as_mut().unwrap().wait().await.unwrap();
                 assert_eq!(
-                    tree.wait_exit().await.unwrap_err().raw_os_error(),
+                    tree.wait_exit(Ok(())).await.unwrap_err().raw_os_error(),
                     Some(libc::ECHILD)
                 );
                 assert!(tree.group.is_none());
                 tree.kill_tree(Duration::ZERO).await;
             } else {
-                assert!(tree.wait_exit().await.unwrap().success());
+                assert!(tree.wait_exit(Ok(())).await.unwrap().success());
             }
             stdin.write_all(b"done\n").await.unwrap();
             drop(stdin);
@@ -1504,7 +1527,7 @@ done
             for mode in [ExecMode::Oneshot, ExecMode::Stream] {
                 let (mut tree, worker) = start_callback(mode).await;
                 assert!(
-                    timeout(Duration::from_millis(50), tree.wait_exit())
+                    timeout(Duration::from_millis(50), tree.wait_exit(Ok(())))
                         .await
                         .is_err()
                 );
