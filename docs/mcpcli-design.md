@@ -1310,9 +1310,9 @@ placeholders used for recognized content blocks.
 | --- | --- |
 | 0 | Command succeeded |
 | 1 | Local runtime, media cache, output, or cleanup failure |
-| 2 | CLI usage, configuration, argument/path/task-ID validation, schema mismatch, or unknown server/tool/skill |
+| 2 | CLI usage, configuration, argument/path/task-ID validation, schema mismatch, unknown server or local skill, ambiguous remote skill, or `inspect` cannot find the tool |
 | 3 | MCP `CallToolResult` returned `isError: true` |
-| 4 | MCP protocol/transport/authentication, skill integrity, task failure/input_required/cancellation, or daemon communication failure |
+| 4 | MCP protocol/transport/authentication, `call` cannot find the tool, remote skill not found, skill integrity, task failure/input_required/cancellation, or daemon communication failure |
 | 5 | Operation or transfer deadline exceeded |
 | 6 | Daemon protocol/binary/config mismatch or lost session requiring recovery |
 | 130 | Interrupted by `SIGINT` or `Ctrl-C` |

@@ -194,9 +194,9 @@ under `--json`). Pass `--inline-media` to keep Base64 payloads inline; default t
 runs offline to list configured server descriptions, local skill metadata, and, when `agents` is
 configured, a single-line `AGENTS.md` preview with text guidance to run `mcpcli agents` (under
 `--json`, `agents` is `{path, preview, truncated}` with a raw UTF-8 `preview`, or `null`).
-`mcpcli agents` prints the full configured `AGENTS.md` document offline, and
-`mcpcli search <QUERY>` searches only configured server descriptions and local skills offline. To
-search live tool names and descriptions across enabled servers, use
+`mcpcli agents` prints the full configured `AGENTS.md` document offline.
+`mcpcli search <QUERY>` matches the names and descriptions of configured servers and local skills
+offline, ignoring case. To search live tool names and descriptions across enabled servers, use
 `mcpcli grep <PATTERN> [--server <SERVER>]... [--connected-only] [--case-sensitive] [--limit <N>] [--refresh]`.
 `grep` supports `--oneshot` (mutually exclusive with `--connected-only`) and returns exit codes by
 priority: `2` for invalid arguments or unknown/disabled servers, `0` when at least one server
