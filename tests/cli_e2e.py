@@ -374,13 +374,8 @@ def global_agents(f):
         empty = subprocess.run([str(f.binary), *extra, "catalog"], env=empty_env, cwd=f.root,
                                capture_output=True, timeout=5)
         assert empty.returncode == 2 and not empty.stdout
-    selections = [(f.env, f.root, []), (scoped_env, project_dir, []),
-                  (dict(f.env, MCPCLI_CONFIG="missing.json"), project_dir, ["--config", str(f.config)])]
-    if LINUX:
-        raw_cfg = f.root / os.fsdecode(b"config-\xff.json")
-        raw_cfg.write_bytes(f.config.read_bytes())
-        selections.append((dict(f.env, MCPCLI_CONFIG=str(raw_cfg)), project_dir, []))
-    for env, cwd, extra in selections:
+
+    def check_catalog(env, cwd, extra=()):
         proc = subprocess.run([str(f.binary), "--json", "catalog", *extra], env=env, cwd=cwd,
                               text=True, encoding="utf-8", capture_output=True, timeout=5)
         assert proc.returncode == 0, proc.stderr
@@ -390,6 +385,16 @@ def global_agents(f):
         assert catalog["agents"]["preview"] == expected_preview
         assert catalog["agents"]["truncated"] is False
         assert "PROJECT_SCOPED_SENTINEL" not in proc.stdout
+
+    check_catalog(f.env, f.root)
+    check_catalog(scoped_env, project_dir)
+    check_catalog(dict(f.env, MCPCLI_CONFIG="missing.json"), project_dir, ["--config", str(f.config)])
+    if LINUX:
+        # Keep the non-UTF-8 name out of the CI artifact ZIP even if an assertion fails.
+        with tempfile.TemporaryDirectory(dir=f.root) as tmp:
+            raw_cfg = Path(tmp) / os.fsdecode(b"config-\xff.json")
+            raw_cfg.write_text(json.dumps({"version": 1, "agents": str(agents_file.resolve())}), encoding="utf-8")
+            check_catalog(dict(f.env, MCPCLI_CONFIG=str(raw_cfg)), project_dir)
 
     text_catalog = f.invoke("catalog").stdout
     cat_lines = text_catalog.splitlines()
