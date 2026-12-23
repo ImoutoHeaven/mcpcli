@@ -845,9 +845,9 @@ pub async fn run_with_options(
     drop(reload_wait);
     state.cleanup_errors = cleanup_errors;
     paths.remove_socket()?;
-    state.clean_stop = state.cleanup_errors.is_empty();
+    state.clean_stop = state.cleanup_errors.is_empty() && accept_error.is_none();
     state.store(&paths)?;
-    if !state.clean_stop {
+    if !state.cleanup_errors.is_empty() {
         anyhow::bail!("daemon cleanup failed: {}", state.cleanup_errors.join("; "));
     }
     if let Some(error) = accept_error {
