@@ -345,11 +345,15 @@ fn open_beneath(root: &Path, relative: &Path, directory: bool) -> Result<File> {
 }
 
 pub fn validate_clean_skill_rel_path(rel_path: &str) -> Result<()> {
-    ensure!(!rel_path.is_empty(), "remote skill path must not be empty");
     ensure!(
         rel_path.len() <= MAX_REMOTE_SKILL_REL_PATH_BYTES,
         "remote skill path exceeds {MAX_REMOTE_SKILL_REL_PATH_BYTES} bytes"
     );
+    validate_skill_path_segments(rel_path)
+}
+
+fn validate_skill_path_segments(rel_path: &str) -> Result<()> {
+    ensure!(!rel_path.is_empty(), "remote skill path must not be empty");
     ensure!(
         !rel_path
             .bytes()
@@ -403,7 +407,7 @@ pub fn validate_manifest_entry_uri<'a>(skill_uri: &str, entry_uri: &'a str) -> R
         .strip_prefix(root)
         .and_then(|rest| rest.strip_prefix('/'))
         .context("manifest entry URI escapes skill root")?;
-    validate_clean_skill_rel_path(rel_path)?;
+    validate_skill_path_segments(rel_path)?;
     Ok(rel_path)
 }
 
@@ -835,6 +839,12 @@ mod tests {
         assert!(validate_clean_skill_rel_path(&max_bytes).is_ok());
         let too_long = "a".repeat(MAX_REMOTE_SKILL_REL_PATH_BYTES + 1);
         assert!(validate_clean_skill_rel_path(&too_long).is_err());
+        assert!(resolve_skill_relative_uri(skill_uri, &too_long).is_err());
+        let entry = format!("skill://demo-skill/{too_long}");
+        assert_eq!(
+            validate_manifest_entry_uri(skill_uri, &entry).unwrap(),
+            too_long
+        );
 
         for bad in [
             "",
