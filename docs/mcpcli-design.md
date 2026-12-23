@@ -125,9 +125,9 @@ that upstream state.
 
 | Command | Work performed | Opens MCP connection |
 | --- | --- | --- |
-| `catalog` | Global `AGENTS.md` (if configured), server descriptions, and skill metadata | No |
+| `catalog` | Bounded single-line `AGENTS.md` preview (with stateless text guidance to run `mcpcli agents`, if configured), server descriptions, and skill metadata | No |
 | `agents` | Full configured global `AGENTS.md` file | No |
-| `search QUERY` | Offline case-insensitive substring match across `AGENTS.md`, servers, and skills | No |
+| `search QUERY` | Offline case-insensitive substring match across configured servers and local skills | No |
 | `config validate` | Offline validation of `mcpcli.json`, `AGENTS.md`, and configured skill roots | No |
 | `auth login [--grant authorization-code\|client-credentials] [--client-id ID] [--client-secret-stdin] [--client-metadata-url URL] [--token-endpoint URL] [--callback-port PORT] [--callback-path PATH] [--client-name NAME] SERVER` | OAuth 2.1 PKCE (`S256`), CIMD, or M2M `client_credentials` login and token storage for an HTTP server | No |
 | `auth status [SERVER]` | Stored OAuth credential state, `grantType`, scopes, and expiry without exposing raw tokens | No |
@@ -1329,20 +1329,44 @@ emit `{"error":{"code":...,"kind":...,"message":...}}` on `stderr` (with
 single-line `hint:` for `unknown_server`
 (`hint: run 'mcpcli catalog' to list configured servers`), `unknown_tool`,
 `schema_mismatch`, and `call`-scoped `mcp_protocol` `-32602` errors; all
-interpolated fields pass through `discovery::write_single_line`. Top-level `--help` (including
-`mcpcli --json --help`) appends the configured global `AGENTS.md` when valid.
-Check `outcome_unknown` alongside the exit status before retrying a failed
-command.
+interpolated fields pass through `discovery::write_single_line`. Check
+`outcome_unknown` alongside the exit status before retrying a failed command.
 
 ## 10. Global AGENTS.md and Agent Skills
 
-When `agents` is configured, `catalog`, `agents`, matching `search` queries,
-and top-level `--help` return the full UTF-8 contents of that file without
-requiring YAML frontmatter. `mcpcli` never walks working directories or parent
-repositories for project-scoped `AGENTS.md` files. Reads pin and canonicalize
-the parent directory and open the leaf file without following symlinks, reparse
-points, special files, or Windows alternate data streams, while reflecting
-normal file edits on the next invocation.
+Offline commands apply progressive disclosure to configured global `AGENTS.md`
+files without requiring YAML frontmatter:
+
+- `mcpcli --help` / `-h` (and subcommand help) prints Clap CLI usage only,
+  without loading configuration or reading `AGENTS.md`.
+- `mcpcli agents` returns the full UTF-8 contents of the configured `AGENTS.md`
+  file offline (terminal-escaped via `write_safe_text` in text mode or raw UTF-8
+  `{"agents":{"path":...,"content":...}}` under `--json`, and empty stdout or
+  `{"agents":null}` when unconfigured).
+- `mcpcli catalog` loads and validates `agents` before skill discovery
+  and emits a bounded single-line summary:
+  leading UTF-8 BOM is stripped for preview extraction, Unicode whitespace is
+  folded to single ASCII spaces, and content is capped at 240 Unicode scalar
+  values (`MAX_BRIEF_CHARS`, appending `…` when truncated). In text mode, a
+  non-empty preview emits the 3-column TSV entry
+  `agents <safe_path>\t<preview>\trun 'mcpcli agents' to read full global AGENTS.md if you have not read it yet`
+  (an empty preview emits `agents <safe_path>` without the hint),
+  passing `<safe_path>` through `safe_path_slot` and final output through
+  `write_safe_text`. Under `--json`, `catalog` emits
+  `{"agents":{"path":...,"preview":...,"truncated":...}|null,"servers":...,"skills":...,"warnings":...}`
+  with raw UTF-8 `preview`.
+- `mcpcli search <query>` matches only configured servers (`name`,
+  `description`) and local skills (`name`, `description`) offline without
+  reading `AGENTS.md`, emitting `{"servers":...,"skills":...,"warnings":...}`
+  under `--json`.
+- `mcpcli config validate` validates the configured `AGENTS.md` file offline
+  without printing its contents.
+
+`mcpcli` never walks working directories or parent repositories for
+project-scoped `AGENTS.md` files. Reads pin and canonicalize the parent
+directory and open the leaf file without following symlinks, reparse points,
+special files, or Windows alternate data streams, while reflecting normal file
+edits on the next invocation.
 
 Each `skills` root mounts either a single skill directory containing `SKILL.md`
 or a parent directory whose immediate subdirectories contain `SKILL.md`. YAML
@@ -1397,6 +1421,7 @@ refresh when a `skills/list` entry goes stale, and save binary resources via
 | Tool catalog / resource listing catalog | 256 pages, 10,000 items, 16 MiB (8 KiB max resource URI) |
 | Remote skills catalog / resource | 64 pages, 1,024 skills, 16 MiB catalog / 16 MiB resource |
 | Global `AGENTS.md` | 1 MiB |
+| `catalog` `AGENTS.md` preview | 240 Unicode scalar values |
 | Local skill manifest / resource | 1 MiB |
 | YAML frontmatter | 64 KiB, with node, depth, and alias budgets |
 | Local skills / scanned entries | 1,024 / 4,096 |

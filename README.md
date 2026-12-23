@@ -188,11 +188,16 @@ cache (printing `Saved <kind> [<mime>] (<bytes> B): <path>` in text mode, or `{r
 under `--json`). Pass `--inline-media` to keep Base64 payloads inline; default text emits
 `[inline <type> <mime> (<N> base64 chars); pass --json for raw payload]` instead of raw Base64.
 
-### Tool search and catalog cache
+### Offline discovery, tool search, and catalog cache
 
-`mcpcli search <QUERY>` stays strictly offline and matches `AGENTS.md`, configured server
-descriptions, and local skills. To search live tool names and descriptions across enabled servers,
-use `mcpcli grep <PATTERN> [--server <SERVER>]... [--connected-only] [--case-sensitive] [--limit <N>] [--refresh]`.
+`mcpcli --help` prints CLI usage without reading configuration or `AGENTS.md`. `mcpcli catalog`
+runs offline to list configured server descriptions, local skill metadata, and, when `agents` is
+configured, a single-line `AGENTS.md` preview with text guidance to run `mcpcli agents` (under
+`--json`, `agents` is `{path, preview, truncated}` with a raw UTF-8 `preview`, or `null`).
+`mcpcli agents` prints the full configured `AGENTS.md` document offline, and
+`mcpcli search <QUERY>` searches only configured server descriptions and local skills offline. To
+search live tool names and descriptions across enabled servers, use
+`mcpcli grep <PATTERN> [--server <SERVER>]... [--connected-only] [--case-sensitive] [--limit <N>] [--refresh]`.
 `grep` supports `--oneshot` (mutually exclusive with `--connected-only`) and returns exit codes by
 priority: `2` for invalid arguments or unknown/disabled servers, `0` when at least one server
 completes (or all targets are skipped under `--connected-only` with no errors), `5` when zero

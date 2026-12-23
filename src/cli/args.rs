@@ -139,28 +139,6 @@ pub(crate) fn validate_call_max_timeout(
     Ok(Some(Duration::from_secs(max_secs)))
 }
 
-#[derive(Parser)]
-#[command(
-    ignore_errors = true,
-    disable_help_flag = true,
-    disable_version_flag = true,
-    disable_help_subcommand = true
-)]
-pub(crate) struct TopLevelHelpProbe {
-    #[arg(short, long, env = "MCPCLI_CONFIG", default_value = "mcpcli.json")]
-    pub(crate) config: PathBuf,
-    #[arg(long = "session")]
-    _session: Option<std::ffi::OsString>,
-    #[arg(long = "timeout")]
-    _timeout: Option<std::ffi::OsString>,
-    #[arg(long = "oneshot", action = clap::ArgAction::Count)]
-    _oneshot: u8,
-    #[arg(long = "json", action = clap::ArgAction::Count)]
-    _json: u8,
-    #[arg(short = 'h', long = "help", action = clap::ArgAction::Count)]
-    pub(crate) help: u8,
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct DiagnosticContext {
     pub(crate) server: Option<String>,
@@ -263,11 +241,11 @@ impl Command {
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
-    /// Read global AGENTS.md, configured server descriptions, and skill metadata without starting servers.
+    /// Preview global AGENTS.md (when configured) and list configured server descriptions and skill metadata without starting servers.
     Catalog,
     /// Read the configured global AGENTS.md document without starting servers.
     Agents,
-    /// Search global AGENTS.md and configured server and skill metadata, offline.
+    /// Search configured server and skill metadata offline.
     Search { query: String },
     /// Search live tool names and descriptions across configured MCP servers.
     Grep {

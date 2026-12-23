@@ -227,16 +227,6 @@ impl RemoteOutput {
     }
 }
 
-pub(crate) fn brief(value: &str) -> String {
-    let line = value.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = line.chars();
-    let mut result: String = chars.by_ref().take(240).collect();
-    if chars.next().is_some() {
-        result.push('…');
-    }
-    result
-}
-
 pub(crate) fn validate_server_result(value: &Value) -> Result<&Map<String, Value>> {
     let root = value.as_object().context("invalid server information")?;
     root.get("result")

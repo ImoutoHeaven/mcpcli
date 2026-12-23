@@ -17,7 +17,7 @@ pub const BUILTIN_SKILL_MD: &str = concat!(
     "# mcpcli\n\n",
     "Default output is compact, terminal-safe text on stdout (except `events stream`, which emits NDJSON). Pass `--json` for strict JSON output and JSON stderr diagnostics.\n\n",
     "## Discovery\n\n",
-    "1. Run `mcpcli catalog` to read the configured global `AGENTS.md`, local skills, and server list without starting or connecting to any server. Use `mcpcli search <query>` to filter that offline catalog.\n",
+    "1. Run `mcpcli catalog` to preview the configured global `AGENTS.md` and list configured server descriptions and local skill metadata without starting servers; run `mcpcli agents` to read the full global `AGENTS.md` offline if not yet read, or `mcpcli search <query>` to filter configured servers and local skills offline.\n",
     "2. Run `mcpcli grep <pattern>` to search live tool names and descriptions across enabled servers.\n",
     "3. Run `mcpcli tools <server>` to list tool names and descriptions (text mode omits JSON schemas; use `mcpcli tools <server> --summary` for one-line descriptions and schema-free `--json`, or `--filter <substring>` to narrow results).\n",
     "4. Run `mcpcli inspect <server> <tool>` to read the full input and output schema before calling a tool.\n\n",
@@ -1414,6 +1414,7 @@ mod tests {
         assert!(BUILTIN_SKILL_MD.contains(BUILTIN_SKILL_VERSION));
         for needle in [
             "catalog",
+            "mcpcli agents",
             "mcpcli search",
             "mcpcli grep <pattern>",
             "--connected-only",

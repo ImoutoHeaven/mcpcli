@@ -32,7 +32,7 @@ pub(crate) async fn run(
     }
     let loaded = load(cli)?;
     match &cli.command {
-        Command::Catalog => offline::catalog(&loaded, None),
+        Command::Catalog => offline::catalog(&loaded),
         Command::Agents => offline::run_agents(&loaded),
         Command::Search { query } => offline::run_search(&loaded, query),
         Command::Config {

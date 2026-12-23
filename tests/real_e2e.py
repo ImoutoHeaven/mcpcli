@@ -313,16 +313,24 @@ class Acceptance:
 
     def check_discovery_and_skills(self):
         catalog = self.command("catalog")
-        require("# Global Agent Guidance" in (catalog.get("agents") or {}).get("content", ""),
-                "catalog omits full global AGENTS.md content")
+        catalog_agents = catalog.get("agents")
+        require(isinstance(catalog_agents, dict)
+                and set(catalog_agents.keys()) == {"path", "preview", "truncated"}
+                and "content" not in catalog_agents,
+                "catalog agents metadata must expose only path, preview, and truncated")
+        require("# Global Agent Guidance" in catalog_agents["preview"],
+                "catalog omits global AGENTS.md preview")
         agents_doc = self.command("agents")
-        require(agents_doc["agents"] == catalog["agents"],
-                "agents command disagrees with catalog global AGENTS.md")
+        agents_entry = agents_doc.get("agents") or {}
+        require(agents_entry.get("path") == catalog_agents["path"]
+                and agents_entry.get("content") == (self.root / "AGENTS.md").read_text(),
+                "agents command failed to return full global AGENTS.md")
         require({entry["name"] for entry in catalog["servers"]} ==
                 {"fastexec", "browser", "browser-http"}, "catalog omits configured servers")
         require([entry["name"] for entry in catalog["skills"]] == ["check-browser"],
                 "catalog omits skill metadata")
         search = self.command("search", "browser")
+        require("agents" not in search, "search unexpectedly included agents")
         require(len(search["servers"]) == 2 and len(search["skills"]) == 1,
                 "offline capability search failed")
         require(not self.command("daemon", "status")["running"],

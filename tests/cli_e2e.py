@@ -349,6 +349,7 @@ def session_and_restart(f):
 def global_agents(f):
     assert f.value("agents") == {"agents": None}
     assert f.invoke("agents").stdout == ""
+    assert f.value("catalog")["agents"] is None
     help_plain = subprocess.run([str(f.binary), "--config", str(f.config), "--help"],
                                 env=f.env, text=True, encoding="utf-8", capture_output=True, timeout=3)
     assert help_plain.returncode == 0 and "Global AGENTS.md" not in help_plain.stdout
@@ -360,7 +361,9 @@ def global_agents(f):
     agents_dir = f.root / "ancestor-path-only-token" / "global-docs"
     agents_dir.mkdir(parents=True)
     agents_file = agents_dir / "AGENTS.md"
-    raw_content = "# Global MCP Guide\r\nAlways inspect tool schemas before calling.\r\nSpoof\rGuard\r"
+    raw_content = "# Global MCP Guide\r\nAlways inspect tool schemas before calling.\r\nSpoof\rGuard\r\x1b[31m\u202e"
+    expected_preview = "# Global MCP Guide Always inspect tool schemas before calling. Spoof Guard \x1b[31m\u202e"
+    expected_safe_preview = "# Global MCP Guide Always inspect tool schemas before calling. Spoof Guard \\u{1b}[31m\\u{202e}"
     agents_file.write_bytes(raw_content.encode("utf-8"))
     f.settings["agents"] = "./ancestor-path-only-token/global-docs/AGENTS.md"
     f.save_config()
@@ -371,47 +374,59 @@ def global_agents(f):
                               text=True, encoding="utf-8", capture_output=True, timeout=5)
         assert proc.returncode == 0, proc.stderr
         catalog = json.loads(proc.stdout)
+        assert set(catalog["agents"].keys()) == {"path", "preview", "truncated"}
         assert Path(catalog["agents"]["path"]).samefile(agents_file)
-        assert catalog["agents"]["content"] == raw_content
+        assert catalog["agents"]["preview"] == expected_preview
+        assert catalog["agents"]["truncated"] is False
         assert "PROJECT_SCOPED_SENTINEL" not in proc.stdout
 
     text_catalog = f.invoke("catalog").stdout
-    assert "agents " in text_catalog
-    assert "# Global MCP Guide\nAlways inspect tool schemas before calling.\nSpoof\\rGuard\\r" in text_catalog
-    assert "server state\t" in text_catalog and "skill ops\t" in text_catalog
+    cat_lines = text_catalog.splitlines()
+    assert len(cat_lines) == 3
+    col0, col1, col2 = cat_lines[0].split("\t")
+    assert col0.startswith("agents ") and Path(col0[len("agents "):]).samefile(agents_file)
+    assert col1 == expected_safe_preview
+    assert col2 == "run 'mcpcli agents' to read full global AGENTS.md if you have not read it yet"
+    assert "\x1b" not in text_catalog and "\u202e" not in text_catalog
+    assert cat_lines[1].startswith("server state\t") and cat_lines[2].startswith("skill ops\t")
 
     direct = f.value("agents")
     assert Path(direct["agents"]["path"]).samefile(agents_file)
     assert direct["agents"]["content"] == raw_content
     assert f.invoke("agents").stdout == (
-        "# Global MCP Guide\nAlways inspect tool schemas before calling.\nSpoof\\rGuard\\r\n"
+        "# Global MCP Guide\nAlways inspect tool schemas before calling.\nSpoof\\rGuard\\r\\u{1b}[31m\\u{202e}\n"
     )
 
-    matched = f.value("search", "inspect tool schemas")
-    assert matched["agents"]["content"] == raw_content
-    assert matched["servers"] == [] and matched["skills"] == []
-    by_filename = f.value("search", "agents.md")
-    assert by_filename["agents"]["content"] == raw_content
-    for absent in ("absent-capability", "ancestor-path-only-token"):
+    for absent in ("inspect tool schemas", "agents.md", "absent-capability", "ancestor-path-only-token"):
         unmatched = f.value("search", absent)
-        assert unmatched["agents"] is None and unmatched["servers"] == [] and unmatched["skills"] == []
+        assert set(unmatched.keys()) == {"servers", "skills", "warnings"}
+        assert unmatched["servers"] == [] and unmatched["skills"] == []
         assert f.invoke("search", absent).stdout == ""
+    matched_server = f.value("search", "Stateful")
+    assert set(matched_server.keys()) == {"servers", "skills", "warnings"}
+    assert [s["name"] for s in matched_server["servers"]] == ["state"]
+    matched_skill = f.value("search", "ops")
+    assert set(matched_skill.keys()) == {"servers", "skills", "warnings"}
+    assert [s["name"] for s in matched_skill["skills"]] == ["ops"]
 
-    for help_args in (["-h"], ["--help", "--timeout", "not-a-number", "--json", "--json"],
+    for help_args in (["-h"], ["--help"], ["--help", "--timeout", "not-a-number", "--json", "--json"],
                       ["--help", "catalog"], ["--help", "--version"], ["-hV"],
                       ["--help", "--unknown"]):
         help_with_agents = subprocess.run([str(f.binary), *help_args], env=scoped_env, cwd=project_dir,
                                           text=True, encoding="utf-8", capture_output=True, timeout=3)
         assert help_with_agents.returncode == 0
-        assert "Global AGENTS.md (" in help_with_agents.stdout
-        assert "Always inspect tool schemas before calling." in help_with_agents.stdout
-        assert "Spoof\\rGuard\\r" in help_with_agents.stdout
+        assert "Global AGENTS.md" not in help_with_agents.stdout
+        assert "# Global MCP Guide" not in help_with_agents.stdout
+        assert "Always inspect tool schemas before calling." not in help_with_agents.stdout
+        assert "Spoof" not in help_with_agents.stdout
         assert "PROJECT_SCOPED_SENTINEL" not in help_with_agents.stdout
 
     for other_args in (["call", "--help"], ["catalog", "--help"], ["--version", "--help"], ["-Vh"]):
         other_output = subprocess.run([str(f.binary), "--config", str(f.config), *other_args],
                                       env=f.env, text=True, encoding="utf-8", capture_output=True, timeout=3)
-        assert other_output.returncode == 0 and "Global AGENTS.md (" not in other_output.stdout
+        assert other_output.returncode == 0
+        assert "Global AGENTS.md" not in other_output.stdout
+        assert "Always inspect tool schemas before calling." not in other_output.stdout
 
     nested_cfg_dir = f.root / "nested-config"
     nested_cfg_dir.mkdir()
@@ -429,20 +444,84 @@ def global_agents(f):
                                 env=f.env, text=True, encoding="utf-8", capture_output=True, timeout=5)
     assert nested_cat.returncode == 0, nested_cat.stderr
     nested_payload = json.loads(nested_cat.stdout)
-    assert nested_payload["agents"]["content"] == raw_content
+    assert set(nested_payload["agents"].keys()) == {"path", "preview", "truncated"}
+    assert Path(nested_payload["agents"]["path"]).samefile(agents_file)
+    assert nested_payload["agents"]["preview"] == expected_preview
+    assert nested_payload["agents"]["truncated"] is False
     assert [s["name"] for s in nested_payload["skills"]] == ["ops"]
 
     if not WINDOWS:
-        ctrl_dir = f.root / "dir\rspoof"
-        ctrl_dir.mkdir()
-        ctrl_agents = ctrl_dir / "AGENTS.md"
-        ctrl_agents.write_bytes(b"# Safe Path Help\n")
-        ctrl_cfg = f.root / "ctrl-mcpcli.json"
-        ctrl_cfg.write_text(json.dumps({"version": 1, "agents": str(ctrl_agents)}), encoding="utf-8")
-        ctrl_help = subprocess.run([str(f.binary), "--config", str(ctrl_cfg), "--help"],
-                                   env=f.env, text=True, encoding="utf-8", capture_output=True, timeout=3)
-        assert ctrl_help.returncode == 0
-        assert "\r" not in ctrl_help.stdout and "dir\\rspoof" in ctrl_help.stdout
+        for idx, (dir_name, expected_escaped) in enumerate([
+            ("dir\rspoof", "dir\\rspoof"),
+            ("dir\nspoof", "dir\\nspoof"),
+            ("dir\tspoof", "dir\\tspoof"),
+            ("dir\r\nspoof", "dir\\r\\nspoof"),
+        ]):
+            ctrl_dir = f.root / f"ctrl-{idx}" / dir_name
+            ctrl_dir.mkdir(parents=True)
+            ctrl_agents = ctrl_dir / "AGENTS.md"
+            ctrl_agents.write_bytes(b"# Safe Path Help\n")
+            ctrl_cfg = f.root / f"ctrl-{idx}-mcpcli.json"
+            ctrl_cfg.write_text(json.dumps({"version": 1, "agents": str(ctrl_agents)}), encoding="utf-8")
+            ctrl_cat = subprocess.run([str(f.binary), "--config", str(ctrl_cfg), "catalog"],
+                                      env=f.env, capture_output=True, timeout=3)
+            assert ctrl_cat.returncode == 0, ctrl_cat.stderr.decode("utf-8", "replace")
+            ctrl_out = ctrl_cat.stdout.decode("utf-8")
+            assert ctrl_out.endswith("\n")
+            cat_lines = ctrl_out[:-1].split("\n")
+            assert len(cat_lines) == 1
+            col1, preview_col, hint_col = cat_lines[0].split("\t")
+            assert "\r" not in col1 and "\n" not in col1 and "\t" not in col1
+            assert expected_escaped in col1
+            assert preview_col == "# Safe Path Help"
+            assert hint_col == "run 'mcpcli agents' to read full global AGENTS.md if you have not read it yet"
+
+            ctrl_help = subprocess.run([str(f.binary), "--config", str(ctrl_cfg), "--help"],
+                                       env=f.env, capture_output=True, timeout=3)
+            assert ctrl_help.returncode == 0
+            ctrl_help_out = ctrl_help.stdout.decode("utf-8")
+            assert "Safe Path Help" not in ctrl_help_out
+            assert "Global AGENTS.md" not in ctrl_help_out
+            assert expected_escaped not in ctrl_help_out
+            assert dir_name not in ctrl_help_out
+            assert "\r" not in ctrl_help_out
+
+    agents_file.write_bytes(b"")
+    empty_cat = f.value("catalog")
+    assert set(empty_cat["agents"].keys()) == {"path", "preview", "truncated"}
+    assert empty_cat["agents"]["preview"] == "" and empty_cat["agents"]["truncated"] is False
+    empty_lines = f.invoke("catalog").stdout.splitlines()
+    assert empty_lines[0].startswith("agents ") and "\t" not in empty_lines[0]
+    assert Path(empty_lines[0][len("agents "):]).samefile(agents_file)
+    assert f.invoke("agents").stdout == ""
+
+    agents_file.write_bytes("\ufeff".encode("utf-8"))
+    bom_only_cat = f.value("catalog")
+    assert set(bom_only_cat["agents"].keys()) == {"path", "preview", "truncated"}
+    assert bom_only_cat["agents"]["preview"] == "" and bom_only_cat["agents"]["truncated"] is False
+    bom_only_lines = f.invoke("catalog").stdout.splitlines()
+    assert bom_only_lines[0].startswith("agents ") and "\t" not in bom_only_lines[0]
+
+    bom_content = "\ufeff  # BOM Guide\r\nUse\ttools carefully.  "
+    agents_file.write_bytes(bom_content.encode("utf-8"))
+    bom_cat = f.value("catalog")
+    assert set(bom_cat["agents"].keys()) == {"path", "preview", "truncated"}
+    assert bom_cat["agents"]["preview"] == "# BOM Guide Use tools carefully."
+    assert bom_cat["agents"]["truncated"] is False
+    assert f.value("agents")["agents"]["content"] == bom_content
+
+    long_content = " ".join(f"rule{i:03d}" for i in range(60))
+    agents_file.write_bytes(long_content.encode("utf-8"))
+    long_cat = f.value("catalog")
+    assert set(long_cat["agents"].keys()) == {"path", "preview", "truncated"}
+    assert long_cat["agents"]["truncated"] is True
+    assert long_cat["agents"]["preview"].endswith("…")
+    assert len(long_cat["agents"]["preview"]) == 241
+    long_lines = f.invoke("catalog").stdout.splitlines()
+    assert long_lines[0].split("\t")[1] == long_cat["agents"]["preview"]
+    assert long_lines[0].split("\t")[2] == (
+        "run 'mcpcli agents' to read full global AGENTS.md if you have not read it yet"
+    )
 
     agents_file.write_bytes(b"# Updated Global Guide\nSecond version.\n")
     assert f.value("agents")["agents"]["content"] == "# Updated Global Guide\nSecond version.\n"
@@ -453,14 +532,21 @@ def global_agents(f):
     f.save_config()
     assert f.fail("agents")["kind"] == "agents"
     assert f.fail("catalog")["kind"] == "agents"
+    linked_search = f.value("search", "ops")
+    assert set(linked_search.keys()) == {"servers", "skills", "warnings"}
+    assert [s["name"] for s in linked_search["skills"]] == ["ops"]
 
     f.settings["agents"] = "missing-agents.md"
     f.save_config()
     assert f.fail("agents")["kind"] == "agents"
     assert f.fail("catalog")["kind"] == "agents"
+    missing_search = f.value("search", "ops")
+    assert set(missing_search.keys()) == {"servers", "skills", "warnings"}
+    assert [s["name"] for s in missing_search["skills"]] == ["ops"]
     broken_help = subprocess.run([str(f.binary), "--config", str(f.config), "--help"],
                                  env=f.env, text=True, encoding="utf-8", capture_output=True, timeout=3)
     assert broken_help.returncode == 0
+    assert "Global AGENTS.md" not in broken_help.stdout
     assert not f.runtime.exists() and not f.log.exists()
 
 
@@ -1057,8 +1143,11 @@ def unprivileged_execute_only_ancestors(f):
                 user=65534, group=65534,
             )
             assert res.returncode == 0, f"{cmd} failed under 0711 ancestor: {res.stderr}"
-            if cmd == ["--help"]:
+            if cmd in (["catalog"], ["agents"]):
                 assert "# Global Traverse" in res.stdout
+            elif cmd == ["--help"]:
+                assert "Global AGENTS.md" not in res.stdout
+                assert "# Global Traverse" not in res.stdout
     finally:
         shutil.rmtree(outer, ignore_errors=True)
 

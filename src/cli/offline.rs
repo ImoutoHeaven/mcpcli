@@ -1,5 +1,5 @@
 use super::args::{SkillCommand, usage};
-use super::output::{Output, RenderKind, brief};
+use super::output::{Output, RenderKind};
 use anyhow::Result;
 use mcpcli::{
     agents,
@@ -8,7 +8,9 @@ use mcpcli::{
     skills,
 };
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+pub(super) const MAX_BRIEF_CHARS: usize = 240;
 
 pub(super) fn builtin_skill() -> Output {
     Output::with_text(
@@ -21,9 +23,68 @@ pub(super) fn builtin_skill() -> Output {
     )
 }
 
-fn build_catalog(loaded: &LoadedConfig, query: Option<&str>) -> Result<(Value, String)> {
-    let agents_doc = agents::load(loaded.config.agents.as_deref())
-        .map_err(|error| usage("agents", format!("{error:#}")))?;
+// shortcut: whitespace normalization plus a 240-character cap rather than Markdown/multilingual sentence segmentation; revisit only if global AGENTS.md adopts an explicit metadata header.
+pub(super) fn brief_preview(value: &str, max_chars: usize) -> (String, bool) {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut pending_space = false;
+
+    for ch in value.chars() {
+        if ch.is_whitespace() {
+            pending_space = count > 0;
+            continue;
+        }
+        if max_chars == 0 {
+            return ("…".to_owned(), true);
+        }
+        if pending_space {
+            if count == max_chars {
+                out.push('…');
+                return (out, true);
+            }
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count == max_chars {
+            out.push('…');
+            return (out, true);
+        }
+        out.push(ch);
+        count += 1;
+    }
+
+    (out, false)
+}
+
+pub(super) fn brief(value: &str) -> String {
+    brief_preview(value, MAX_BRIEF_CHARS).0
+}
+
+pub(super) fn safe_path_slot(path: &Path) -> String {
+    let raw = path.display().to_string();
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if discovery::is_terminal_hazard(ch) || matches!(ch, '\u{2028}' | '\u{2029}') {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+struct OfflineInventory {
+    servers: Vec<Value>,
+    skills: Vec<skills::Skill>,
+    warnings: Vec<String>,
+    lines: Vec<String>,
+}
+
+fn collect_servers_and_skills(
+    loaded: &LoadedConfig,
+    query: Option<&str>,
+) -> Result<OfflineInventory> {
     let skill_catalog = skills::discover(&loaded.config.skills)
         .map_err(|error| usage("skills", format!("{error:#}")))?;
     for warning in &skill_catalog.warnings {
@@ -35,47 +96,32 @@ fn build_catalog(loaded: &LoadedConfig, query: Option<&str>) -> Result<(Value, S
             .as_ref()
             .is_none_or(|q| format!("{name} {description}").to_lowercase().contains(q))
     };
-    let selected_agents = agents_doc.filter(|doc| {
-        query.as_ref().is_none_or(|q| {
-            let file_name = doc
-                .path
-                .file_name()
-                .map(|name| name.to_string_lossy())
-                .unwrap_or_default();
-            format!("{file_name} {}", doc.content)
-                .to_lowercase()
-                .contains(q)
-        })
-    });
-    let servers: Vec<_> = loaded
-        .config
-        .servers
-        .iter()
-        .filter(|(name, server)| matches(name, server.description().unwrap_or("")))
-        .map(|(name, server)| {
-            json!({
-                "name": name,
-                "transport": server.transport(),
-                "enabled": server.enabled(),
-                "description": server.description().unwrap_or("")
-            })
-        })
-        .collect();
+    let mut servers = Vec::new();
+    let mut lines = Vec::new();
+    for (name, server) in &loaded.config.servers {
+        let description = server.description().unwrap_or("");
+        if !matches(name, description) {
+            continue;
+        }
+        let enabled = server.enabled();
+        let desc = brief(description);
+        if enabled {
+            lines.push(format!("server {name}\t{desc}"));
+        } else {
+            lines.push(format!("server {name} [disabled]\t{desc}"));
+        }
+        servers.push(json!({
+            "name": name,
+            "transport": server.transport(),
+            "enabled": enabled,
+            "description": description
+        }));
+    }
     let selected_skills: Vec<_> = skill_catalog
         .skills
         .into_iter()
         .filter(|s| matches(&s.name, &s.description))
         .collect();
-    let mut lines = Vec::new();
-    for server in &servers {
-        let name = server["name"].as_str().unwrap();
-        let desc = brief(server["description"].as_str().unwrap());
-        if server["enabled"].as_bool() == Some(false) {
-            lines.push(format!("server {name} [disabled]\t{desc}"));
-        } else {
-            lines.push(format!("server {name}\t{desc}"));
-        }
-    }
     for skill in &selected_skills {
         lines.push(format!(
             "skill {}\t{}",
@@ -83,34 +129,49 @@ fn build_catalog(loaded: &LoadedConfig, query: Option<&str>) -> Result<(Value, S
             brief(&skill.description)
         ));
     }
-    let mut sections = Vec::new();
-    if let Some(doc) = &selected_agents {
-        let path = safe_text(&doc.path.display().to_string());
-        let rendered = safe_text(&doc.content);
-        let body = rendered.trim_end_matches('\n');
-        if body.is_empty() {
-            sections.push(format!("agents {path}"));
-        } else {
-            sections.push(format!("agents {path}\n\n{body}"));
-        }
-    }
-    if !lines.is_empty() {
-        sections.push(lines.join("\n"));
-    }
-    Ok((
-        json!({
-            "agents": selected_agents,
-            "servers": servers,
-            "skills": selected_skills,
-            "warnings": skill_catalog.warnings,
-        }),
-        sections.join("\n\n"),
-    ))
+    Ok(OfflineInventory {
+        servers,
+        skills: selected_skills,
+        warnings: skill_catalog.warnings,
+        lines,
+    })
 }
 
-pub(super) fn catalog(loaded: &LoadedConfig, query: Option<&str>) -> Result<Output> {
-    let (value, text) = build_catalog(loaded, query)?;
-    Ok(Output::with_text(value, text))
+pub(super) fn catalog(loaded: &LoadedConfig) -> Result<Output> {
+    let agents_doc = agents::load(loaded.config.agents.as_deref())
+        .map_err(|error| usage("agents", format!("{error:#}")))?;
+    let inventory = collect_servers_and_skills(loaded, None)?;
+    let mut lines = Vec::with_capacity(inventory.lines.len() + usize::from(agents_doc.is_some()));
+    let agents_json = match agents_doc {
+        Some(doc) => {
+            let (preview, truncated) =
+                brief_preview(doc.content.trim_start_matches('\u{feff}'), MAX_BRIEF_CHARS);
+            let safe_path = safe_path_slot(&doc.path);
+            if preview.is_empty() {
+                lines.push(format!("agents {safe_path}"));
+            } else {
+                lines.push(format!(
+                    "agents {safe_path}\t{preview}\trun 'mcpcli agents' to read full global AGENTS.md if you have not read it yet"
+                ));
+            }
+            json!({
+                "path": doc.path,
+                "preview": preview,
+                "truncated": truncated,
+            })
+        }
+        None => Value::Null,
+    };
+    lines.extend(inventory.lines);
+    Ok(Output::with_text(
+        json!({
+            "agents": agents_json,
+            "servers": inventory.servers,
+            "skills": inventory.skills,
+            "warnings": inventory.warnings,
+        }),
+        lines.join("\n"),
+    ))
 }
 
 pub(super) fn run_agents(loaded: &LoadedConfig) -> Result<Output> {
@@ -127,12 +188,16 @@ pub(super) fn run_search(loaded: &LoadedConfig, query: &str) -> Result<Output> {
     if query.is_empty() || query.len() > 1024 {
         return Err(usage("query", "query must contain 1-1024 bytes"));
     }
-    let (value, text) = build_catalog(loaded, Some(query))?;
+    let inventory = collect_servers_and_skills(loaded, Some(query))?;
     Ok(Output::with_render(
-        value,
+        json!({
+            "servers": inventory.servers,
+            "skills": inventory.skills,
+            "warnings": inventory.warnings,
+        }),
         RenderKind::Search {
             query: query.to_owned(),
-            text,
+            text: inventory.lines.join("\n"),
         },
     ))
 }
@@ -216,7 +281,7 @@ pub(super) fn run_local_skills(loaded: &LoadedConfig, command: &SkillCommand) ->
     match command {
         SkillCommand::Show { .. } => {
             let content = skills::show(skill).map_err(|e| usage("skill_read", format!("{e:#}")))?;
-            let root = safe_text(&skill.root.display().to_string());
+            let root = safe_path_slot(&skill.root);
             let text = format!("Base directory: {root}\n\n{content}");
             Ok(Output::with_text(
                 json!({"name":name,"root":skill.root,"path":skill.path,"content":content}),
@@ -227,7 +292,7 @@ pub(super) fn run_local_skills(loaded: &LoadedConfig, command: &SkillCommand) ->
             let files = skills::files(skill).map_err(|e| usage("skill_files", format!("{e:#}")))?;
             let text = files
                 .iter()
-                .map(|path| safe_text(path))
+                .map(|path| safe_path_slot(Path::new(path)))
                 .collect::<Vec<_>>()
                 .join("\n");
             Ok(Output::with_text(

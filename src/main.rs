@@ -4,15 +4,13 @@ mod win7_ole32_thunk {
     include!("platform/win7_ole32_thunk.rs");
 }
 
-use crate::cli::args::{Cli, Command, DaemonCommand, EventsCommand, TopLevelHelpProbe};
+use crate::cli::args::{Cli, Command, DaemonCommand, EventsCommand};
 use crate::cli::events::run_events_stream;
 use crate::cli::input::retain_cli_input;
 use crate::cli::output::{Output, write_diagnostic};
 use crate::cli::run;
 use clap::Parser;
-use mcpcli::{
-    agents, budget::ByteBudget, config::LoadedConfig, discovery::safe_text, ipc::Failure,
-};
+use mcpcli::{budget::ByteBudget, ipc::Failure};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -290,34 +288,8 @@ fn main() -> std::process::ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => {
-            let is_help = error.kind() == clap::error::ErrorKind::DisplayHelp;
             if error.print().is_err() {
                 return std::process::ExitCode::FAILURE;
-            }
-            if is_help
-                && let Ok(probe) = TopLevelHelpProbe::try_parse()
-                && probe.help > 0
-                && let Ok(loaded) = LoadedConfig::load(&probe.config)
-                && let Ok(Some(doc)) = agents::load(loaded.config.agents.as_deref())
-            {
-                let path = safe_text(&doc.path.display().to_string());
-                let rendered = safe_text(&doc.content);
-                let body = rendered.trim_end_matches('\n');
-                let mut stdout = std::io::stdout().lock();
-                let written = if body.is_empty() {
-                    writeln!(stdout, "\nGlobal AGENTS.md ({path})")
-                } else {
-                    writeln!(stdout, "\nGlobal AGENTS.md ({path}):\n\n{body}")
-                };
-                if let Err(io_error) = written
-                    && io_error.kind() != std::io::ErrorKind::BrokenPipe
-                {
-                    eprintln!(
-                        "mcpcli: stdout failed: {}",
-                        safe_text(&io_error.to_string())
-                    );
-                    return std::process::ExitCode::FAILURE;
-                }
             }
             return std::process::ExitCode::from(error.exit_code() as u8);
         }
