@@ -1,6 +1,8 @@
 //! MCP Events (SEP-3415) capability checks, notification routing, and HTTP routing headers.
 use std::{
     collections::{HashMap, HashSet},
+    fmt,
+    hash::{Hash, Hasher},
     sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
@@ -25,6 +27,7 @@ use super::{
     types::{FailureKind, TransportTermination, failure},
 };
 use crate::budget::{ByteBudget, Leased, format_bytes};
+use crate::discovery::{diagnostic_preview, safe_text};
 
 pub const MAX_EVENT_NOTIFICATION_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_EVENT_PAGES: usize = 100;
@@ -536,6 +539,7 @@ pub(super) fn check_events_capability(info: Option<&ServerPeerInfo>) -> Result<(
         ));
     };
     if let Some(revision) = settings.get("revision") {
+        let revision = diagnostic_preview(|out| write!(out, "{revision}"));
         return Err(failure(
             FailureKind::Protocol,
             format!("MCP server advertises unsupported events extension revision: {revision}"),
@@ -732,6 +736,34 @@ fn subschema_has_off_chain_annotation(value: &Value, on_chain: bool) -> bool {
     }
 }
 
+// Compare complete header suffixes without allocating lowercase copies.
+#[derive(Eq)]
+struct HeaderSuffix<'a>(&'a str);
+
+impl PartialEq for HeaderSuffix<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(other.0)
+    }
+}
+
+impl Hash for HeaderSuffix<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.len().hash(state);
+        for byte in self.0.bytes() {
+            state.write_u8(byte.to_ascii_lowercase());
+        }
+    }
+}
+
+pub(super) fn invalid_header_warning(name: &str, reason: &str) -> String {
+    let name = diagnostic_preview(|out| out.write_str(name));
+    format!(
+        "mcpcli: ignoring HTTP event {:?} with invalid x-mcp-header annotation: {}",
+        safe_text(&name),
+        safe_text(reason)
+    )
+}
+
 /// Validates SEP-2243 `x-mcp-header` annotations in an event `inputSchema`.
 pub(super) fn validate_param_header_annotations(
     input_schema: &Map<String, Value>,
@@ -744,29 +776,38 @@ pub(super) fn validate_param_header_annotations(
     }
     let mut seen = HashSet::new();
     for annotation in property_annotations(input_schema) {
-        let prop = annotation.path.join(".");
+        let invalid = |reason: fmt::Arguments<'_>| {
+            diagnostic_preview(|out| {
+                out.write_str("property `")?;
+                for (i, name) in annotation.path.iter().enumerate() {
+                    if i != 0 {
+                        out.write_str(".")?;
+                    }
+                    out.write_str(name)?;
+                }
+                write!(out, "`: {reason}")
+            })
+        };
         let Value::String(header) = annotation.header else {
-            return Err(format!("property `{prop}`: x-mcp-header must be a string"));
+            return Err(invalid(format_args!("x-mcp-header must be a string")));
         };
         if header.is_empty() {
-            return Err(format!("property `{prop}`: x-mcp-header must not be empty"));
+            return Err(invalid(format_args!("x-mcp-header must not be empty")));
         }
         if !header.chars().all(is_tchar) {
-            return Err(format!(
-                "property `{prop}`: x-mcp-header `{header}` is not a valid HTTP token"
-            ));
+            return Err(invalid(format_args!(
+                "x-mcp-header `{header}` is not a valid HTTP token"
+            )));
         }
-        if !seen.insert(header.to_ascii_lowercase()) {
-            return Err(format!(
-                "property `{prop}`: duplicate x-mcp-header `{header}`"
-            ));
+        if !seen.insert(HeaderSuffix(header)) {
+            return Err(invalid(format_args!("duplicate x-mcp-header `{header}`")));
         }
         match annotation.schema.get("type").and_then(Value::as_str) {
             Some("string" | "integer" | "boolean") => {}
             other => {
-                return Err(format!(
-                    "property `{prop}`: x-mcp-header requires primitive type, got {other:?}"
-                ));
+                return Err(invalid(format_args!(
+                    "x-mcp-header requires primitive type, got {other:?}"
+                )));
             }
         }
     }
@@ -1044,7 +1085,29 @@ mod tests {
         rev_ext.insert(EVENTS_EXTENSION_ID.into(), rev_settings);
         let mut rev_info = ok_info;
         rev_info.capabilities.extensions = Some(rev_ext);
-        assert!(check_events_capability(Some(&rev_info)).is_err());
+        assert_eq!(
+            check_events_capability(Some(&rev_info))
+                .unwrap_err()
+                .to_string(),
+            r#"MCP server advertises unsupported events extension revision: "2027-01-01""#
+        );
+        let settings = rev_info
+            .capabilities
+            .extensions
+            .as_mut()
+            .unwrap()
+            .get_mut(EVENTS_EXTENSION_ID)
+            .unwrap();
+        settings.insert(
+            "revision".into(),
+            json!({"version": "界".repeat(128 << 10)}),
+        );
+        let error = check_events_capability(Some(&rev_info)).unwrap_err();
+        let failure = error.downcast_ref::<crate::mcp::McpFailure>().unwrap();
+        assert_eq!(failure.kind, FailureKind::Protocol);
+        assert!(failure.message.contains(r#"{"version":"界"#));
+        assert!(failure.message.ends_with('…'));
+        assert!(failure.message.len() < 1100);
     }
 
     #[test]
@@ -1087,6 +1150,47 @@ mod tests {
                 .as_ref()
                 .is_some_and(|e| e.contains_key(EVENTS_EXTENSION_ID))
         );
+    }
+
+    #[test]
+    fn catalog_warnings_bound_remote_text_and_compare_full_header_names() {
+        let invalid = |name: &str, ty: &str, header: &str| {
+            let schema = json!({"properties":{"nested":{"properties":{
+                (name): {"type":ty, "x-mcp-header":header}
+            }}}});
+            validate_param_header_annotations(schema.as_object().unwrap()).unwrap_err()
+        };
+        let reason = invalid("ratio", "number", "Ratio");
+        assert_eq!(
+            invalid_header_warning("bad.event", &reason),
+            r#"mcpcli: ignoring HTTP event "bad.event" with invalid x-mcp-header annotation: property `nested.ratio`: x-mcp-header requires primitive type, got Some("number")"#
+        );
+
+        let long = "界".repeat(128 << 10);
+        let warning = invalid_header_warning(&format!("bad\x1b{long}"), &reason);
+        assert!(!warning.contains('\x1b'));
+        assert!(warning.contains("界…"));
+        assert!(warning.len() < 1280);
+        for reason in [
+            invalid(&long, "number", "Ratio"),
+            invalid("ratio", &long, "Ratio"),
+            invalid("ratio", "string", &long),
+        ] {
+            assert!(reason.starts_with("property `nested."));
+            assert!(reason.ends_with('…'));
+            assert!(reason.len() <= 1024 + '…'.len_utf8());
+        }
+
+        let prefix = "X".repeat(4096);
+        let mut schema = json!({"properties":{
+            "a":{"type":"string","x-mcp-header":format!("{prefix}A")},
+            "b":{"type":"string","x-mcp-header":format!("{prefix}B")}
+        }});
+        assert!(validate_param_header_annotations(schema.as_object().unwrap()).is_ok());
+        schema["properties"]["b"]["x-mcp-header"] = json!(format!("{prefix}a"));
+        let duplicate = validate_param_header_annotations(schema.as_object().unwrap()).unwrap_err();
+        assert!(duplicate.contains("duplicate x-mcp-header"));
+        assert!(duplicate.ends_with('…'));
     }
 
     #[test]

@@ -1,10 +1,9 @@
-use super::common::{
-    MIN_POLL_INTERVAL_MS, StreamConfig, StreamMode, diagnostic_preview, error_preview,
-};
+use super::common::{MIN_POLL_INTERVAL_MS, StreamConfig, StreamMode, error_preview};
 use crate::{
     budget::{ByteBudget, ByteLease, Leased},
     config::LoadedConfig,
     daemon,
+    discovery::diagnostic_preview,
     ipc::{Failure, Operation, StreamFrameKind},
     mcp::{
         EventNotification, EventStreamHandle, EventStreamReceiver, McpConnection, PollEventsParams,

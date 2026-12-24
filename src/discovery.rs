@@ -1,6 +1,7 @@
 use serde::ser::SerializeMap;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
+use std::fmt;
 use std::io::{self, Write};
 
 pub const BUILTIN_SKILL_NAME: &str = "mcpcli";
@@ -535,6 +536,31 @@ pub fn write_compact_text_json<T: serde::Serialize + ?Sized>(
     value: &T,
 ) -> io::Result<()> {
     serde_json::to_writer(SafeWriter(out), value).map_err(io::Error::from)
+}
+
+/// Stop formatting once the preview is full, including across a list or error chain.
+pub(crate) fn diagnostic_preview(
+    render: impl FnOnce(&mut dyn fmt::Write) -> fmt::Result,
+) -> String {
+    struct Prefix(String);
+    impl fmt::Write for Prefix {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            let remaining = 1024 - self.0.len();
+            if text.len() > remaining {
+                self.0
+                    .push_str(&text[..text.floor_char_boundary(remaining)]);
+                return Err(fmt::Error);
+            }
+            self.0.push_str(text);
+            Ok(())
+        }
+    }
+
+    let mut prefix = Prefix(String::new());
+    if render(&mut prefix).is_err() {
+        prefix.0.push('…');
+    }
+    prefix.0
 }
 
 pub fn safe_text(text: &str) -> String {

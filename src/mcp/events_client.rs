@@ -231,11 +231,7 @@ impl McpEventsClient {
                             .and_then(Value::as_str)
                             .unwrap_or("<unnamed>");
                         if let Err(reason) = events::validate_param_header_annotations(schema) {
-                            eprintln!(
-                                "mcpcli: ignoring HTTP event {:?} with invalid x-mcp-header annotation: {}",
-                                crate::discovery::safe_text(event_name),
-                                crate::discovery::safe_text(&reason)
-                            );
+                            eprintln!("{}", events::invalid_header_warning(event_name, &reason));
                             continue;
                         }
                         if let Some(name) = event.get("name").and_then(Value::as_str) {
