@@ -543,6 +543,80 @@ async fn auto_mode_selects_poll_or_push_when_combined_with_webhook() {
 }
 
 #[test]
+fn delivery_diagnostics_bound_the_whole_list_without_limiting_mode_selection() {
+    let mut event = json!({"name":"test","delivery": ["webhook", "界".repeat(131072)]});
+    let unsupported = |event: &Value| {
+        let err = select_auto_mode(std::slice::from_ref(event), "test").unwrap_err();
+        let failure = err.downcast_ref::<Failure>().unwrap();
+        assert_eq!(failure.kind, "mcp_protocol");
+        assert_eq!(failure.code, 4);
+        assert!(failure.message.ends_with("…)"));
+        assert!(failure.message.len() < 1152);
+    };
+    unsupported(&event);
+    event["delivery"] = Value::Array(vec![json!("webhook"); 4096]);
+    unsupported(&event);
+    for (name, expected) in [("poll", StreamMode::Poll), ("push", StreamMode::Push)] {
+        event["delivery"].as_array_mut().unwrap().push(json!(name));
+        assert_eq!(
+            select_auto_mode(std::slice::from_ref(&event), "test").unwrap(),
+            expected
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_stream_diagnostics_keep_utf8_and_reconnect_from_the_committed_cursor() {
+    let message = format!("ba\x1b{}", "界".repeat(131072));
+    let params = json!({"cursor":"ignored", "error":{"code":-32024, "message":message}});
+    let PushFrame::Warning(preview) = push_frame("notifications/events/error", &params).unwrap()
+    else {
+        panic!("expected a warning");
+    };
+    let prefix = &message[..message.floor_char_boundary(1024)];
+    assert_eq!(preview, format!("{prefix}…"));
+    let error = Failure::new(4, "mcp_transport", &message);
+    assert_eq!(error_preview(&error), preview);
+
+    let mut transport = MockTransport {
+        streams: VecDeque::from([
+            VecDeque::from([
+                notification("active", json!({"cursor":"saved"})),
+                notification("error", params.clone()),
+                MockStep::Yield(RawStreamEvent::Error(error)),
+            ]),
+            VecDeque::from([notification("terminated", params)]),
+        ]),
+        ..Default::default()
+    };
+    let mut cfg = base_config(None);
+    cfg.mode = StreamMode::Push;
+    let mut out = Vec::new();
+    let err = run_stream(
+        &mut transport,
+        &cfg,
+        fast_timings(),
+        CancellationToken::new(),
+        Some(&mut out),
+    )
+    .await
+    .unwrap_err();
+    let failure = err.downcast_ref::<Failure>().unwrap();
+    assert_eq!(
+        failure.message,
+        format!("event stream terminated (-32024): {preview}")
+    );
+    assert_eq!(failure.kind, "stream_terminated");
+    assert_eq!(failure.code, 4);
+    assert_eq!(
+        transport.stream_cursors,
+        [(None, None), (Some("saved".into()), None)]
+    );
+    assert!(out.is_empty());
+    assert_eq!(transport.budget.used(), 0);
+}
+
+#[test]
 fn stream_warning_escapes_terminal_hazards() {
     let payload = "bad\x1b]52;c=YWJj\x07\rbare\u{202e}spoof";
     for formatted in [

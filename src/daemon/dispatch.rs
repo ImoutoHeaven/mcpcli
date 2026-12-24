@@ -9,10 +9,11 @@ use crate::budget::ByteLease;
 use crate::ipc::{self, Failure, Operation, Request};
 use crate::mcp::{
     CallBudgets, CallOptions, CallOutcome, MAX_CONNECT, McpConnection, PollEventsParams,
-    tasks::TaskStatusKind,
+    tasks::{TaskStatusKind, send_task_update},
 };
 use crate::media::InflightBatch;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::sync::atomic::AtomicBool;
 use tokio::sync::{Notify, OwnedSemaphorePermit};
 use tokio::time::{Instant, timeout_at};
@@ -964,9 +965,14 @@ impl App {
                 input_responses,
                 ..
             } => {
-                let result = connection
-                    .update_task(task_id, input_responses.clone(), budget, dispatched)
-                    .await;
+                let result = send_task_update(
+                    connection,
+                    task_id,
+                    Cow::Borrowed(input_responses),
+                    budget,
+                    dispatched,
+                )
+                .await;
                 if connection.is_closed() {
                     state.mark_lost();
                 }

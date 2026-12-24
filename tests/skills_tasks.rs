@@ -97,6 +97,7 @@ struct MockState {
     oversize_resource_uri: Mutex<Option<String>>,
     task_polls: Mutex<HashMap<String, usize>>,
     last_call_args: Mutex<Option<Value>>,
+    poll_and_update_params: Mutex<Vec<Value>>,
     stale_list_digest: AtomicBool,
 }
 
@@ -117,6 +118,7 @@ impl Default for MockState {
             oversize_resource_uri: Mutex::new(None),
             task_polls: Mutex::new(HashMap::new()),
             last_call_args: Mutex::new(None),
+            poll_and_update_params: Mutex::new(Vec::new()),
             stale_list_digest: AtomicBool::new(false),
         }
     }
@@ -301,6 +303,7 @@ async fn start_mock_mcp_server(state: Arc<MockState>) -> (String, tokio::task::J
                                 "resources": {},
                                 "extensions": {
                                     "io.modelcontextprotocol/skills": { "directoryRead": true },
+                                    "io.modelcontextprotocol/events": {},
                                     "io.modelcontextprotocol/tasks": {}
                                 }
                             },
@@ -324,6 +327,7 @@ async fn start_mock_mcp_server(state: Arc<MockState>) -> (String, tokio::task::J
                                 "resources": {},
                                 "extensions": {
                                     "io.modelcontextprotocol/skills": { "directoryRead": true },
+                                    "io.modelcontextprotocol/events": {},
                                     "io.modelcontextprotocol/tasks": {}
                                 }
                             },
@@ -646,7 +650,16 @@ async fn start_mock_mcp_server(state: Arc<MockState>) -> (String, tokio::task::J
                             }),
                         }
                     }
+                    "events/poll" => {
+                        state.poll_and_update_params.lock().unwrap().push(params);
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {"resultType": "complete", "events": []}
+                        })
+                    }
                     "tasks/update" => {
+                        state.poll_and_update_params.lock().unwrap().push(params);
                         state.tasks_update_calls.fetch_add(1, Ordering::SeqCst);
                         // CustomResult with vendor extension fields (C10).
                         json!({
@@ -1079,6 +1092,60 @@ async fn skills_read_over_32mib_frame_fails_fast_with_exit_4() {
         err["error"]["kind"].as_str(),
         Some("mcp_protocol" | "mcp_transport")
     ));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oneshot_and_daemon_forward_poll_and_update_inputs_once() {
+    let state = Arc::new(MockState::default());
+    let (url, server) = start_mock_mcp_server(state.clone()).await;
+    let (_tmp, cfg, run_dir) = make_temp_env("inputs");
+    write_http_config(&cfg, &url);
+    let input = json!({"answer": {"text": "x".repeat(256 * 1024), "confirmed": true}});
+    let file = cfg.with_file_name("input.json");
+    std::fs::write(&file, serde_json::to_vec(&input).unwrap()).unwrap();
+
+    for oneshot in [true, false] {
+        for command in [
+            &[
+                "events",
+                "poll",
+                "srv",
+                "test.event",
+                "--cursor",
+                "  c:1 ",
+                "--max-age-ms",
+                "42",
+                "--max-events",
+                "3",
+            ][..],
+            &["tasks", "update", "srv", "t-input"],
+        ] {
+            let mut args = vec!["--json"];
+            if oneshot {
+                args.push("--oneshot");
+            }
+            args.extend_from_slice(command);
+            args.extend(["--args-file", file.to_str().unwrap()]);
+            let output = run_cli(&cfg, &run_dir, "in", &args);
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let params = std::mem::take(&mut *state.poll_and_update_params.lock().unwrap());
+        assert_eq!(params.len(), 2);
+        assert_eq!(params[0]["name"], "test.event");
+        assert_eq!(params[0]["cursor"], "  c:1 ");
+        assert_eq!(params[0]["maxAgeMs"], 42);
+        assert_eq!(params[0]["maxEvents"], 3);
+        assert_eq!(params[0]["arguments"], input);
+        assert_eq!(params[1]["taskId"], "t-input");
+        assert_eq!(params[1]["inputResponses"], input);
+    }
+
+    stop_daemon(&cfg, &run_dir, "in");
     server.abort();
 }
 

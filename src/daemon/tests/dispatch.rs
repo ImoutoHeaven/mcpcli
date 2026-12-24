@@ -184,6 +184,30 @@ async fn daemon_uses_one_budget_for_mcp_results_and_media_wrappers() {
     );
     assert_eq!(separate_mcp_budget.used(), 0);
 
+    // The decoded request fits, but its HTTP update copies exceed the shared budget.
+    let update = paths
+        .request(
+            &loaded.digest,
+            Operation::TasksUpdate {
+                server: "mock".into(),
+                task_id: "t-input".into(),
+                input_responses: serde_json::Map::from_iter([(
+                    "answer".into(),
+                    Value::String("x".repeat(384 << 10)),
+                )]),
+            },
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    let error = runtime::exchange(&paths, &update)
+        .await
+        .unwrap_err()
+        .downcast::<Failure>()
+        .unwrap();
+    assert_eq!(error.kind, "memory_limit_exceeded");
+    assert!(error.message.contains("Task update payload"));
+    assert!(!error.outcome_unknown);
+
     runtime::stop(&paths).await.unwrap();
     daemon_task.await.unwrap().unwrap();
     assert_eq!(budget.used(), 0);

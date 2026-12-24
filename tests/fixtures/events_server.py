@@ -72,9 +72,9 @@ def handle(request):
         record("poll", cursor=cursor)
         if args.poll_reply:
             with open(args.poll_reply, encoding="utf-8") as replies:
-                batch = json.load(replies).get(cursor)
-            if batch is not None:
-                response(request, {"resultType": "complete", **batch})
+                batches = json.load(replies)
+            if cursor in batches:
+                response(request, batches[cursor])
                 return
         response(request, {
             "resultType": "complete",

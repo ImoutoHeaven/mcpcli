@@ -1,6 +1,7 @@
 //! MCP Tasks client (SEP-2663): capability gating, single-step task RPCs,
 //! and the shared polling convergence state machine used by both daemon and oneshot modes.
 use std::{
+    borrow::Cow,
     future::Future,
     sync::{
         Arc,
@@ -213,6 +214,23 @@ pub async fn update_task(
     budget: Duration,
     dispatched: &AtomicBool,
 ) -> std::result::Result<Value, Failure> {
+    send_task_update(
+        conn,
+        task_id,
+        Cow::Owned(input_responses),
+        budget,
+        dispatched,
+    )
+    .await
+}
+
+pub(crate) async fn send_task_update(
+    conn: &McpConnection,
+    task_id: &str,
+    input_responses: Cow<'_, Map<String, Value>>,
+    budget: Duration,
+    dispatched: &AtomicBool,
+) -> std::result::Result<Value, Failure> {
     check_tasks_capability(conn.peer.peer_info().as_deref())?;
     if input_responses.is_empty() {
         return Err(Failure::new(
@@ -258,7 +276,8 @@ pub async fn update_task(
         .capture()
         .ok_or_else(|| Failure::from_error(busy_capture(), false))?;
 
-    let responses: InputResponses = input_responses.into_iter().collect();
+    // Copy the daemon's borrowed input only after reserving its request bytes.
+    let responses: InputResponses = input_responses.into_owned().into_iter().collect();
     dispatched.store(true, Ordering::Release);
     let req = async {
         let fut = conn

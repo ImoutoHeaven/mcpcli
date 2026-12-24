@@ -266,10 +266,19 @@ pub struct Response {
     pub namespace: String,
     pub build: String,
     pub epoch: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present_result",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<Failure>,
+}
+
+// A JSON null is a received result. Only an absent field means the daemon omitted it.
+fn present_result<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(input).map(Some)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -523,6 +532,25 @@ fn parse_frame_body<T: DeserializeOwned>(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn response_preserves_null_and_omitted_results_separately() {
+        let mut frame = serde_json::json!({
+            "protocol": PROTOCOL, "namespace": "ns", "build": "bin", "epoch": "epoch",
+        });
+        for value in [
+            None,
+            Some(Value::Null),
+            Some(serde_json::json!({"events": []})),
+        ] {
+            if let Some(result) = &value {
+                frame["result"] = result.clone();
+            }
+            let response: Response = serde_json::from_value(frame.clone()).unwrap();
+            assert_eq!(response.result, value);
+            assert_eq!(serde_json::to_value(response).unwrap(), frame);
+        }
+    }
 
     #[test]
     fn owned_wait_errors_keep_the_recovery_id_and_any_rpc_payload_charged_once() {

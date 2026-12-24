@@ -7,7 +7,7 @@ use crate::ipc::Failure;
 use crate::mcp::{MAX_CONNECT, McpConnection};
 use crate::media::InflightBatch;
 use futures_util::stream::{self, StreamExt};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -294,22 +294,23 @@ pub fn build_grep_response(
             held_lease.merge(lease);
         }
         if outcome.skipped {
-            skipped_servers.push(outcome.server);
+            skipped_servers.push(Value::String(outcome.server));
             continue;
         }
-        searched_servers.push(outcome.server.clone());
+        searched_servers.push(Value::String(outcome.server.clone()));
         if let Some(err) = outcome.error {
             if err.kind == "memory_limit_exceeded" {
                 return Err(err);
             }
-            errors.push(json!({
-                "server": outcome.server,
-                "error": {
-                    "code": err.code,
-                    "kind": err.kind,
-                    "message": err.message,
-                }
-            }));
+            let detail = Map::from_iter([
+                ("code".into(), Value::from(err.code)),
+                ("kind".into(), Value::String(err.kind)),
+                ("message".into(), Value::String(err.message)),
+            ]);
+            errors.push(Value::Object(Map::from_iter([
+                ("server".into(), Value::String(outcome.server)),
+                ("error".into(), Value::Object(detail)),
+            ])));
         } else {
             total_matches = total_matches.saturating_add(outcome.matched_count);
             all_matches.extend(outcome.matches);
@@ -326,27 +327,29 @@ pub fn build_grep_response(
     let truncated = total_matches > limit;
     all_matches.truncate(limit);
 
-    let matches_json: Vec<Value> = all_matches
+    // The match leases cover one copy of each annotation tree. Move those trees
+    // into the response instead of serializing them again through json!.
+    let matches = all_matches
         .into_iter()
         .map(|m| {
-            json!({
-                "server": m.server,
-                "name": m.name,
-                "description": m.description,
-                "annotations": m.annotations,
-            })
+            Value::Object(Map::from_iter([
+                ("server".into(), Value::String(m.server)),
+                ("name".into(), Value::String(m.name)),
+                ("description".into(), Value::String(m.description)),
+                ("annotations".into(), m.annotations),
+            ]))
         })
         .collect();
 
-    let value = json!({
-        "pattern": pattern,
-        "matches": matches_json,
-        "totalMatches": total_matches,
-        "truncated": truncated,
-        "searchedServers": searched_servers,
-        "skippedServers": skipped_servers,
-        "errors": errors,
-    });
+    let value = Value::Object(Map::from_iter([
+        ("pattern".into(), Value::from(pattern)),
+        ("matches".into(), Value::Array(matches)),
+        ("totalMatches".into(), Value::from(total_matches)),
+        ("truncated".into(), Value::Bool(truncated)),
+        ("searchedServers".into(), Value::Array(searched_servers)),
+        ("skippedServers".into(), Value::Array(skipped_servers)),
+        ("errors".into(), Value::Array(errors)),
+    ]));
 
     let bytes = crate::json::serialized_len(&value)
         .map_err(|e| Failure::new(1, "internal", format!("cannot size grep response: {e}")))?;
@@ -673,6 +676,36 @@ mod tests {
     use std::sync::RwLock;
     use tokio::sync::{Mutex, Semaphore};
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn grep_response_moves_selected_annotations_without_copying() {
+        let budget = ByteBudget::new(300 << 10);
+        let title = "x".repeat(256 << 10);
+        let start = title.as_ptr();
+        let lease = budget.try_acquire(title.len()).unwrap();
+        let mut annotations = json!({});
+        annotations["title"] = Value::String(title);
+        let item = GrepMatch {
+            server: "local".into(),
+            name: "read".into(),
+            name_matched: true,
+            description: "read a file".into(),
+            annotations,
+        };
+        let outcome = GrepServerOutcome::matched_leased("local".into(), vec![item], 1, lease);
+        let (response, lease) = build_grep_response("read", 1, vec![outcome], &budget).unwrap();
+        let retained = response["matches"][0]["annotations"]["title"]
+            .as_str()
+            .unwrap();
+        assert_eq!(retained.len(), 256 << 10);
+        assert_eq!(retained.as_ptr(), start);
+        assert_eq!(
+            budget.used(),
+            crate::json::serialized_len(&response).unwrap()
+        );
+        drop((response, lease));
+        assert_eq!(budget.used(), 0);
+    }
 
     #[test]
     fn collect_matches_bounded_skips_unselected_annotations_and_enforces_budget() {

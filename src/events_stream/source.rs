@@ -1,4 +1,6 @@
-use super::common::{MIN_POLL_INTERVAL_MS, StreamConfig, StreamMode};
+use super::common::{
+    MIN_POLL_INTERVAL_MS, StreamConfig, StreamMode, diagnostic_preview, error_preview,
+};
 use crate::{
     budget::{ByteBudget, ByteLease, Leased},
     config::LoadedConfig,
@@ -361,14 +363,21 @@ pub(super) fn select_auto_mode(events: &[Value], event_name: &str) -> Result<Str
                 return Ok(StreamMode::Poll);
             }
             if !modes.is_empty() {
-                let declared: Vec<&str> = modes.iter().filter_map(Value::as_str).collect();
-                let message = if declared.is_empty() {
-                    format!("event {event_name:?} does not support push or poll delivery")
-                } else {
+                let mut declared = modes.iter().filter_map(Value::as_str);
+                let message = if let Some(first) = declared.next() {
+                    let names = diagnostic_preview(|out| {
+                        out.write_str(first)?;
+                        for mode in declared {
+                            out.write_str(", ")?;
+                            out.write_str(mode)?;
+                        }
+                        Ok(())
+                    });
                     format!(
-                        "event {event_name:?} does not support push or poll delivery (declared: {})",
-                        declared.join(", ")
+                        "event {event_name:?} does not support push or poll delivery (declared: {names})"
                     )
+                } else {
+                    format!("event {event_name:?} does not support push or poll delivery")
                 };
                 return Err(Failure::new(4, "mcp_protocol", message).into());
             }
@@ -422,7 +431,7 @@ pub(super) enum PushFrame<'a> {
         truncated: bool,
     },
     Data(SourceUnit<'a>),
-    Warning(&'a str),
+    Warning(String),
     Ignored,
 }
 
@@ -447,11 +456,11 @@ pub(super) fn push_frame<'a>(method: &str, params: &'a Value) -> Result<PushFram
             payloads: std::slice::from_ref(params),
             cursor,
         }),
-        "notifications/events/error" => {
-            PushFrame::Warning(message.unwrap_or("recoverable upstream event stream error"))
-        }
+        "notifications/events/error" => PushFrame::Warning(error_preview(
+            message.unwrap_or("recoverable upstream event stream error"),
+        )),
         "notifications/events/terminated" => {
-            let msg = message.unwrap_or("event stream terminated by server");
+            let msg = error_preview(message.unwrap_or("event stream terminated by server"));
             let detail = match error.and_then(|e| e.get("code")).and_then(Value::as_i64) {
                 Some(c) => format!("event stream terminated ({c}): {msg}"),
                 None => format!("event stream terminated: {msg}"),

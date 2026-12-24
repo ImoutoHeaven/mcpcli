@@ -89,10 +89,10 @@ async fn remote_inner(
         | Operation::TasksCancel { server, .. } => server,
         _ => unreachable!(),
     };
-    let config = loaded
+    let (server, config) = loaded
         .config
         .servers
-        .get(server)
+        .get_key_value(server)
         .ok_or_else(|| usage("unknown_server", format!("unknown server {server:?}")))?;
     if !config.enabled() {
         return Err(usage(
@@ -110,10 +110,15 @@ async fn remote_inner(
     };
     let budget = Duration::from_secs(timeout_secs);
     let started = Instant::now();
+    // Keep the input charged while oneshot dispatch moves its fields into the MCP request.
+    let (input_lease, mut operation) = {
+        let (operation, lease) = operation.into_parts();
+        (lease, operation)
+    };
     if cli.oneshot {
         let cancel_token = interrupt.cloned().unwrap_or_default();
         let oneshot_fut = async {
-            if matches!(&*operation, Operation::Reset { .. }) {
+            if matches!(&operation, Operation::Reset { .. }) {
                 return Err(usage("mode", "reset cannot be used with --oneshot"));
             }
             let connect_fut = McpConnection::connect(config, budget.min(Duration::from_secs(30)));
@@ -140,7 +145,7 @@ async fn remote_inner(
             let media_store = MediaStore::default();
 
             let exec_result: Result<(Value, ByteLease, Option<InflightBatch>)> = async {
-                match &*operation {
+                match &mut operation {
                     Operation::Server { .. } => connection
                         .server_info()
                         .map(|value| {
@@ -358,7 +363,12 @@ async fn remote_inner(
                         input_responses,
                         ..
                     } => connection
-                        .update_task(task_id, input_responses.clone(), remaining, uncertain)
+                        .update_task(
+                            task_id,
+                            std::mem::take(input_responses),
+                            remaining,
+                            uncertain,
+                        )
                         .await
                         .map(|v| (v, process_budget.empty_lease(), None))
                         .map_err(|e| daemon::mcp_op_error(e, Some(server)).into()),
@@ -386,9 +396,9 @@ async fn remote_inner(
                         ..
                     } => {
                         let params = PollEventsParams {
-                            name: event.clone(),
-                            arguments: arguments.clone(),
-                            cursor: cursor.clone(),
+                            name: std::mem::take(event),
+                            arguments: arguments.take(),
+                            cursor: cursor.take(),
                             max_age_ms: *max_age_ms,
                             max_events: *max_events,
                         };
@@ -488,10 +498,6 @@ async fn remote_inner(
     }
     let elapsed = started.elapsed();
     let (remaining, _) = check_dispatch_budgets(budget, hard, elapsed)?;
-    let (input_lease, operation) = {
-        let (operation, lease) = operation.into_parts();
-        (lease, operation)
-    };
     let request = if uses_dual_clock {
         paths.request_call_with_budgets(&loaded.digest, operation, budget, hard, elapsed)?
     } else {

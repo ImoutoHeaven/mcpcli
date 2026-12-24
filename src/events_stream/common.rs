@@ -7,6 +7,7 @@ use anyhow::Result;
 use serde_json::{Map, Value};
 use std::{
     collections::hash_map::RandomState,
+    fmt,
     future::Future,
     hash::{BuildHasher, Hasher},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -147,6 +148,35 @@ pub async fn wait_with_budget<T>(
     wait_for_command(deadline, cancel, timeout(maximum, future))
         .await?
         .map_err(|_| Failure::new(5, "timeout", "event stream timeout exceeded"))?
+}
+
+/// Stop formatting once the preview is full, including across a list or error chain.
+pub(super) fn diagnostic_preview(
+    render: impl FnOnce(&mut dyn fmt::Write) -> fmt::Result,
+) -> String {
+    struct Prefix(String);
+    impl fmt::Write for Prefix {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            let remaining = 1024 - self.0.len();
+            if text.len() > remaining {
+                self.0
+                    .push_str(&text[..text.floor_char_boundary(remaining)]);
+                return Err(fmt::Error);
+            }
+            self.0.push_str(text);
+            Ok(())
+        }
+    }
+
+    let mut prefix = Prefix(String::new());
+    if render(&mut prefix).is_err() {
+        prefix.0.push('…');
+    }
+    prefix.0
+}
+
+pub(super) fn error_preview(error: impl fmt::Display) -> String {
+    diagnostic_preview(|out| write!(out, "{error:#}"))
 }
 
 pub(super) fn format_stream_warning(message: &str) -> String {

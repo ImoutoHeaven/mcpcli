@@ -20,8 +20,8 @@ use crate::{
 use anyhow::Result;
 use checkpoint::{Cursor, initial_cursor, persist_cursor};
 use common::{
-    check_running, format_stream_warning, jittered_duration, next_backoff, remaining_budget,
-    sleep_interruptible, wait_for_command,
+    check_running, error_preview, format_stream_warning, jittered_duration, next_backoff,
+    remaining_budget, sleep_interruptible, wait_for_command,
 };
 use delivery::Sink;
 use serde_json::{Map, Value};
@@ -189,7 +189,8 @@ async fn run_poll_loop<T: EventTransport>(
                 eprintln!(
                     "{}",
                     format_stream_warning(&format!(
-                        "poll failed ({err:#}); retrying in {}ms",
+                        "poll failed ({}); retrying in {}ms",
+                        error_preview(err),
                         backoff.as_millis()
                     ))
                 );
@@ -255,7 +256,8 @@ async fn run_push_loop<T: EventTransport>(
             eprintln!(
                 "{}",
                 format_stream_warning(&format!(
-                    "failed to open event stream ({err:#}); reconnecting in {}ms",
+                    "failed to open event stream ({}); reconnecting in {}ms",
+                    error_preview(err),
                     backoff.as_millis()
                 ))
             );
@@ -309,7 +311,7 @@ async fn run_push_loop<T: EventTransport>(
                         if is_fatal_error(&err) {
                             return Err(err);
                         }
-                        reconnect_reason = format!("stream read error: {err:#}");
+                        reconnect_reason = format!("stream read error: {}", error_preview(err));
                         break;
                     }
                     Some(Ok(None)) => {
@@ -330,7 +332,7 @@ async fn run_push_loop<T: EventTransport>(
                         if is_fatal_error(&err) {
                             return Err(err);
                         }
-                        reconnect_reason = format!("stream error: {err:#}");
+                        reconnect_reason = format!("stream error: {}", error_preview(err));
                         break;
                     }
                     RawStreamEvent::Notification { method, params } => Leased::new(

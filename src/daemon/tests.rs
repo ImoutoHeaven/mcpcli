@@ -85,7 +85,10 @@ async fn start_mock_progress_http_server() -> (String, tokio::task::JoinHandle<(
                             "result": {
                                 "resultType": "complete",
                                 "supportedVersions": ["2026-07-28"],
-                                "capabilities": { "tools": {} },
+                                "capabilities": {
+                                    "tools": {},
+                                    "extensions": {"io.modelcontextprotocol/tasks": {}}
+                                },
                                 "ttlMs": 60000,
                                 "cacheScope": "public",
                                 "_meta": {

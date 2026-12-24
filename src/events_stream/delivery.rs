@@ -1,6 +1,6 @@
 use super::common::{
-    StreamConfig, StreamTimings, check_running, format_stream_warning, jittered_duration,
-    next_backoff, sleep_interruptible, wait_for_command,
+    StreamConfig, StreamTimings, check_running, error_preview, format_stream_warning,
+    jittered_duration, next_backoff, sleep_interruptible, wait_for_command,
 };
 use crate::{
     budget::{ByteBudget, Leased},
@@ -174,7 +174,8 @@ impl<'a> Sink<'a> {
                     eprintln!(
                         "{}",
                         format_stream_warning(&format!(
-                            "callback failed ({err}); retrying in {}ms",
+                            "callback failed ({}); retrying in {}ms",
+                            error_preview(err),
                             backoff.as_millis()
                         ))
                     );

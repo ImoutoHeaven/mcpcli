@@ -127,12 +127,14 @@ def check_poll_restart(f):
     for flags in (["--oneshot"], []):
         stream = [*flags, "events", "stream", "state", "test.event",
                   "--cursor-file", str(cursor), "--once"]
-        for fields in ({}, {"events": None}, {"events": {}}, {"events": []}):
-            batch = {"cursor": "next", "hasMore": False, **fields}
+        for fields in (None, {}, {"events": None}, {"events": {}}, {"events": []}):
+            batch = None if fields is None else {
+                "resultType": "complete", "cursor": "next", "hasMore": False, **fields,
+            }
             replies.write_text(json.dumps({before: batch}), encoding="utf-8")
             cursor.write_bytes(before.encode())
             start = len(f.events("poll"))
-            if fields.get("events") == []:
+            if fields is not None and fields.get("events") == []:
                 event = f.value(*stream, timeout=15000)
                 assert event["eventId"] == "poll-one", event
                 assert cursor.read_bytes() == b"poll-after"

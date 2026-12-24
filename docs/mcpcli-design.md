@@ -779,7 +779,12 @@ SDK-owned allocations after handoff have the limits described under WONT FIX:
   exact `error` value and lease across diagnostic conversions and clones.
   The SDK receives a small error stub (long diagnostics use a 1 KiB UTF-8
   prefix and an ellipsis); `rpc_error` preserves the original fields and full
-  message. Text and diagnostic output write borrowed spans and stream JSON,
+  message. Task diagnostics preview up to 1 KiB of each identifier or message
+  at a UTF-8 boundary. Structured recovery fields keep the full task ID, error
+  and input requests. Event stream warnings, termination messages and lists
+  of unsupported delivery modes use the same preview limit for remote details.
+  Event payloads and cursors remain unchanged.
+  Text and diagnostic output write borrowed spans and stream JSON,
   avoiding full-size rendering copies. Server, tool-list, and inspect text
   also stream borrowed fields; inspect moves its selected raw tool from the
   owned pages, normalizing and truncating its short display name without
