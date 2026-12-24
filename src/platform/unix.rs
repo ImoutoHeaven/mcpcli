@@ -542,13 +542,24 @@ pub(crate) async fn wait_child_success_unreaped(group: &mut Option<i32>) -> io::
     use tokio::signal::unix::{SignalKind, signal};
     // Subscribe before checking waitid so an exit between the two cannot get lost.
     let mut exits = signal(SignalKind::child())?;
+    wait_child_status(group, async || exits.recv().await).await
+}
+
+pub(super) async fn wait_child_status(
+    group: &mut Option<i32>,
+    mut notified: impl AsyncFnMut() -> Option<()>,
+) -> io::Result<bool> {
     loop {
         match child_exit_success_unreaped(group) {
             Ok(Some(success)) => return Ok(success),
-            Ok(None) => exits
-                .recv()
-                .await
-                .ok_or_else(|| io::Error::other("SIGCHLD listener closed"))?,
+            Ok(None) => {
+                // SIGCHLD is a wakeup hint. It can be coalesced or blocked by a
+                // supervisor. Recheck waitid without reaping or resetting the deadline.
+                let recheck = std::time::Duration::from_millis(100);
+                if let Ok(None) = tokio::time::timeout(recheck, notified()).await {
+                    return Err(io::Error::other("SIGCHLD listener closed"));
+                }
+            }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
         }

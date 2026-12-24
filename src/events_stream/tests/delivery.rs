@@ -285,21 +285,63 @@ async fn confirmed_callback_success_survives_bounded_eof_cleanup() {
         let mut cfg = base_config(Some(store.clone()));
         cfg.mode = mode;
         cfg.once = true;
-        cfg.deadline = Some(Instant::now() + Duration::from_secs(1));
         cfg.exec_mode = ExecMode::Stream;
         cfg.callback_argv = Some(vec![
-                python.clone(), "-c".into(),
-                "import sys,time; sys.stdin.readline(); print('{\"ok\":true}',flush=True); sys.stdin.read(); time.sleep(1.2)".into(),
-            ]);
-        run_stream(
+            python.clone(),
+            "-c".into(),
+            r#"import pathlib, sys, time
+root = pathlib.Path(sys.argv[1])
+sys.stdin.readline()
+print('{"ok":true}', flush=True)
+sys.stdin.read()
+(root / "eof").touch()
+while root.exists() and not (root / "release").exists():
+    time.sleep(.01)"#
+                .into(),
+            dir.path().to_str().unwrap().into(),
+        ]);
+
+        // A blocking waiter prevents Tokio from auto-advancing during real child I/O.
+        // Its wall-clock guard also bounds a missing ACK or EOF when time is paused.
+        let eof = dir.path().join("eof");
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        tokio::time::pause();
+        let wait_for_eof = tokio::task::spawn_blocking(move || {
+            let start = std::time::Instant::now();
+            while !eof.try_exists().unwrap() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(15),
+                    "callback did not see EOF"
+                );
+                if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) =
+                    stopped.recv_timeout(Duration::from_millis(10))
+                {
+                    return;
+                }
+            }
+        });
+        cfg.deadline = Some(Instant::now() + Duration::from_secs(1));
+        let run = run_stream(
             &mut transport,
             &cfg,
             fast_timings(),
             CancellationToken::new(),
             None,
-        )
-        .await
-        .unwrap();
+        );
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("stream returned before EOF cleanup: {result:?}"),
+            ready = wait_for_eof => ready.unwrap(),
+        }
+        drop(stop);
+        assert!(Instant::now() < cfg.deadline.unwrap());
+        assert_eq!(store.read().unwrap().as_deref(), Some("after"));
+
+        // Cross the command deadline inside the worker's two-second shutdown grace.
+        tokio::time::advance(Duration::from_millis(1200)).await;
+        tokio::time::resume();
+        std::fs::write(dir.path().join("release"), "").unwrap();
+        run.await.unwrap();
         assert!(
             Instant::now() >= cfg.deadline.unwrap(),
             "cleanup must cross the business deadline"

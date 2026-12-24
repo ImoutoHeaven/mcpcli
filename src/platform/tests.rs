@@ -802,3 +802,30 @@ fn windows_elevation_naming_and_sddl_helpers() {
         "D:P(A;;GA;;;S-1-5-21-1)S:(ML;;NWNR;;;HI)"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn waitid_observes_exit_without_a_signal_notification() {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(TEST_SH)
+        .args(["-c", "read line; exit 0"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pid = Some(child.id() as i32);
+    let result = {
+        let mut wait = std::pin::pin!(unix::wait_child_status(&mut pid, std::future::pending));
+        // Start the wait with the child still blocked on stdin, then let it exit.
+        tokio::select! {
+            biased;
+            early = &mut wait => panic!("child exited before EOF: {early:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(child.stdin.take());
+        tokio::time::timeout(Duration::from_secs(2), wait).await
+    };
+    // Observing the exit must leave the leader for its owner to reap.
+    assert_eq!(pid, Some(child.id() as i32));
+    assert!(child.wait().unwrap().success());
+    assert!(result.expect("waitid should observe the exit").unwrap());
+}
