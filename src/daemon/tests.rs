@@ -5,9 +5,10 @@ mod reload;
 mod tasks;
 mod tools;
 
-use super::dispatch::{DaemonTaskPoll, ExecuteContext};
+use super::dispatch::{Dispatch, ExecuteContext};
 use super::error::*;
 use super::state::*;
+use super::task_wait::DaemonTaskPoll;
 use super::transport::*;
 use crate::config::LoadedConfig;
 use crate::ipc::{self, Failure, Operation, Request, StreamFrameKind};
@@ -269,7 +270,7 @@ async fn execute_snapshot_operation(
     let polling_started = AtomicBool::new(false);
     app.execute(
         reg,
-        &operation,
+        Dispatch::new(&operation),
         ExecuteContext {
             deadlines: ExecuteDeadlines {
                 pre_dispatch: Instant::now() + Duration::from_secs(5),

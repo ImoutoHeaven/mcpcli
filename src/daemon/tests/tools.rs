@@ -256,7 +256,7 @@ for line in sys.stdin:
             let mut permit = None;
             app.execute(
                 snap,
-                &op,
+                Dispatch::new(&op),
                 ExecuteContext {
                     deadlines,
                     dispatched: &dispatched,
@@ -476,10 +476,10 @@ for line in sys.stdin:
         let mut permit = None;
         app.execute(
             &snap,
-            &Operation::Tools {
+            Dispatch::new(&Operation::Tools {
                 server: name.into(),
                 refresh: false,
-            },
+            }),
             ExecuteContext {
                 deadlines: ExecuteDeadlines {
                     pre_dispatch: Instant::now() + Duration::from_secs(5),
@@ -513,7 +513,7 @@ for line in sys.stdin:
     let (co_val, _lease, _) = app
         .execute(
             &snap,
-            &Operation::ToolsGrep {
+            Dispatch::new(&Operation::ToolsGrep {
                 pattern: "read".into(),
                 servers: vec![
                     "fast".into(),
@@ -525,7 +525,7 @@ for line in sys.stdin:
                 case_sensitive: false,
                 limit: 50,
                 refresh: false,
-            },
+            }),
             ExecuteContext {
                 deadlines: ExecuteDeadlines {
                     pre_dispatch: Instant::now() + Duration::from_secs(5),
@@ -574,7 +574,7 @@ for line in sys.stdin:
         grep_app
             .execute(
                 &grep_snap,
-                &Operation::ToolsGrep {
+                Dispatch::new(&Operation::ToolsGrep {
                     pattern: "read".into(),
                     servers: vec![
                         "fast".into(),
@@ -588,7 +588,7 @@ for line in sys.stdin:
                     case_sensitive: false,
                     limit: 50,
                     refresh: false,
-                },
+                }),
                 ExecuteContext {
                     deadlines: ExecuteDeadlines {
                         pre_dispatch: outer_deadline,
@@ -614,7 +614,7 @@ for line in sys.stdin:
     let (call_val, _call_lease, _) = app
         .execute(
             &snap,
-            &Operation::Call {
+            Dispatch::new(&Operation::Call {
                 server: "fast".into(),
                 tool: "read_fast".into(),
                 arguments: serde_json::Map::new(),
@@ -622,7 +622,7 @@ for line in sys.stdin:
                 detach: false,
                 expected_schema: None,
                 refresh: false,
-            },
+            }),
             ExecuteContext {
                 deadlines: ExecuteDeadlines {
                     pre_dispatch: Instant::now() + Duration::from_secs(2),
@@ -675,7 +675,7 @@ for line in sys.stdin:
         };
         let mut fut = Box::pin(app.execute(
             &snap,
-            &drop_op,
+            Dispatch::new(&drop_op),
             ExecuteContext {
                 deadlines: ExecuteDeadlines {
                     pre_dispatch: Instant::now() + Duration::from_secs(5),

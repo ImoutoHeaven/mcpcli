@@ -16,6 +16,7 @@ parser.add_argument("--payload-bytes", type=int, default=0)
 parser.add_argument("--truncated", action="store_true")
 parser.add_argument("--midstream-truncated", action="store_true")
 parser.add_argument("--poll-mode", action="store_true")
+parser.add_argument("--poll-reply")
 parser.add_argument("--bad-header-event", action="store_true")
 args = parser.parse_args()
 output_lock = threading.Lock()
@@ -67,7 +68,14 @@ def handle(request):
             })
         response(request, {"resultType": "complete", "events": events})
     elif method == "events/poll":
-        record("poll")
+        cursor = request["params"].get("cursor")
+        record("poll", cursor=cursor)
+        if args.poll_reply:
+            with open(args.poll_reply, encoding="utf-8") as replies:
+                batch = json.load(replies).get(cursor)
+            if batch is not None:
+                response(request, {"resultType": "complete", **batch})
+                return
         response(request, {
             "resultType": "complete",
             "events": [{

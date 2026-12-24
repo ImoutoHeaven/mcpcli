@@ -135,7 +135,7 @@ async fn direct_preclosed_requests_keep_diagnostics_and_error_ownership() {
     );
     channel.close().await;
     timeout(Duration::from_secs(5), async {
-        while !transport.connection.is_closed() {
+        while !transport.is_closed() {
             tokio::task::yield_now().await;
         }
     })
@@ -263,7 +263,7 @@ async fn auto_mode_rpc_fallback_requires_a_live_session() {
             assert!(transport.poll_cursors.is_empty());
         } else {
             result.unwrap();
-            assert_eq!(transport.poll_cursors, [(None, None)]);
+            assert_eq!(transport.poll_cursors, [(None, None, Some(1))]);
         }
     }
 }
@@ -493,7 +493,7 @@ async fn auto_mode_selects_poll_or_push_when_combined_with_webhook() {
     )
     .await
     .unwrap();
-    assert_eq!(poll_transport.poll_cursors, [(None, None)]);
+    assert_eq!(poll_transport.poll_cursors, [(None, None, Some(1))]);
     assert!(poll_transport.stream_cursors.is_empty());
 
     let mut push_transport = MockTransport {
@@ -563,4 +563,28 @@ fn stream_warning_escapes_terminal_hazards() {
         assert!(formatted.contains("\\r"), "{formatted}");
         assert!(formatted.contains("\\u{202e}"), "{formatted}");
     }
+}
+
+#[tokio::test]
+async fn cancelled_open_closes_the_ready_channel_without_pulling_a_frame() {
+    let cancel = CancellationToken::new();
+    let closed = CancellationToken::new();
+    let mut transport = MockTransport::default();
+    transport.streams.push_back(VecDeque::from([
+        MockStep::CancelOnOpen(cancel.clone()),
+        MockStep::ExpectClose(closed.clone()),
+    ]));
+    let mut cfg = base_config(None);
+    cfg.mode = StreamMode::Push;
+    let err = run_stream(
+        &mut transport,
+        &cfg,
+        fast_timings(),
+        cancel,
+        Some(&mut Vec::new()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.downcast_ref::<Failure>().unwrap().code, 130);
+    assert!(closed.is_cancelled());
 }

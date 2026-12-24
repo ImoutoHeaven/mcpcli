@@ -3,11 +3,21 @@ mod delivery;
 mod transport;
 
 use super::*;
+use crate::events_stream::delivery::write_blocking;
+use crate::{
+    budget::ByteBudget,
+    events_exec::{CursorStore, ExecMode},
+    ipc::Failure,
+    mcp::McpConnection,
+};
 use serde_json::json;
 use std::collections::VecDeque;
+use tokio::time::sleep;
 
 enum MockStep {
     Yield(RawStreamEvent),
+    CancelOnOpen(CancellationToken),
+    ExpectClose(CancellationToken),
     DelayThen(Duration, RawStreamEvent),
 }
 
@@ -24,6 +34,9 @@ impl EventStreamChannel for MockChannel {
                 Some(MockStep::DelayThen(d, ev)) => {
                     sleep(d).await;
                     ev
+                }
+                Some(MockStep::CancelOnOpen(_) | MockStep::ExpectClose(_)) => {
+                    panic!("unexpected read")
                 }
                 None => return Ok(None),
             };
@@ -43,17 +56,41 @@ impl EventStreamChannel for MockChannel {
     }
 
     fn close(self: Box<Self>) -> BoxFuture<'static, ()> {
-        Box::pin(async {})
+        Box::pin(async move {
+            if let Some(MockStep::ExpectClose(closed)) = self.steps.front() {
+                closed.cancel();
+            }
+        })
     }
 }
 
 struct MockTransport {
     listed: Vec<Value>,
     polls: VecDeque<Value>,
-    poll_cursors: Vec<(Option<String>, Option<u64>)>,
+    poll_cursors: Vec<(Option<String>, Option<u64>, Option<u64>)>,
     streams: VecDeque<VecDeque<MockStep>>,
     stream_cursors: Vec<(Option<String>, Option<u64>)>,
     budget: std::sync::Arc<ByteBudget>,
+}
+
+impl Default for MockTransport {
+    fn default() -> Self {
+        Self {
+            listed: vec![],
+            polls: VecDeque::new(),
+            poll_cursors: vec![],
+            streams: VecDeque::new(),
+            stream_cursors: vec![],
+            budget: ByteBudget::new(1 << 20),
+        }
+    }
+}
+
+fn notification(name: &str, params: Value) -> MockStep {
+    MockStep::Yield(RawStreamEvent::Notification {
+        method: format!("notifications/events/{name}"),
+        params: Some(params),
+    })
 }
 
 impl EventTransport for MockTransport {
@@ -72,7 +109,8 @@ impl EventTransport for MockTransport {
         _budget: Duration,
     ) -> BoxFuture<'_, Result<Leased<Value>>> {
         let (params, _params_lease) = params.into_parts();
-        self.poll_cursors.push((params.cursor, params.max_age_ms));
+        self.poll_cursors
+            .push((params.cursor, params.max_age_ms, params.max_events));
         let next = self
             .polls
             .pop_front()
@@ -91,7 +129,11 @@ impl EventTransport for MockTransport {
     ) -> BoxFuture<'_, Result<Box<dyn EventStreamChannel>>> {
         let (params, _params_lease) = params.into_parts();
         self.stream_cursors.push((params.cursor, params.max_age_ms));
-        let steps = self.streams.pop_front().unwrap_or_default();
+        let mut steps = self.streams.pop_front().unwrap_or_default();
+        if let Some(MockStep::CancelOnOpen(cancel)) = steps.front() {
+            cancel.cancel();
+            steps.pop_front();
+        }
         let budget = self.budget.clone();
         Box::pin(async move {
             Ok(Box::new(MockChannel { steps, budget }) as Box<dyn EventStreamChannel>)

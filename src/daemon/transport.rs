@@ -1,5 +1,5 @@
 //! Daemon IPC framing, event stream forwarding, connection handling, and accept loop.
-use super::dispatch::{ExecuteContext, ExecutionOutcome};
+use super::dispatch::{Dispatch, ExecuteContext, ExecutionOutcome};
 use super::error::mcp_error_for_server;
 use super::state::{
     App, DUAL_CLOCK_OUTER_GRACE, DaemonOptions, ExecuteDeadlines, MAX_CONNECTIONS,
@@ -376,6 +376,37 @@ async fn handle_events_stream(
     }
 }
 
+enum WaitOutcome {
+    Completed(ExecutionOutcome),
+    Stopping(Option<serde_json::Value>),
+    Timeout,
+    Disconnected,
+}
+
+impl WaitOutcome {
+    fn response(self, dispatched: bool) -> Option<ExecutionOutcome> {
+        let failure = match self {
+            Self::Disconnected => return None,
+            Self::Completed(result) => return Some(result),
+            Self::Stopping(data) => {
+                let mut stopping = Failure::new(
+                    4,
+                    "stopping",
+                    "daemon is stopping; interrupted calls are not replayed",
+                );
+                stopping.data = data;
+                stopping
+            }
+            Self::Timeout => Failure::new(
+                5,
+                "timeout",
+                "request deadline exceeded, including queue and connection time; cancellation is not rollback",
+            ),
+        };
+        Some(Err(failure.uncertain(dispatched)))
+    }
+}
+
 pub(super) async fn handle(
     mut stream: Conn,
     app: Arc<App>,
@@ -423,7 +454,8 @@ pub(super) async fn handle(
         Ok(now) => now,
         Err(_) => return,
     };
-    let uses_dual_clock = request.operation.uses_dual_clock();
+    let dispatch = Dispatch::new(&request.operation);
+    let uses_dual_clock = dispatch.dual_clock;
     let unbounded_dual_clock = uses_dual_clock && request.max_timeout_ms.is_none();
     let total_cap_ms = if uses_dual_clock {
         request.max_timeout_ms.unwrap_or(request.timeout_ms)
@@ -535,7 +567,7 @@ pub(super) async fn handle(
         let (mut reader, mut writer) = tokio::io::split(stream);
         let client_cancel = CancellationToken::new();
         let grace_notify = Notify::new();
-        let owns_task = request.operation.is_call();
+        let owns_task = dispatch.owns_task;
         let mut sentinel_received = false;
         let mut grace_granted = false;
         let outer_deadline =
@@ -544,7 +576,7 @@ pub(super) async fn handle(
 
         let exec_fut = app.execute(
             &registry,
-            &request.operation,
+            dispatch,
             ExecuteContext {
                 deadlines,
                 dispatched: &dispatched,
@@ -556,32 +588,27 @@ pub(super) async fn handle(
         );
         tokio::pin!(exec_fut);
 
-        let result = loop {
+        let outcome = loop {
             tokio::select! {
                 biased;
                 _ = app.shutdown.cancelled() => {
-                    let mut stopping = Failure::new(
-                        4,
-                        "stopping",
-                        "daemon is stopping; interrupted calls are not replayed",
-                    )
-                    .uncertain(dispatched.load(Ordering::Acquire));
+                    let mut data = None;
                     if owns_task && polling_started.load(Ordering::Acquire) {
                         // Let the poller cancel its task and return the ID before teardown.
                         client_cancel.cancel();
                         match timeout(TASK_CANCEL_GRACE, &mut exec_fut).await {
-                            Ok(Err(err)) if err.kind == "cancelled" => stopping.data = err.data,
-                            Ok(result) => break result,
+                            Ok(Err(err)) if err.kind == "cancelled" => data = err.data,
+                            Ok(result) => break WaitOutcome::Completed(result),
                             Err(_) => {}
                         }
                     }
-                    break Err(stopping);
+                    break WaitOutcome::Stopping(data);
                 }
                 read_res = reader.read(&mut extra), if !sentinel_received => {
                     if (dispatched.load(Ordering::Acquire) || polling_started.load(Ordering::Acquire))
                         && let Some(result) = exec_fut.as_mut().now_or_never()
                     {
-                        break result;
+                        break WaitOutcome::Completed(result);
                     }
                     match read_res {
                         Ok(1) => {
@@ -596,12 +623,12 @@ pub(super) async fn handle(
                                 client_cancel.cancel();
                                 let _ = timeout(TASK_CANCEL_GRACE, &mut exec_fut).await;
                             }
-                            return;
+                            break WaitOutcome::Disconnected;
                         }
                         Ok(_) => unreachable!(),
                     }
                 }
-                result = &mut exec_fut => break result,
+                result = &mut exec_fut => break WaitOutcome::Completed(result),
                 () = grace_notify.notified(), if !unbounded_dual_clock && !grace_granted => {
                     grace_granted = true;
                     let _ = writer.write_all(&[0u8; 4]).await;
@@ -620,24 +647,16 @@ pub(super) async fn handle(
                         std::future::pending::<()>().await;
                     }
                 } => {
-                    break Err(Failure::new(
-                        5,
-                        "timeout",
-                        "request deadline exceeded, including queue and connection time; cancellation is not rollback",
-                    )
-                    .uncertain(dispatched.load(Ordering::Acquire)));
+                    break WaitOutcome::Timeout;
                 }
             }
         };
+        let dispatched = dispatched.load(Ordering::Acquire);
+        let Some(result) = outcome.response(dispatched) else {
+            return;
+        };
         let send_deadline = hard_deadline.filter(|_| result.is_ok());
-        send(
-            &mut writer,
-            &app,
-            result,
-            dispatched.load(Ordering::Acquire),
-            send_deadline,
-        )
-        .await;
+        send(&mut writer, &app, result, dispatched, send_deadline).await;
         return;
     }
 
@@ -645,7 +664,7 @@ pub(super) async fn handle(
         Duration::from_millis(remaining_total),
         app.execute(
             &registry,
-            &request.operation,
+            dispatch,
             ExecuteContext {
                 deadlines,
                 dispatched: &dispatched,
@@ -656,27 +675,20 @@ pub(super) async fn handle(
             &mut conn_permit,
         ),
     );
-    let result = tokio::select! {
+    let outcome = tokio::select! {
         biased;
-        _ = app.shutdown.cancelled() => Err(Failure::new(4,"stopping","daemon is stopping; interrupted calls are not replayed")
-            .uncertain(dispatched.load(Ordering::Acquire))),
-        // One request per connection; EOF or extra input abandons the in-flight operation.
-        _ = stream.read(&mut extra) => return,
+        _ = app.shutdown.cancelled() => WaitOutcome::Stopping(None),
+        _ = stream.read(&mut extra) => WaitOutcome::Disconnected,
         result = execute => match result {
-            Ok(result)=>result,
-            Err(_)=>Err(Failure::new(5,"timeout","request deadline exceeded, including queue and connection time; cancellation is not rollback")
-                .uncertain(dispatched.load(Ordering::Acquire))),
+            Ok(result) => WaitOutcome::Completed(result),
+            Err(_) => WaitOutcome::Timeout,
         },
     };
-    let send_deadline = hard_deadline.filter(|_| result.is_ok());
-    send(
-        &mut stream,
-        &app,
-        result,
-        dispatched.load(Ordering::Acquire),
-        send_deadline,
-    )
-    .await;
+    let dispatched = dispatched.load(Ordering::Acquire);
+    if let Some(result) = outcome.response(dispatched) {
+        let send_deadline = hard_deadline.filter(|_| result.is_ok());
+        send(&mut stream, &app, result, dispatched, send_deadline).await;
+    }
 }
 
 pub(super) fn is_fd_exhaustion_error(error: &io::Error) -> bool {
@@ -827,4 +839,41 @@ pub async fn run_with_options(
         return Err(error);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settled_response_keeps_recovery_data_and_dispatch_uncertainty() {
+        for dispatched in [true, false] {
+            for data in [None, Some(json!({"taskId":"owned"}))] {
+                let error = WaitOutcome::Stopping(data.clone())
+                    .response(dispatched)
+                    .unwrap()
+                    .err()
+                    .unwrap();
+                assert_eq!(error.kind, "stopping");
+                assert_eq!(error.outcome_unknown, dispatched);
+                assert_eq!(error.data, data);
+            }
+            let timed_out = WaitOutcome::Timeout
+                .response(dispatched)
+                .unwrap()
+                .err()
+                .unwrap();
+            assert_eq!(timed_out.code, 5);
+            assert_eq!(timed_out.outcome_unknown, dispatched);
+            assert!(WaitOutcome::Disconnected.response(dispatched).is_none());
+            let ready = Failure::new(3, "tool", "complete");
+            let result = WaitOutcome::Completed(Err(ready))
+                .response(dispatched)
+                .unwrap()
+                .err()
+                .unwrap();
+            assert_eq!(result.code, 3);
+            assert!(!result.outcome_unknown);
+        }
+    }
 }

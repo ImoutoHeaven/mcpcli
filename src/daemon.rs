@@ -3,6 +3,7 @@ mod dispatch;
 mod error;
 pub mod grep;
 mod state;
+mod task_wait;
 mod transport;
 
 #[cfg(test)]

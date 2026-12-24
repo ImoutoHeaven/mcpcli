@@ -97,7 +97,7 @@ done
         CallbackExecutor::new(sh(script), ExecMode::Stream, Duration::from_secs(10)).unwrap();
 
     exec.deliver(r#"{"heavy":true}"#).await.unwrap();
-    let captured_len = exec.worker.as_ref().unwrap().stderr.snapshot().len();
+    let captured_len = exec.worker.as_ref().unwrap().stderr_len();
     assert!(
         captured_len <= MAX_STDERR_BYTES,
         "stderr snapshot exceeded cap: {captured_len}"
@@ -245,5 +245,59 @@ async fn windows_stream_ack_timeout_reaps_job() {
 
     let err = exec.deliver(r#"{"hang":true}"#).await.unwrap_err();
     assert!(matches!(err, ExecError::Timeout { .. }), "got {err:?}");
+    assert_eq!(exec.worker_pid(), None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn overlong_ack_stops_a_blocked_write_and_retires_the_worker() {
+    let script = format!(
+        r#"i=0; while [ "$i" -lt 17 ]; do printf '%s' '{}'; i=$((i + 1)); done; exec sleep 60"#,
+        "x".repeat(4096)
+    );
+    let mut exec = CallbackExecutor::new(sh(&script), ExecMode::Stream, Duration::from_secs(5))
+        .unwrap()
+        .with_shutdown_grace(Duration::from_millis(100));
+    let event = format!(r#"{{"data":"{}"}}"#, "x".repeat(256 * 1024));
+    let error = exec.deliver(&event).await.unwrap_err();
+    assert!(
+        matches!(&error, ExecError::Io { source, .. }
+        if source.kind() == std::io::ErrorKind::InvalidData),
+        "{error:?}"
+    );
+    assert_eq!(exec.worker_pid(), None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dropped_delivery_cannot_ack_the_next_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("events");
+    let mut argv = sh(r#"
+IFS= read -r event || exit 1
+printf '%s\n' "$event" >> "$1"
+if [ "$event" = 1 ]; then
+  # Hold the first ACK until this worker sees EOF or an unexpected second event.
+  IFS= read -r next || printf 'closed\n' >> "$1"
+  printf '{"ok":true}\n'
+else
+  printf '{"ok":false,"error":"second"}\n'
+fi
+"#);
+    argv.extend(["callback".to_owned(), trace.to_str().unwrap().to_owned()]);
+    let mut exec = CallbackExecutor::new(argv, ExecMode::Stream, Duration::from_secs(5)).unwrap();
+    tokio::select! {
+        result = exec.deliver("1") => panic!("unexpected first reply: {result:?}"),
+        _ = async {
+            while !trace.exists() {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    assert!(matches!(
+        exec.deliver("2").await,
+        Err(ExecError::Rejected { message, .. }) if message == "second"
+    ));
+    assert_eq!(std::fs::read_to_string(trace).unwrap(), "1\nclosed\n2\n");
     assert_eq!(exec.worker_pid(), None);
 }

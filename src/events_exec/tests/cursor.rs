@@ -72,3 +72,27 @@ fn cursor_store_preserves_opaque_bytes_and_cleans_up_on_replace_failure() {
         .collect();
     assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
 }
+
+#[test]
+fn restart_reads_the_replacement_even_if_parent_sync_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CursorStore::new(dir.path().join("cursor"));
+    store.write("before").unwrap();
+    let error = store.write(&"x".repeat(64 * 1024 + 1)).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(std::fs::read(store.path()).unwrap(), b"before");
+
+    let error = store
+        .write_with_sync(" after ", |parent| {
+            assert_eq!(parent, dir.path());
+            assert_eq!(std::fs::read(store.path()).unwrap(), b" after ");
+            Err(std::io::Error::other("parent sync failed"))
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "parent sync failed");
+    assert_eq!(
+        CursorStore::new(store.path()).read().unwrap().as_deref(),
+        Some(" after ")
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}

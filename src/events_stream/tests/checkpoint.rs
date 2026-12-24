@@ -43,7 +43,10 @@ async fn auto_mode_downgrades_to_poll_handles_has_more_and_advances_cursor() {
 
     assert_eq!(
         transport.poll_cursors,
-        [(None, Some(60000)), (Some("b:1".into()), None)]
+        [
+            (None, Some(60000), Some(1)),
+            (Some("b:1".into()), None, Some(1))
+        ]
     );
     assert_eq!(store.read().unwrap().as_deref(), Some("b:2"));
     let rendered = String::from_utf8(out).unwrap();
@@ -122,7 +125,13 @@ async fn push_detects_dead_stream_advances_heartbeat_cursor_and_passes_midstream
 #[tokio::test]
 async fn delivered_cursor_preserves_empty_tokens_and_clears_null_or_omitted_tokens() {
     for mode in [StreamMode::Poll, StreamMode::Push] {
-        for cursor in [Some(json!("")), Some(Value::Null), None] {
+        for cursor in [
+            Some(json!("")),
+            Some(json!(" \t ")),
+            Some(Value::Null),
+            Some(json!(42)),
+            None,
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let store = CursorStore::new(dir.path().join("cursor"));
             store.write("old").unwrap();
@@ -166,4 +175,206 @@ async fn delivered_cursor_preserves_empty_tokens_and_clears_null_or_omitted_toke
             assert_eq!(store.read().unwrap(), expected, "mode={mode:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn malformed_poll_preserves_the_last_eligible_cursor_and_releases_the_response() {
+    for response in [
+        json!(null),
+        json!([]),
+        json!({"cursor":"new"}),
+        json!({"events":null,"cursor":"new"}),
+        json!({"events":{},"cursor":"new"}),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CursorStore::new(dir.path().join("cursor"));
+        store.write("old").unwrap();
+        let mut cfg = base_config(Some(store.clone()));
+        cfg.once = true;
+        let mut transport = MockTransport::default();
+        transport
+            .listed
+            .push(json!({"name":"pr.merged","delivery":["poll"]}));
+        transport.polls.extend([
+            json!({"events":[],"cursor":" kept ","hasMore":true}),
+            response,
+            json!({"events":[{"eventId":"later"}],"cursor":"end"}),
+        ]);
+        let mut out = Vec::new();
+        let error = run_stream(
+            &mut transport,
+            &cfg,
+            fast_timings(),
+            CancellationToken::new(),
+            Some(&mut out),
+        )
+        .await
+        .unwrap_err();
+        let failure = error.downcast_ref::<Failure>().unwrap();
+        assert_eq!((failure.code, failure.kind.as_str()), (4, "mcp_protocol"));
+        assert!(failure.rpc_error.is_none());
+        assert!(out.is_empty());
+        assert_eq!(std::fs::read(store.path()).unwrap(), b" kept ");
+        assert_eq!(transport.poll_cursors.len(), 2);
+        assert_eq!(transport.budget.used(), 0);
+        run_stream(
+            &mut transport,
+            &cfg,
+            fast_timings(),
+            CancellationToken::new(),
+            Some(&mut out),
+        )
+        .await
+        .unwrap();
+        assert_eq!(transport.poll_cursors[2].0.as_deref(), Some(" kept "));
+        assert_eq!(out, b"{\"eventId\":\"later\"}\n");
+        assert_eq!(store.read().unwrap().as_deref(), Some("end"));
+    }
+}
+
+#[tokio::test]
+async fn once_discards_the_tail_without_publishing_its_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CursorStore::new(dir.path().join("cursor"));
+    store.write("start").unwrap();
+    let mut cfg = base_config(Some(store.clone()));
+    cfg.mode = StreamMode::Poll;
+    cfg.once = true;
+    let mut transport = MockTransport::default();
+    let first = json!({"eventId":"one","cursor":"occurrence"});
+    transport.polls.extend([
+        json!({"events":[first,{"eventId":"two"}],"cursor":"tail"}),
+        json!({"events":[first],"cursor":"batch"}),
+    ]);
+    for expected in ["start", "batch"] {
+        let mut out = Vec::new();
+        run_stream(
+            &mut transport,
+            &cfg,
+            fast_timings(),
+            CancellationToken::new(),
+            Some(&mut out),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, format!("{first}\n").into_bytes());
+        assert_eq!(store.read().unwrap().as_deref(), Some(expected));
+        assert_eq!(transport.budget.used(), 0);
+    }
+    assert_eq!(
+        transport.poll_cursors,
+        vec![(Some("start".into()), None, Some(1)); 2]
+    );
+}
+
+#[tokio::test]
+async fn push_control_frames_commit_in_order_and_skip_unknown_error_and_terminated_cursors() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CursorStore::new(dir.path().join("cursor"));
+    store.write("start").unwrap();
+    let mut cfg = base_config(Some(store.clone()));
+    cfg.mode = StreamMode::Push;
+    cfg.once = true;
+    let mut transport = MockTransport::default();
+    let closed = CancellationToken::new();
+    transport.streams.push_back(VecDeque::from([
+        notification("active", json!({"cursor":"first"})),
+        notification("heartbeat", json!({"cursor":"next"})),
+        notification("error", json!({"cursor":"wrong"})),
+        notification("unknown", json!({"cursor":"wrong"})),
+        notification("terminated", json!({"cursor":"wrong"})),
+        MockStep::ExpectClose(closed.clone()),
+    ]));
+    let mut out = Vec::new();
+    let err = run_stream(
+        &mut transport,
+        &cfg,
+        fast_timings(),
+        CancellationToken::new(),
+        Some(&mut out),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<Failure>().unwrap().kind,
+        "stream_terminated"
+    );
+    assert!(out.is_empty());
+    assert_eq!(store.read().unwrap().as_deref(), Some("next"));
+    assert!(closed.is_cancelled());
+}
+
+#[tokio::test]
+async fn failed_checkpoint_closes_push_after_one_delivery_and_restart_reads_the_old_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CursorStore::new(dir.path().join("cursor"));
+    store.write("old").unwrap();
+    let mut cfg = base_config(Some(store.clone()));
+    cfg.mode = StreamMode::Push;
+    cfg.once = true;
+    let mut transport = MockTransport::default();
+    let closed = CancellationToken::new();
+    let event = json!({"cursor":"x".repeat(65537)});
+    transport.streams.extend([
+        VecDeque::from([
+            notification("event", event.clone()),
+            MockStep::ExpectClose(closed.clone()),
+        ]),
+        VecDeque::from([notification("event", json!({"cursor":"after"}))]),
+    ]);
+    let mut out = Vec::new();
+    let err = run_stream(
+        &mut transport,
+        &cfg,
+        fast_timings(),
+        CancellationToken::new(),
+        Some(&mut out),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(out, format!("{event}\n").into_bytes());
+    assert!(closed.is_cancelled());
+    assert_eq!(store.read().unwrap().as_deref(), Some("old"));
+    run_stream(
+        &mut transport,
+        &cfg,
+        fast_timings(),
+        CancellationToken::new(),
+        Some(&mut Vec::new()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        transport.stream_cursors,
+        vec![(Some("old".into()), None); 2]
+    );
+    assert_eq!(store.read().unwrap().as_deref(), Some("after"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn checkpoint_rechecks_before_mutation_and_accepts_an_absent_candidate() {
+    let mut cfg = base_config(None);
+    cfg.initial_cursor = Some("explicit".into());
+    let mut current = initial_cursor(&cfg).unwrap();
+    let empty = SourceUnit {
+        payloads: &[],
+        cursor: None,
+    };
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let err = persist_cursor(&cfg, &mut current, &empty, 0, &cancel).unwrap_err();
+    assert_eq!(err.downcast_ref::<Failure>().unwrap().code, 130);
+    assert_eq!(current.as_deref(), Some("explicit"));
+    let live = CancellationToken::new();
+    cfg.deadline = Some(Instant::now());
+    let err = persist_cursor(&cfg, &mut current, &empty, 0, &live).unwrap_err();
+    assert_eq!(err.downcast_ref::<Failure>().unwrap().code, 5);
+    assert_eq!(current.as_deref(), Some("explicit"));
+    cfg.deadline = None;
+    persist_cursor(&cfg, &mut current, &empty, 0, &live).unwrap();
+    assert_eq!(current, None);
 }

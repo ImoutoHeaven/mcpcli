@@ -1,4 +1,8 @@
 use super::*;
+use crate::events_exec::process::ProcessTree;
+#[cfg(unix)]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::timeout;
 
 #[cfg(unix)]
 #[tokio::test]
@@ -12,7 +16,7 @@ async fn failed_oneshot_stops_helpers_without_losing_exit_status() {
             .await
             .unwrap();
         let mut stderr = tree.take_stderr().unwrap();
-        let status = timeout(Duration::from_secs(3), tree.wait_exit(Ok(())))
+        let status = timeout(Duration::from_secs(3), tree.wait_exit(false))
             .await
             .unwrap()
             .unwrap();
@@ -36,15 +40,15 @@ async fn successful_or_already_reaped_oneshot_leaves_helpers_running() {
         let mut stdin = tree.take_stdin().unwrap();
         let mut stderr = tree.take_stderr().unwrap();
         if already_reaped {
-            tree.child.as_mut().unwrap().wait().await.unwrap();
+            tree.child().wait().await.unwrap();
             assert_eq!(
-                tree.wait_exit(Ok(())).await.unwrap_err().raw_os_error(),
+                tree.wait_exit(false).await.unwrap_err().raw_os_error(),
                 Some(libc::ECHILD)
             );
-            assert!(tree.group.is_none());
+            assert!(tree.group().is_none());
             tree.kill_tree(Duration::ZERO).await;
         } else {
-            assert!(tree.wait_exit(Ok(())).await.unwrap().success());
+            assert!(tree.wait_exit(false).await.unwrap().success());
         }
         stdin.write_all(b"done\n").await.unwrap();
         drop(stdin);
@@ -135,6 +139,8 @@ async fn stream_ack_timeout_reaps_process_tree() {
 mod callback_tree_tests {
     use super::*;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::{io, process::Stdio};
+    use tokio::io::{AsyncBufReadExt, BufReader};
     use windows_sys::Win32::{
         Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
         System::Threading::{
@@ -251,7 +257,7 @@ mod callback_tree_tests {
             }
             panic!(
                 "callback exited before reporting its worker: {:?}; stderr: {diagnostics}",
-                tree.child.as_mut().unwrap().try_wait().unwrap()
+                tree.child().try_wait().unwrap()
             );
         })
         .await
@@ -264,7 +270,7 @@ mod callback_tree_tests {
         for mode in [ExecMode::Oneshot, ExecMode::Stream] {
             let (mut tree, worker) = start_callback(mode).await;
             assert!(
-                timeout(Duration::from_millis(50), tree.wait_exit(Ok(())))
+                timeout(Duration::from_millis(50), tree.wait_exit(false))
                     .await
                     .is_err()
             );

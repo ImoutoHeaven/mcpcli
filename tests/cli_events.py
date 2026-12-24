@@ -117,6 +117,38 @@ def events_interrupts_bootstrap_and_active(f):
                 assert len(f.events("cancel", pid=observed["pid"], matched=True)) <= 1
 
 
+def check_poll_restart(f):
+    configure_events(f)
+    replies = f.root / "poll-reply.json"
+    f.settings["servers"]["state"]["args"].extend(["--poll-mode", "--poll-reply", str(replies)])
+    f.save_config()
+    cursor = f.root / "cursor"
+    before = " before "
+    for flags in (["--oneshot"], []):
+        stream = [*flags, "events", "stream", "state", "test.event",
+                  "--cursor-file", str(cursor), "--once"]
+        for fields in ({}, {"events": None}, {"events": {}}, {"events": []}):
+            batch = {"cursor": "next", "hasMore": False, **fields}
+            replies.write_text(json.dumps({before: batch}), encoding="utf-8")
+            cursor.write_bytes(before.encode())
+            start = len(f.events("poll"))
+            if fields.get("events") == []:
+                event = f.value(*stream, timeout=15000)
+                assert event["eventId"] == "poll-one", event
+                assert cursor.read_bytes() == b"poll-after"
+                expected = [before, "next"]
+            else:
+                error = f.fail(*stream, timeout=15000, code=4)
+                assert error["kind"] == "mcp_protocol", error
+                assert cursor.read_bytes() == before.encode()
+                expected = [before]
+            restart = cursor.read_bytes().decode()
+            replies.write_text("{}", encoding="utf-8")
+            assert f.value(*stream, timeout=15000)["eventId"] == "poll-one"
+            assert [p["cursor"] for p in f.events("poll")[start:]] == [*expected, restart]
+            assert cursor.read_bytes() == b"poll-after"
+
+
 def events_clean_sep3415_and_transport_header_rules(f):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import socketserver
@@ -212,3 +244,5 @@ def events_clean_sep3415_and_transport_header_rules(f):
     finally:
         srv.shutdown()
         srv.server_close()
+
+    check_poll_restart(f)

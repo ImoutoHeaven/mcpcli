@@ -625,7 +625,7 @@ async fn force_reset_cancels_call_already_queued_behind_active_call() {
     let mut active_permit = None;
     let active = app.execute(
         &snap,
-        &operation,
+        Dispatch::new(&operation),
         ExecuteContext {
             deadlines,
             dispatched: &active_dispatched,
@@ -654,7 +654,7 @@ async fn force_reset_cancels_call_already_queued_behind_active_call() {
     let mut queued_permit = None;
     let queued = app.execute(
         &snap,
-        &operation,
+        Dispatch::new(&operation),
         ExecuteContext {
             deadlines,
             dispatched: &queued_dispatched,
@@ -674,7 +674,7 @@ async fn force_reset_cancels_call_already_queued_behind_active_call() {
     let mut reset_permit = None;
     let reset = app.execute(
         &snap,
-        &reset_operation,
+        Dispatch::new(&reset_operation),
         ExecuteContext {
             deadlines,
             dispatched: &reset_dispatched,
@@ -718,7 +718,7 @@ async fn force_reset_cancels_call_already_queued_behind_active_call() {
     let (value, _, _) = app
         .execute(
             &snap,
-            &fresh_operation,
+            Dispatch::new(&fresh_operation),
             ExecuteContext {
                 deadlines,
                 dispatched: &fresh_dispatched,
@@ -769,25 +769,40 @@ async fn waiting_task_poll_and_cancel_leave_work_for_the_server_lock_holder() {
     let mut conn_permit = Some(connections.clone().acquire_owned().await.unwrap());
     let polling_started = AtomicBool::new(false);
     let cancel = CancellationToken::new();
-    let mut polling = Box::pin(app.poll_task_in_daemon(
-        server.clone(),
-        DaemonTaskPoll {
-            server: "on",
-            initial_conn_id: 0,
-            seed: None,
-            task_id: "task-1".into(),
-            owns_task: true,
-            deadlines: ExecuteDeadlines {
-                pre_dispatch: Instant::now() + Duration::from_secs(5),
-                call_idle: Duration::from_secs(5),
-                call_hard: None,
-            },
-            cancel: cancel.clone(),
-            polling_started: &polling_started,
-            grace_notify: None,
+    let params = |owns_task| DaemonTaskPoll {
+        server: "on",
+        initial_conn_id: 0,
+        seed: None,
+        task_id: "task-1".into(),
+        owns_task,
+        deadlines: ExecuteDeadlines {
+            pre_dispatch: Instant::now() + Duration::from_secs(5),
+            call_idle: Duration::from_secs(5),
+            call_hard: None,
         },
-        &mut conn_permit,
-    ));
+        cancel: cancel.clone(),
+        polling_started: &polling_started,
+        grace_notify: None,
+    };
+    let occupied = app
+        .task_waiters
+        .try_acquire_many(MAX_TASK_WAITERS as u32)
+        .unwrap();
+    for owns_task in [false, true] {
+        let error = app
+            .poll_task_in_daemon(server.clone(), params(owns_task), &mut conn_permit)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, "overload");
+        assert_eq!(error.outcome_unknown, owns_task);
+        assert_eq!(error.data, owns_task.then(|| json!({"taskId":"task-1"})));
+        assert!(!polling_started.load(Ordering::Acquire));
+        assert_eq!(connections.available_permits(), 0);
+    }
+    drop(occupied);
+
+    let mut polling =
+        Box::pin(app.poll_task_in_daemon(server.clone(), params(true), &mut conn_permit));
     assert!(poll_fn(|cx| Poll::Ready(polling.as_mut().poll(cx).is_pending())).await);
     assert!(polling_started.load(Ordering::Acquire));
     assert_eq!(connections.available_permits(), 1);

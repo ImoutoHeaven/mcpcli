@@ -90,6 +90,8 @@ struct MockState {
     tasks_cancel_calls: AtomicUsize,
     tasks_update_calls: AtomicUsize,
     tasks_get_calls: AtomicUsize,
+    task_polled: tokio::sync::Notify,
+    task_cancelled: tokio::sync::Notify,
     delay_tools_list_ms: AtomicUsize,
     cancel_delay_ms: AtomicUsize,
     oversize_resource_uri: Mutex<Option<String>>,
@@ -108,6 +110,8 @@ impl Default for MockState {
             tasks_cancel_calls: AtomicUsize::new(0),
             tasks_update_calls: AtomicUsize::new(0),
             tasks_get_calls: AtomicUsize::new(0),
+            task_polled: tokio::sync::Notify::new(),
+            task_cancelled: tokio::sync::Notify::new(),
             delay_tools_list_ms: AtomicUsize::new(0),
             cancel_delay_ms: AtomicUsize::new(0),
             oversize_resource_uri: Mutex::new(None),
@@ -814,6 +818,11 @@ async fn start_mock_mcp_server(state: Arc<MockState>) -> (String, tokio::task::J
                 };
                 let bytes = serde_json::to_vec(&resp).unwrap();
                 write_http_json(&mut socket, &bytes).await;
+                match method {
+                    "tasks/get" => state.task_polled.notify_one(),
+                    "tasks/cancel" => state.task_cancelled.notify_one(),
+                    _ => {}
+                }
             });
         }
     });
@@ -1337,6 +1346,57 @@ async fn daemon_stop_preserves_owned_task_id_and_leaves_observed_tasks_running()
         );
     }
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_client_eof_cancels_only_owned_tasks_after_poll_admission() {
+    for args in [
+        &["tasks", "get", "srv", "t-slow", "--wait"][..],
+        &["call", "srv", "task_slow"],
+    ] {
+        let owned = args[0] == "call";
+        let state = Arc::new(MockState::default());
+        let (url, server) = start_mock_mcp_server(state.clone()).await;
+        let (_tmp, cfg, run_dir) = make_temp_env("eof");
+        write_http_config(&cfg, &url);
+        let mut client = Command::new(bin())
+            .env("MCPCLI_RUNTIME_DIR", &run_dir)
+            .arg("--config")
+            .arg(&cfg)
+            .args(["--session", "eof", "--json", "--timeout", "10"])
+            .args(args)
+            .args(["--max-timeout", "30"])
+            .spawn()
+            .unwrap();
+
+        // Killing the client closes IPC without sending the cooperative cancellation byte.
+        let limit = Duration::from_secs(10);
+        let polled = tokio::time::timeout(limit, state.task_polled.notified()).await;
+        client.kill().unwrap();
+        client.wait().unwrap();
+        // Shutdown can cancel an owned task too, so require the upstream call before stopping.
+        let cancelled = owned
+            && tokio::time::timeout(limit, state.task_cancelled.notified())
+                .await
+                .is_ok();
+        let status = run_cli(&cfg, &run_dir, "eof", &["--json", "daemon", "status"]);
+        stop_daemon(&cfg, &run_dir, "eof");
+        server.abort();
+
+        polled.expect("daemon never polled the task");
+        assert!(status.status.success(), "{status:?}");
+        let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert_eq!(status["running"], true);
+        assert_eq!(cancelled, owned);
+        assert_eq!(
+            state.tools_call_calls.load(Ordering::SeqCst),
+            usize::from(owned)
+        );
+        assert_eq!(
+            state.tasks_cancel_calls.load(Ordering::SeqCst),
+            usize::from(owned)
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

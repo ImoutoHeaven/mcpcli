@@ -66,9 +66,18 @@ layers `L0` to `L8` (`layer(src) > layer(dst)`), enforced by `tests/dag_gate.rs`
 | `L3` | `runtime` | Local IPC client exchange and dual-clock cancellation |
 | `L4` | `media`, `auth` (`src/auth.rs` + `src/auth/{challenge,store,discovery,callback,manager}.rs`) | Private media cache and OAuth 2.1 client |
 | `L5` | `mcp` (`src/mcp.rs` + 12 submodules under `src/mcp/`) | Sole module allowed to reference `rmcp` |
-| `L6` | `daemon` (`src/daemon.rs` + `src/daemon/{error,state,dispatch,grep,transport}.rs`) | Long-lived connection host, cross-server grep orchestrator, and IPC server |
-| `L7` | `events_stream` | Foreground SEP-3415 event stream runner |
-| `L8` | `main` (`src/main.rs`, `src/cli.rs`, `src/cli/{args,output,input,offline,remote,resources,events}.rs`) | Binary-local CLI parsing, input budgeting, and output rendering (`resources.rs` and `remote.rs` have zero mutual imports; not exported in `src/lib.rs`) |
+| `L6` | `daemon` (`src/daemon.rs` + `src/daemon/{error,state,task_wait,dispatch,grep,transport}.rs`) | Long-lived connection host, cross-server grep orchestrator, and IPC server |
+| `L7` | `events_stream` | Source selection and batching, ordered delivery and cursor checkpoints |
+| `L8` | `main` (`src/main.rs`, `src/cli.rs`, `src/cli/{args,output,input,offline,remote,resources,events,finish}.rs`) | Binary-local CLI parsing, input budgeting, and output rendering (`resources.rs` and `remote.rs` have zero mutual imports; not exported in `src/lib.rs`) |
+
+At L2, `events_exec` separates cursor storage and child supervision from
+oneshot and stream acknowledgment. At L7, `events_stream` passes ordered
+source payloads to delivery. Only `checkpoint` updates the running cursor.
+At L6, dispatch classifies task ownership once. The transport settles the
+socket race and maps its outcome to a reply. `task_wait` owns waiter
+admission and passes poll and teardown callbacks to the MCP task poller.
+At L8, `cli` arbitrates signals. `finish` closes the returned connection
+and finalizes output and media without reissuing a command.
 
 `tests/dag_gate.rs` enforces six static gates over non-`#[cfg(test)]` tokens
 (skipping `*/tests.rs` and `tests/`):
@@ -918,8 +927,15 @@ line endings. Updates write to a private sibling temporary file
 (`.{name}.tmp-{pid}-{seq}-{rand}`, mode `0600` on Unix or owner-only DACL on
 Windows), call `sync_all`, atomically replace the target via
 `replace_file_with_retry`, and sync the parent directory (unlinking the
-temporary file on failure). Cursors advance only after `stdout` flush or
-callback acknowledgment succeeds, preserving at-least-once delivery.
+temporary file on failure). Push events advance the cursor after stdout flush
+or callback confirmation. Active and heartbeat frames can advance it directly.
+
+In poll mode, `events stream` requires an `events` array. A missing, null or
+non-array collection exits with `mcp_protocol` (4) before delivery or cursor
+mutation. A batch commits its response cursor after all occurrences succeed.
+An empty array qualifies immediately. If `--once` stops inside a batch,
+the cursor stays at the prior checkpoint. A restart can deliver duplicates.
+The standalone `events poll` command returns the original response.
 
 When `-- <CMD>...` is supplied, `CallbackExecutor` runs the callback with
 per-event deadline `--exec-timeout` in milliseconds (default
@@ -1154,7 +1170,7 @@ JSON on `stdout` and operational error diagnostics as `{"error": ...}` on
 on `stderr` remain text. Help, version, argument-parser diagnostics, and
 failures while initializing standard handles or the async runtime also retain
 their text format. Command handlers attach a typed `RenderKind` to `Output` in
-`src/cli/output.rs`, and `src/main.rs` delegates rendering to
+`src/cli/output.rs`, and `src/cli/finish.rs` delegates rendering to
 `Output::write_stdout`. All text output passes through
 `discovery::write_safe_text`, `discovery::write_single_line`,
 `discovery::write_text_json`, or `discovery::write_compact_text_json` to
@@ -1318,7 +1334,7 @@ placeholders used for recognized content blocks.
 | 130 | Interrupted by `SIGINT` or `Ctrl-C` |
 | 143 | Interrupted by `SIGTERM` or `Ctrl-Break` |
 
-`src/main.rs` captures `json_output` and `DiagnosticContext` (`server`, `tool`,
+`src/cli.rs` captures `json_output` and `DiagnosticContext` (`server`, `tool`,
 `is_call`) before moving `Cli` into `retain_cli_input` so early argument and
 memory errors honor the active output mode. Under `--json`, operational errors
 emit `{"error":{"code":...,"kind":...,"message":...}}` on `stderr` (with

@@ -10,6 +10,7 @@ use super::args::{
     DiagnosticContext, EventsCommand, ResourcesCommand, SkillCommand, load as load_cli_config,
     validate_call_max_timeout,
 };
+use super::entry;
 use super::input::{
     MAX_CLIENT_SECRET_BYTES, arguments, load_expected_schema, parse_kv_cli_arguments_with_stdin,
     read_argument_bytes, read_client_secret_line, retain_cli_input,
@@ -27,7 +28,6 @@ use super::output::{
 use super::remote::check_dispatch_budgets;
 use super::resources::validate_grep_args;
 use super::run;
-use crate::entry;
 use anyhow::Result;
 use clap::{CommandFactory, Parser};
 use mcpcli::{

@@ -1731,7 +1731,15 @@ fn all_multi_file_module_trees_have_no_cycles() {
     }
     trees.sort();
 
-    for expected in ["auth", "cli", "daemon", "mcp", "platform"] {
+    for expected in [
+        "auth",
+        "cli",
+        "daemon",
+        "events_exec",
+        "events_stream",
+        "mcp",
+        "platform",
+    ] {
         assert!(
             trees.iter().any(|t| t == expected),
             "expected multi-file module tree `src/{expected}/` to be checked, found: {trees:?}"

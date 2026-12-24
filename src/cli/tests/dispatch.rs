@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn signal_only_changes_cancelled_outcomes() {
+    use crate::cli::settle;
+
+    for code in [0, 3] {
+        let mut output = Output::json(json!({"isError": code == 3}));
+        output.code = code;
+        let output =
+            settle(Ok(output), Some(130)).cleanup(Some(Failure::new(1, "cleanup", "close failed")));
+        assert_eq!(output.code, if code == 0 { 1 } else { 3 });
+        assert_eq!(output.value.unwrap()["isError"], code == 3);
+        assert_eq!(output.diagnostic.unwrap().kind, "cleanup");
+    }
+
+    let cancelled = || Failure::new(4, "cancelled", "stopped").uncertain(true);
+    for result in [
+        Ok(Output::failure(cancelled().into())),
+        Err(cancelled().into()),
+    ] {
+        let output = settle(result, Some(143));
+        let failure = output.diagnostic.unwrap();
+        assert_eq!((output.code, failure.code), (143, 143));
+        assert!(failure.outcome_unknown);
+    }
+}
+
+#[test]
 fn cleanup_failure_does_not_replace_known_tool_error_exit() {
     let mut output = Output::json(json!({"isError":true}));
     output.code = 3;

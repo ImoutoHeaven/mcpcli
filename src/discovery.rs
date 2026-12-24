@@ -527,14 +527,14 @@ impl<W: Write> Write for SafeWriter<'_, W> {
 }
 
 pub fn write_text_json(stdout: &mut impl Write, value: &impl serde::Serialize) -> io::Result<()> {
-    serde_json::to_writer_pretty(SafeWriter(stdout), value).map_err(io::Error::other)
+    serde_json::to_writer_pretty(SafeWriter(stdout), value).map_err(io::Error::from)
 }
 
 pub fn write_compact_text_json<T: serde::Serialize + ?Sized>(
     out: &mut impl Write,
     value: &T,
 ) -> io::Result<()> {
-    serde_json::to_writer(SafeWriter(out), value).map_err(io::Error::other)
+    serde_json::to_writer(SafeWriter(out), value).map_err(io::Error::from)
 }
 
 pub fn safe_text(text: &str) -> String {

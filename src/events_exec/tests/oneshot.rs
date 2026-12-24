@@ -1,4 +1,7 @@
 use super::*;
+use crate::events_exec::process::is_broken_pipe;
+#[cfg(windows)]
+use std::io::{Read, Write};
 
 #[test]
 fn executor_rejects_empty_argv() {

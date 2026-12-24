@@ -102,7 +102,7 @@ impl Output {
             return Ok(());
         };
         if json_output {
-            serde_json::to_writer(&mut *stdout, value).map_err(std::io::Error::other)?;
+            serde_json::to_writer(&mut *stdout, value)?;
             return writeln!(stdout);
         }
         match &self.render {

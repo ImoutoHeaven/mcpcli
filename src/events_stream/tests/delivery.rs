@@ -307,3 +307,171 @@ async fn confirmed_callback_success_survives_bounded_eof_cleanup() {
         assert_eq!(store.read().unwrap().as_deref(), Some("after"));
     }
 }
+
+#[test]
+fn exhausted_line_budget_releases_the_serialization_buffer() {
+    let budget = ByteBudget::new(4);
+    let err = crate::events_stream::delivery::encode_line(&Value::Null, &budget).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<Failure>().unwrap().kind,
+        "memory_limit_exceeded"
+    );
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn broken_stdout_in_the_second_line_keeps_the_previous_checkpoint() {
+    use tokio::io::AsyncReadExt;
+    let dir = tempfile::tempdir().unwrap();
+    let store = CursorStore::new(dir.path().join("cursor"));
+    store.write("old").unwrap();
+    let mut cfg = base_config(Some(store.clone()));
+    cfg.mode = StreamMode::Poll;
+    let mut transport = MockTransport::default();
+    transport
+        .polls
+        .push_back(json!({"events":[1,234],"cursor":"new"}));
+    let (mut write, mut read) = tokio::io::duplex(1);
+    let run = run_stream(
+        &mut transport,
+        &cfg,
+        fast_timings(),
+        CancellationToken::new(),
+        Some(&mut write),
+    );
+    let read_first = async move {
+        let mut prefix = [0; 3];
+        read.read_exact(&mut prefix).await.unwrap();
+        assert_eq!(&prefix, b"1\n2");
+    };
+    let (result, ()) = tokio::join!(run, read_first);
+    assert_eq!(
+        result
+            .unwrap_err()
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert_eq!(store.read().unwrap().as_deref(), Some("old"));
+    assert_eq!(transport.poll_cursors.len(), 1);
+    assert_eq!(transport.budget.used(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn positive_ack_with_unread_input_requires_a_finished_write_before_checkpoint() {
+    for hold_open in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CursorStore::new(dir.path().join("cursor"));
+        store.write("start").unwrap();
+        let attempts = dir.path().join("attempts");
+        let mut cfg = base_config(Some(store.clone()));
+        cfg.mode = StreamMode::Push;
+        cfg.once = true;
+        cfg.exec_mode = ExecMode::Stream;
+        cfg.callback_argv = Some(vec![
+            crate::platform::TEST_SH.into(),
+            "-c".into(),
+            r#"printf '{"ok":true,"cursor":"untrusted"}\n'
+printf 'ack\n' >> "$1"
+if [ "$2" = wait ]; then exec sleep 60; fi
+"#
+            .into(),
+            "callback".into(),
+            attempts.to_string_lossy().into_owned(),
+            if hold_open { "wait" } else { "exit" }.into(),
+        ]);
+        if hold_open {
+            // The command deadline expires before the attempt can time out and retry.
+            cfg.deadline = Some(Instant::now() + Duration::from_millis(1500));
+        }
+        let mut transport = MockTransport::default();
+        let closed = CancellationToken::new();
+        transport.streams.push_back(VecDeque::from([
+            notification(
+                "event",
+                json!({"cursor":"upstream","data":"x".repeat(256*1024)}),
+            ),
+            MockStep::ExpectClose(closed.clone()),
+        ]));
+        let run = run_stream(
+            &mut transport,
+            &cfg,
+            fast_timings(),
+            CancellationToken::new(),
+            None,
+        )
+        .await;
+        let expected = if hold_open {
+            assert_eq!(run.unwrap_err().downcast_ref::<Failure>().unwrap().code, 5);
+            "start"
+        } else {
+            run.unwrap();
+            assert!(Instant::now() < cfg.deadline.unwrap());
+            "upstream"
+        };
+        assert!(closed.is_cancelled());
+        assert_eq!(std::fs::read(attempts).unwrap(), b"ack\n");
+        assert_eq!(store.read().unwrap().as_deref(), Some(expected));
+        assert_eq!(transport.budget.used(), 0);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rejected_line_is_retried_before_the_next_payload_and_ack_cursor_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CursorStore::new(dir.path().join("cursor"));
+    store.write("start").unwrap();
+    let attempts = dir.path().join("attempts");
+    let mut cfg = base_config(Some(store.clone()));
+    cfg.mode = StreamMode::Poll;
+    cfg.exec_mode = ExecMode::Stream;
+    cfg.callback_argv = Some(vec![
+        crate::platform::TEST_SH.into(),
+        "-c".into(),
+        r#"while IFS= read -r line; do
+    if [ ! -s "$1" ]; then
+        printf '%s\n' "$line" >> "$1"
+        printf '{"ok":false}\n'
+        exit 0
+    fi
+    printf '%s\n' "$line" >> "$1"
+    printf '{"ok":true,"cursor":"untrusted"}\n'
+done"#
+            .into(),
+        "callback".into(),
+        attempts.to_string_lossy().into_owned(),
+    ]);
+    let mut transport = MockTransport::default();
+    let first = json!({"cursor":"a","n":1});
+    let second = json!({"cursor":"b","n":2});
+    transport.polls.extend([
+        json!({"events":[first,second],"cursor":"batch","hasMore":true}),
+        json!({"cursor":"bad"}),
+    ]);
+    let err = run_stream(
+        &mut transport,
+        &cfg,
+        fast_timings(),
+        CancellationToken::new(),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.downcast_ref::<Failure>().unwrap().kind, "mcp_protocol");
+    assert_eq!(
+        std::fs::read_to_string(attempts).unwrap(),
+        format!("{first}\n{first}\n{second}\n")
+    );
+    assert_eq!(store.read().unwrap().as_deref(), Some("batch"));
+    assert_eq!(
+        transport.poll_cursors,
+        [
+            (Some("start".into()), None, None),
+            (Some("batch".into()), None, None)
+        ]
+    );
+    assert_eq!(transport.budget.used(), 0);
+}

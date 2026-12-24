@@ -463,6 +463,16 @@ sys.exit(1)
 
 
 def stdout_failure_uses_selected_diagnostic_format(f):
+    for flags in ([], ["--json"]):
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as closed:
+            result = subprocess.run(
+                f.command(*flags, "skills", "builtin"),
+                stdin=subprocess.DEVNULL, stdout=closed, stderr=subprocess.PIPE,
+                env=f.env, timeout=15, check=False,
+            )
+        assert result.returncode == 1 and not result.stderr, result
     if not LINUX:
         raise CaseSkipped("requires Linux /dev/full to exercise stdout write failure")
     for flags in ([], ["--json"]):

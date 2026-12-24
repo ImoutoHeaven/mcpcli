@@ -672,7 +672,7 @@ async fn queued_events_do_not_block_an_earlier_ordinary_request() {
     let mut ordinary_permit = None;
     let mut ordinary = Box::pin(app.execute(
         &snap,
-        &operation,
+        Dispatch::new(&operation),
         ExecuteContext {
             deadlines,
             dispatched: &dispatched,
@@ -696,7 +696,7 @@ async fn queued_events_do_not_block_an_earlier_ordinary_request() {
         .map(|(op, permit)| {
             Box::pin(app.execute(
                 &snap,
-                op,
+                Dispatch::new(op),
                 ExecuteContext {
                     deadlines,
                     dispatched: &dispatched,
@@ -874,10 +874,10 @@ async fn http_session_404_marks_server_lost_and_cancels_stream_tokens() {
     let err = app
         .execute(
             &snap,
-            &Operation::Tools {
+            Dispatch::new(&Operation::Tools {
                 server: "srv".into(),
                 refresh: false,
-            },
+            }),
             ExecuteContext {
                 deadlines,
                 dispatched: &dispatched,
@@ -898,9 +898,9 @@ async fn http_session_404_marks_server_lost_and_cancels_stream_tokens() {
     let next_err = app
         .execute(
             &snap,
-            &Operation::Server {
+            Dispatch::new(&Operation::Server {
                 server: "srv".into(),
-            },
+            }),
             ExecuteContext {
                 deadlines,
                 dispatched: &dispatched,
