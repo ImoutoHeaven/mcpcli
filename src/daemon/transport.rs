@@ -378,7 +378,7 @@ async fn handle_events_stream(
 
 enum WaitOutcome {
     Completed(ExecutionOutcome),
-    Stopping(Option<serde_json::Value>),
+    Stopping(Option<Failure>),
     Timeout,
     Disconnected,
 }
@@ -388,13 +388,12 @@ impl WaitOutcome {
         let failure = match self {
             Self::Disconnected => return None,
             Self::Completed(result) => return Some(result),
-            Self::Stopping(data) => {
-                let mut stopping = Failure::new(
-                    4,
-                    "stopping",
-                    "daemon is stopping; interrupted calls are not replayed",
-                );
-                stopping.data = data;
+            Self::Stopping(cancelled) => {
+                let mut stopping = cancelled.unwrap_or_else(|| Failure::new(4, "", ""));
+                stopping.code = 4;
+                stopping.kind = "stopping".into();
+                stopping.message = "daemon is stopping; interrupted calls are not replayed".into();
+                stopping.rpc_error = None;
                 stopping
             }
             Self::Timeout => Failure::new(
@@ -592,17 +591,17 @@ pub(super) async fn handle(
             tokio::select! {
                 biased;
                 _ = app.shutdown.cancelled() => {
-                    let mut data = None;
+                    let mut cancelled = None;
                     if owns_task && polling_started.load(Ordering::Acquire) {
                         // Let the poller cancel its task and return the ID before teardown.
                         client_cancel.cancel();
                         match timeout(TASK_CANCEL_GRACE, &mut exec_fut).await {
-                            Ok(Err(err)) if err.kind == "cancelled" => data = err.data,
+                            Ok(Err(err)) if err.kind == "cancelled" => cancelled = Some(err),
                             Ok(result) => break WaitOutcome::Completed(result),
                             Err(_) => {}
                         }
                     }
-                    break WaitOutcome::Stopping(data);
+                    break WaitOutcome::Stopping(cancelled);
                 }
                 read_res = reader.read(&mut extra), if !sentinel_received => {
                     if (dispatched.load(Ordering::Acquire) || polling_started.load(Ordering::Acquire))
@@ -849,7 +848,13 @@ mod tests {
     fn settled_response_keeps_recovery_data_and_dispatch_uncertainty() {
         for dispatched in [true, false] {
             for data in [None, Some(json!({"taskId":"owned"}))] {
-                let error = WaitOutcome::Stopping(data.clone())
+                let budget = crate::budget::ByteBudget::new(15);
+                let cancelled = data.clone().map(|data| {
+                    let mut failure = Failure::new(4, "cancelled", "interrupted");
+                    failure.data = Some(data);
+                    failure.retain_task_id(budget.try_acquire(15).unwrap())
+                });
+                let error = WaitOutcome::Stopping(cancelled)
                     .response(dispatched)
                     .unwrap()
                     .err()
@@ -857,6 +862,9 @@ mod tests {
                 assert_eq!(error.kind, "stopping");
                 assert_eq!(error.outcome_unknown, dispatched);
                 assert_eq!(error.data, data);
+                assert_eq!(budget.used(), if data.is_some() { 5 } else { 0 });
+                drop(error);
+                assert_eq!(budget.used(), 0);
             }
             let timed_out = WaitOutcome::Timeout
                 .response(dispatched)

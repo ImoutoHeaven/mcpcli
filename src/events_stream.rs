@@ -14,11 +14,11 @@ pub use source::{
 };
 
 use crate::{
-    budget::Leased,
+    budget::{ByteBudget, Leased},
     mcp::{PollEventsParams, StreamEventsParams},
 };
 use anyhow::Result;
-use checkpoint::{initial_cursor, persist_cursor};
+use checkpoint::{Cursor, initial_cursor, persist_cursor};
 use common::{
     check_running, format_stream_warning, jittered_duration, next_backoff, remaining_budget,
     sleep_interruptible, wait_for_command,
@@ -46,7 +46,7 @@ pub async fn run_stream<T: EventTransport>(
     stdout_override: Option<&mut (dyn AsyncWrite + Unpin + Send)>,
 ) -> Result<()> {
     check_running(config.deadline, &cancel)?;
-    let mut current_cursor = initial_cursor(config)?;
+    let mut current_cursor = initial_cursor(config, ByteBudget::global())?;
     let mut sink = Sink::new(config, stdout_override)?;
     let outcome = run_stream_inner(
         transport,
@@ -66,7 +66,7 @@ async fn run_stream_inner<T: EventTransport>(
     config: &StreamConfig,
     timings: StreamTimings,
     cancel: &CancellationToken,
-    current_cursor: &mut Option<String>,
+    current_cursor: &mut Cursor,
     sink: &mut Sink<'_>,
 ) -> Result<()> {
     let deadline = config.deadline;
@@ -113,7 +113,7 @@ async fn deliver_unit(
     config: &StreamConfig,
     timings: StreamTimings,
     cancel: &CancellationToken,
-    current_cursor: &mut Option<String>,
+    current_cursor: &mut Cursor,
     sink: &mut Sink<'_>,
 ) -> Result<bool> {
     let mut delivered = 0;
@@ -125,7 +125,14 @@ async fn deliver_unit(
             break;
         }
     }
-    persist_cursor(config, current_cursor, &unit, delivered, cancel)?;
+    persist_cursor(
+        config,
+        current_cursor,
+        &unit,
+        delivered,
+        cancel,
+        ByteBudget::global(),
+    )?;
     Ok(config.once && delivered > 0)
 }
 
@@ -144,7 +151,7 @@ async fn run_poll_loop<T: EventTransport>(
     config: &StreamConfig,
     timings: StreamTimings,
     cancel: &CancellationToken,
-    current_cursor: &mut Option<String>,
+    current_cursor: &mut Cursor,
     sink: &mut Sink<'_>,
 ) -> Result<()> {
     let deadline = config.deadline;
@@ -212,7 +219,7 @@ async fn run_push_loop<T: EventTransport>(
     config: &StreamConfig,
     timings: StreamTimings,
     cancel: &CancellationToken,
-    current_cursor: &mut Option<String>,
+    current_cursor: &mut Cursor,
     sink: &mut Sink<'_>,
 ) -> Result<()> {
     let deadline = config.deadline;
@@ -272,11 +279,18 @@ async fn run_push_loop<T: EventTransport>(
                 };
 
                 let step_wait = remaining_budget(idle_wait, deadline)?;
-                let frame_res =
+                // Tokio polls an immediately ready item before its timeout. A backlog
+                // of pre-active frames must not extend the absolute handshake deadline.
+                let frame_res = if step_wait.is_zero() {
+                    None
+                } else {
                     wait_for_command(deadline, cancel, timeout(step_wait, channel.next_item()))
-                        .await?;
+                        .await?
+                        .ok()
+                        .filter(|_| active_received || Instant::now() < handshake_deadline)
+                };
                 let item = match frame_res {
-                    Err(_) => {
+                    None => {
                         check_running(deadline, cancel)?;
                         reconnect_reason = if active_received {
                             format!(
@@ -291,18 +305,18 @@ async fn run_push_loop<T: EventTransport>(
                         };
                         break;
                     }
-                    Ok(Err(err)) => {
+                    Some(Err(err)) => {
                         if is_fatal_error(&err) {
                             return Err(err);
                         }
                         reconnect_reason = format!("stream read error: {err:#}");
                         break;
                     }
-                    Ok(Ok(None)) => {
+                    Some(Ok(None)) => {
                         reconnect_reason = "event stream closed by server".to_owned();
                         break;
                     }
-                    Ok(Ok(Some(item))) => item,
+                    Some(Ok(Some(item))) => item,
                 };
                 let (item, lease) = item.into_parts();
                 let notification = match item {

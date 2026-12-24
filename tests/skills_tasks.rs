@@ -523,7 +523,8 @@ async fn start_mock_mcp_server(state: Arc<MockState>) -> (String, tokio::task::J
                             *c
                         };
                         match task_id {
-                            "t-ok" => json!({
+                            // Return a valid result for the wrong task when asked for t-mismatch.
+                            "t-ok" | "t-mismatch" => json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "result": {
@@ -1301,6 +1302,57 @@ async fn tasks_call_transparent_poll_detach_update_cancel_custom_result_and_medi
 
     stop_daemon(&cfg, &run_dir, "tk");
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tasks_reject_another_tasks_result_without_replay_or_cancel() {
+    let state = Arc::new(MockState::default());
+    let (url, server) = start_mock_mcp_server(state.clone()).await;
+    let (_tmp, cfg, run_dir) = make_temp_env("task-id");
+    write_http_config(&cfg, &url);
+
+    for oneshot in [true, false] {
+        for command in [
+            &["tasks", "get", "srv", "t-mismatch"][..],
+            &["tasks", "get", "srv", "t-mismatch", "--wait"],
+            &[
+                "call",
+                "srv",
+                "task_slow",
+                "task_id=t-mismatch",
+                "poll_ms:=50",
+            ],
+        ] {
+            let owned = command[0] == "call";
+            let mut args = vec!["--json", "--timeout", "10"];
+            if oneshot {
+                args.push("--oneshot");
+            }
+            args.extend_from_slice(command);
+            let out = run_cli(&cfg, &run_dir, "task-id", &args);
+            assert_eq!(out.status.code(), Some(4), "{args:?} {out:?}");
+            assert!(out.stdout.is_empty());
+            let diagnostic = String::from_utf8(out.stderr).unwrap();
+            let err: Value = serde_json::from_str(&diagnostic).unwrap();
+            let error = &err["error"];
+            assert_eq!(error["kind"], "mcp_protocol", "{err}");
+            let mut expected = json!({"taskId": "t-mismatch"});
+            if command.contains(&"--wait") {
+                // Observed waits retain the poller's initial status on a failed first poll.
+                expected["status"] = json!("working");
+            }
+            assert_eq!(error["data"], expected);
+            assert_eq!(error["outcome_unknown"] == true, owned);
+            assert!(!diagnostic.contains("t-ok"));
+            assert!(!diagnostic.contains("task done"));
+        }
+    }
+    stop_daemon(&cfg, &run_dir, "task-id");
+    server.abort();
+    assert_eq!(state.tools_call_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(state.tasks_get_calls.load(Ordering::SeqCst), 6);
+    assert_eq!(state.task_polls.lock().unwrap()["t-mismatch"], 6);
+    assert_eq!(state.tasks_cancel_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

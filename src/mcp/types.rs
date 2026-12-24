@@ -18,7 +18,7 @@ use rmcp::{
     },
     service::{Peer, PeerRequestOptions},
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -270,14 +270,41 @@ pub struct TaskSeed {
     pub ttl_ms: Option<u64>,
 }
 
-impl TaskSeed {
-    pub(super) fn from_create_task_result(res: &CreateTaskResult) -> Self {
-        Self {
-            task_id: res.task.task_id.clone(),
+impl CallOutcome {
+    pub(super) fn from_create_task_result(
+        res: CreateTaskResult,
+        value: Value,
+        mut lease: ByteLease,
+    ) -> Result<Self, McpOpError> {
+        let seed = TaskSeed {
+            task_id: res.task.task_id,
             status: TaskStatusKind::from_rmcp(res.task.status),
             poll_interval_ms: res.task.poll_interval_ms,
             ttl_ms: res.task.ttl_ms,
+        };
+        // The lossless response and typed ID now both belong to the application.
+        if !lease.try_grow(seed.task_id.capacity()) {
+            drop(value);
+            return Err(seed.memory_error(lease));
         }
+        Ok(Self::Task { seed, value, lease })
+    }
+}
+
+impl TaskSeed {
+    pub(super) fn memory_error(self, mut lease: ByteLease) -> McpOpError {
+        let mut failure = McpOpError::new(
+            1,
+            "memory_limit_exceeded",
+            "Task created but its identifier exceeds the active memory limit. The call was not retried.",
+        ).uncertain(true);
+        let id = self.task_id.into_boxed_str().into_string();
+        lease.shrink_to(id.capacity());
+        let mut data = Map::new();
+        data.insert("taskId".into(), Value::String(id));
+        failure.data = Some(Box::new(Value::Object(data)));
+        failure.lease = Some(Arc::new(lease));
+        failure
     }
 }
 

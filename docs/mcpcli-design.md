@@ -100,9 +100,9 @@ and finalizes output and media without reissuing a command.
   `skills -> {types, ingress, connection, resources}`,
   `tasks -> {types, ingress, connection}`).
 - Root-inclusive (`include_root = true`) Tarjan SCC checks cover every
-  multi-file module tree under `src/` (`platform`, `auth`, `mcp`, `daemon`, and
-  binary-local `cli`), keeping each root facade strictly above its child
-  submodules with zero cycles.
+  multi-file module tree under `src/` (`platform`, `auth`, `mcp`, `daemon`,
+  `events_exec`, `events_stream`, and binary-local `cli`). Each root sits above its
+  children, with no dependency cycles.
 - `MAX_PROD_LINES = 1500` bounds non-test production lines per file across all
   non-test `.rs` files under `src/`, computed by subtracting `#[cfg(test)]`
   item line spans from total file lines.
@@ -637,6 +637,10 @@ and Stage 2:
   `+5s` only when Stage 1b received the task-polling marker; requests that never
   entered task polling retain the original deadline.
 
+Both direct and daemon clients check the task ID in each `tasks/get` response
+before using its status or publishing its result. A mismatch fails with
+`mcp_protocol` (4) and preserves the requested ID for recovery.
+
 For `uses_dual_clock()` requests, the daemon splits the IPC stream into
 `(reader, writer)` before execution so it can distinguish a 1-byte cooperative
 cancellation sentinel (`&[0u8]`, `Ok(1)`) from an actual client disconnect
@@ -911,7 +915,8 @@ committed cursor. The daemon bounds concurrent streams at
 `MAX_EVENT_STREAMS = 32`; foreground handshakes cap at
 `ACTIVE_HANDSHAKE_TIMEOUT = 30s`, poll intervals enforce
 `MIN_POLL_INTERVAL_MS = 1000`, and transient stream reconnects apply exponential
-backoff from `INITIAL_BACKOFF = 1s` to `MAX_BACKOFF = 60s`.
+backoff from `INITIAL_BACKOFF = 1s` to `MAX_BACKOFF = 60s`. An active frame
+arriving at or after the handshake deadline cannot revive an expired channel.
 
 `events stream` emits pure SEP-3415 `EventOccurrence` objects (`eventId`,
 `name`, `timestamp`, `data`, and optional `cursor`) as NDJSON lines on `stdout`
@@ -929,6 +934,8 @@ Windows), call `sync_all`, atomically replace the target via
 `replace_file_with_retry`, and sync the parent directory (unlinking the
 temporary file on failure). Push events advance the cursor after stdout flush
 or callback confirmation. Active and heartbeat frames can advance it directly.
+The retained cursor counts against the active byte budget even without a file.
+Replacement reserves its own bytes before either cursor changes.
 
 In poll mode, `events stream` requires an `events` array. A missing, null or
 non-array collection exits with `mcp_protocol` (4) before delivery or cursor

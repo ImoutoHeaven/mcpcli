@@ -216,6 +216,8 @@ pub struct Failure {
     pub data: Option<Value>,
     #[serde(skip)]
     pub(crate) lease: Option<Arc<ByteLease>>,
+    #[serde(skip)]
+    task_id_lease: Option<Arc<ByteLease>>,
 }
 impl Failure {
     pub fn new(code: i32, kind: &str, message: impl Into<String>) -> Self {
@@ -227,8 +229,24 @@ impl Failure {
             rpc_error: None,
             data: None,
             lease: None,
+            task_id_lease: None,
         }
     }
+
+    /// Transfer the recovery ID's share of a completed task wait to its diagnostic.
+    pub fn retain_task_id(mut self, mut wait: ByteLease) -> Self {
+        // A task snapshot or a mismatched ID already carries its own charge.
+        // A JSON-RPC error owns only the remote payload, before the poller adds the ID.
+        let rpc_only = self.kind == "mcp_protocol" && self.rpc_error.is_some();
+        if (self.lease.is_none() || rpc_only)
+            && let Some(Value::String(id)) = self.data.as_ref().and_then(|data| data.get("taskId"))
+        {
+            wait.shrink_to(id.capacity());
+            self.task_id_lease = Some(Arc::new(wait));
+        }
+        self
+    }
+
     pub fn uncertain(mut self, uncertain: bool) -> Self {
         self.outcome_unknown = uncertain;
         self
@@ -505,6 +523,33 @@ fn parse_frame_body<T: DeserializeOwned>(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn owned_wait_errors_keep_the_recovery_id_and_any_rpc_payload_charged_once() {
+        use serde_json::json;
+        let budget = ByteBudget::new(128);
+        for (kind, rpc, existing, expected) in [
+            ("overload", false, 0, 5),
+            ("timeout", false, 0, 5),
+            ("cancelled", false, 0, 5),
+            ("mcp_protocol", false, 0, 5), // missing result
+            ("mcp_protocol", false, 5, 5), // mismatch with the original ID lease
+            ("mcp_protocol", true, 64, 69),
+            ("task_failed", true, 64, 64),
+            ("input_required", false, 64, 64),
+        ] {
+            let mut error = Failure::new(4, kind, "task wait failed").uncertain(true);
+            error.data = Some(json!({"taskId":"owned"}));
+            error.rpc_error = rpc.then(|| Arc::new(json!({"code": -32000, "message":"failed"})));
+            error.lease = (existing > 0).then(|| Arc::new(budget.try_acquire(existing).unwrap()));
+            let wire = serde_json::to_vec(&error).unwrap();
+            let error = error.retain_task_id(budget.try_acquire(15).unwrap());
+            assert_eq!(budget.used(), expected, "{kind} {rpc} {existing}");
+            assert_eq!(serde_json::to_vec(&error).unwrap(), wire);
+            drop(error);
+            assert_eq!(budget.used(), 0);
+        }
+    }
 
     async fn read_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(
         reader: &mut R,

@@ -359,22 +359,71 @@ async fn failed_checkpoint_closes_push_after_one_delivery_and_restart_reads_the_
 async fn checkpoint_rechecks_before_mutation_and_accepts_an_absent_candidate() {
     let mut cfg = base_config(None);
     cfg.initial_cursor = Some("explicit".into());
-    let mut current = initial_cursor(&cfg).unwrap();
+    let budget = ByteBudget::new(128);
+    let mut current = initial_cursor(&cfg, &budget).unwrap();
     let empty = SourceUnit {
         payloads: &[],
         cursor: None,
     };
     let cancel = CancellationToken::new();
     cancel.cancel();
-    let err = persist_cursor(&cfg, &mut current, &empty, 0, &cancel).unwrap_err();
+    let err = persist_cursor(&cfg, &mut current, &empty, 0, &cancel, &budget).unwrap_err();
     assert_eq!(err.downcast_ref::<Failure>().unwrap().code, 130);
     assert_eq!(current.as_deref(), Some("explicit"));
     let live = CancellationToken::new();
     cfg.deadline = Some(Instant::now());
-    let err = persist_cursor(&cfg, &mut current, &empty, 0, &live).unwrap_err();
+    let err = persist_cursor(&cfg, &mut current, &empty, 0, &live, &budget).unwrap_err();
     assert_eq!(err.downcast_ref::<Failure>().unwrap().code, 5);
     assert_eq!(current.as_deref(), Some("explicit"));
     cfg.deadline = None;
-    persist_cursor(&cfg, &mut current, &empty, 0, &live).unwrap();
-    assert_eq!(current, None);
+    persist_cursor(&cfg, &mut current, &empty, 0, &live, &budget).unwrap();
+    assert!(current.is_none());
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn a_retained_cursor_is_charged_before_either_copy_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CursorStore::new(dir.path().join("cursor"));
+    store.write("old").unwrap();
+    let mut cfg = base_config(Some(store.clone()));
+    cfg.initial_cursor = Some("old".into());
+    let budget = ByteBudget::new(7);
+    let mut current = initial_cursor(&cfg, &budget).unwrap();
+    let cancel = CancellationToken::new();
+    // The file format error takes precedence over the smaller live-memory budget.
+    let too_long = "x".repeat(65_537);
+    let mut unit = SourceUnit {
+        payloads: &[],
+        cursor: Some(&too_long),
+    };
+    let error = persist_cursor(&cfg, &mut current, &unit, 0, &cancel, &budget).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    unit.cursor = Some("large");
+    let error = persist_cursor(&cfg, &mut current, &unit, 0, &cancel, &budget).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<Failure>().unwrap().kind,
+        "memory_limit_exceeded"
+    );
+    assert_eq!(current.as_deref(), Some("old"));
+    assert_eq!(store.read().unwrap().as_deref(), Some("old"));
+    assert_eq!(budget.used(), 3);
+    unit.cursor = Some("next");
+    persist_cursor(&cfg, &mut current, &unit, 0, &cancel, &budget).unwrap();
+    assert_eq!(store.read().unwrap().as_deref(), Some("next"));
+    assert_eq!(budget.used(), 4);
+    // Equal values need no room for a second copy.
+    persist_cursor(&cfg, &mut current, &unit, 0, &cancel, &budget).unwrap();
+    cfg.cursor_file = None;
+    let response = json!({"events":[], "cursor": "mem"});
+    let batch = poll_batch(&response).unwrap();
+    persist_cursor(&cfg, &mut current, &batch.unit, 0, &cancel, &budget).unwrap();
+    drop(response);
+    assert_eq!(current.as_deref(), Some("mem"));
+    assert_eq!(budget.used(), 3);
+    drop(current);
+    assert_eq!(budget.used(), 0);
 }

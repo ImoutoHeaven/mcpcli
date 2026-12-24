@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use rmcp::model::{CancelTaskParams, GetTaskParams, InputResponses, UpdateTaskParams};
+use rmcp::model::{CancelTaskParams, GetTaskParams, InputResponses, Task, UpdateTaskParams};
 use serde_json::{Map, Value};
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
@@ -41,6 +41,91 @@ pub struct TaskPollBudgets {
     pub hard_deadline: Option<Instant>,
 }
 
+impl TaskSeed {
+    /// A detached call forwards only the raw task response.
+    pub fn discard(self, lease: &mut ByteLease) {
+        release_task_id(self.task_id, lease);
+    }
+
+    /// After dropping the creation response, reuse its lease for the seed, the ID
+    /// borrowed by both callbacks, and the owned ID passed to poll_task_to_completion.
+    pub fn retain_for_poll(
+        self,
+        mut lease: ByteLease,
+    ) -> Result<(Self, String, ByteLease), Failure> {
+        let bytes = self.task_id.capacity() + 2 * self.task_id.len();
+        if !lease.try_grow(bytes.saturating_sub(lease.bytes())) {
+            return Err(self.memory_error(lease));
+        }
+        lease.shrink_to(bytes);
+        let id = self.task_id.clone();
+        Ok((self, id, lease))
+    }
+}
+
+/// Release the typed ID when forwarding only the raw task response.
+fn release_task_id(id: String, lease: &mut ByteLease) {
+    let bytes = id.capacity();
+    drop(id);
+    lease.shrink_by(bytes);
+}
+
+impl TaskSnapshot {
+    /// Forward the original tasks/get payload without the typed ID.
+    pub fn into_response(mut self) -> (Value, ByteLease) {
+        release_task_id(self.task_id, &mut self.lease);
+        (self.value, self.lease)
+    }
+
+    /// An owned tool call returns only the completed task's result.
+    pub fn into_call_result(mut self) -> Result<(Value, ByteLease), Failure> {
+        if let Some(result) = self.value.as_object_mut().and_then(|o| o.remove("result")) {
+            let (_, lease) = self.into_response();
+            return Ok((result, lease));
+        }
+        drop(self.value);
+        self.lease.shrink_to(self.task_id.capacity());
+        let mut failure = Failure::new(
+            4,
+            "mcp_protocol",
+            format!(
+                "completed task {:?} response missing 'result'",
+                task_preview(&self.task_id)
+            ),
+        )
+        .uncertain(true);
+        let mut data = Map::new();
+        data.insert("taskId".into(), Value::String(self.task_id));
+        failure.data = Some(Box::new(Value::Object(data)));
+        failure.lease = Some(Arc::new(self.lease));
+        Err(failure)
+    }
+
+    fn from_response(
+        requested: &str,
+        task: Task,
+        value: Value,
+        mut lease: ByteLease,
+        mut params: ByteLease,
+    ) -> Result<Self, Failure> {
+        if task.task_id != requested {
+            return Err(task_id_mismatch(requested, params));
+        }
+        // The RPC no longer needs its request ID or routing headers. Reuse that
+        // charge for the matching typed ID, discarding any excess SDK capacity.
+        let task_id = task.task_id.into_boxed_str().into_string();
+        params.shrink_to(task_id.capacity());
+        lease.merge(params);
+        Ok(Self {
+            task_id,
+            status: TaskStatusKind::from_rmcp(task.status),
+            poll_interval_ms: task.poll_interval_ms,
+            value,
+            lease,
+        })
+    }
+}
+
 pub async fn get_task(
     conn: &McpConnection,
     task_id: &str,
@@ -53,7 +138,7 @@ pub async fn get_task(
     } else {
         0
     };
-    let _param_lease = conn
+    let param_lease = conn
         .limits
         .budget
         .try_acquire(
@@ -99,19 +184,26 @@ pub async fn get_task(
         };
         let (_, value, lease) = observed_result(conn.ingress.take(), Some("tasks/get"), false)
             .map_err(|e| Failure::from_error(e, false))?;
-        Ok(TaskSnapshot {
-            task_id: res.task.task.task_id,
-            status: TaskStatusKind::from_rmcp(res.task.task.status),
-            poll_interval_ms: res.task.task.poll_interval_ms,
-            value,
-            lease,
-        })
+        TaskSnapshot::from_response(task_id, res.task.task, value, lease, param_lease)
     };
 
     match timeout(budget, req).await {
         Ok(res) => res,
         Err(_) => Err(Failure::new(5, "timeout", "MCP tasks/get timed out")),
     }
+}
+
+fn task_id_mismatch(task_id: &str, mut params: ByteLease) -> Failure {
+    let mut err = Failure::new(
+        4,
+        "mcp_protocol",
+        "MCP tasks/get returned a different taskId",
+    );
+    // Reuse the request's ID charge and release any HTTP routing overhead.
+    params.shrink_to(task_id.len());
+    err.data = Some(Box::new(task_data(task_id, None)));
+    err.lease = Some(Arc::new(params));
+    err
 }
 
 pub async fn update_task(
@@ -313,6 +405,14 @@ fn decorate_task_failure(
     err
 }
 
+/// Limit text copied into a task diagnostic. Structured fields retain the complete values.
+pub(crate) fn task_preview(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.len() <= 1024 {
+        return text.into();
+    }
+    format!("{}…", &text[..text.floor_char_boundary(1024)]).into()
+}
+
 fn make_cancelled_failure(task_id: &str, owns_task: bool, last_status: TaskStatusKind) -> Failure {
     let suffix = if owns_task {
         "; outcome unknown, the call was not retried"
@@ -322,7 +422,7 @@ fn make_cancelled_failure(task_id: &str, owns_task: bool, last_status: TaskStatu
     let mut fail = Failure::new(
         4,
         "cancelled",
-        format!("MCP task {task_id:?} cancelled{suffix}"),
+        format!("MCP task {:?} cancelled{suffix}", task_preview(task_id)),
     )
     .uncertain(owns_task);
     fail.data = Some(Box::new(task_data(
@@ -341,7 +441,7 @@ fn make_timeout_failure(task_id: &str, owns_task: bool, last_status: TaskStatusK
     let mut fail = Failure::new(
         5,
         "timeout",
-        format!("MCP task {task_id:?} timed out{suffix}"),
+        format!("MCP task {:?} timed out{suffix}", task_preview(task_id)),
     )
     .uncertain(owns_task);
     fail.data = Some(Box::new(task_data(
@@ -389,6 +489,8 @@ where
         // immediately issue one `tasks/get` to retrieve the full payload.
         _ => None,
     };
+    // Reuse the seed's share of the wait budget if a diagnostic needs the ID.
+    drop(seed);
 
     loop {
         if cancel.is_cancelled() {
@@ -456,7 +558,7 @@ where
             res = poll_once(step_budget) => res,
         };
 
-        let snapshot = match step_result {
+        let mut snapshot = match step_result {
             Ok(snapshot) => snapshot,
             Err(err) => {
                 if owns_task && err.code == 5 {
@@ -470,13 +572,14 @@ where
         match snapshot.status {
             TaskStatusKind::Completed => return Ok(snapshot),
             TaskStatusKind::Failed => {
-                let rpc_error = snapshot.value.get("error").cloned().map(Arc::new);
+                let rpc_error = snapshot.value.get_mut("error").map(|v| Arc::new(v.take()));
+                let id = task_preview(&task_id);
                 let message = rpc_error
                     .as_deref()
                     .and_then(|e| e.get("message"))
                     .and_then(Value::as_str)
-                    .map(|msg| format!("MCP task {task_id:?} failed: {msg}"))
-                    .unwrap_or_else(|| format!("MCP task {task_id:?} failed"));
+                    .map(|msg| format!("MCP task {id:?} failed: {}", task_preview(msg)))
+                    .unwrap_or_else(|| format!("MCP task {id:?} failed"));
                 let mut fail = Failure::new(4, "task_failed", message).uncertain(owns_task);
                 fail.rpc_error = rpc_error;
                 fail.data = Some(Box::new(task_data(&task_id, None)));
@@ -487,7 +590,7 @@ where
                 let mut fail = Failure::new(
                     4,
                     "cancelled",
-                    format!("MCP task {task_id:?} was cancelled"),
+                    format!("MCP task {:?} was cancelled", task_preview(&task_id)),
                 )
                 .uncertain(owns_task);
                 fail.data = Some(Box::new(task_data(&task_id, None)));
@@ -497,17 +600,20 @@ where
                 // Never send tasks/cancel on input_required: the caller may resume via tasks update.
                 let input_requests = snapshot
                     .value
-                    .get("inputRequests")
-                    .cloned()
+                    .get_mut("inputRequests")
+                    .map(Value::take)
                     .unwrap_or_else(|| Value::Object(Map::new()));
                 let mut data = Map::new();
-                data.insert("taskId".into(), Value::String(task_id.clone()));
+                data.insert("taskId".into(), Value::String(snapshot.task_id));
                 data.insert("status".into(), Value::String("input_required".into()));
                 data.insert("inputRequests".into(), input_requests);
                 let mut fail = Failure::new(
                     4,
                     "input_required",
-                    format!("MCP task {task_id:?} requires client input"),
+                    format!(
+                        "MCP task {:?} requires client input",
+                        task_preview(&task_id)
+                    ),
                 )
                 .uncertain(owns_task);
                 fail.data = Some(Box::new(Value::Object(data)));
@@ -563,7 +669,10 @@ impl McpConnection {
 mod tests {
     use super::*;
     use crate::budget::ByteBudget;
-    use rmcp::model::{Implementation, InitializeResult, ServerCapabilities};
+    use crate::mcp::CallOutcome;
+    use rmcp::model::{
+        CreateTaskResult, Implementation, InitializeResult, ServerCapabilities, TaskStatus,
+    };
     use rmcp::model::{ProtocolVersion, ServerPeerInfo};
     use std::sync::atomic::AtomicUsize;
 
@@ -575,6 +684,140 @@ mod tests {
             value,
             lease: ByteBudget::new(4096).empty_lease(),
         }
+    }
+
+    #[test]
+    fn task_creation_charges_both_ids_and_keeps_recovery_on_exhaustion() {
+        let id = "é".repeat(2048);
+        let raw_bytes = id.len() + 128;
+        for shortage in [0, 1] {
+            let mut task = Task::new(id.clone(), TaskStatus::Working, "", "");
+            task.task_id.reserve(256);
+            let address = task.task_id.as_ptr();
+            let total = raw_bytes + task.task_id.capacity();
+            let budget = ByteBudget::new(total - shortage);
+            let result = CallOutcome::from_create_task_result(
+                CreateTaskResult::new(task),
+                serde_json::json!({"taskId":id}),
+                budget.try_acquire(raw_bytes).unwrap(),
+            );
+            if shortage == 0 {
+                let CallOutcome::Task {
+                    seed,
+                    value,
+                    mut lease,
+                } = result.unwrap()
+                else {
+                    panic!("expected task");
+                };
+                assert_eq!(seed.task_id.as_ptr(), address);
+                assert_eq!(lease.bytes(), total);
+                assert_eq!(budget.used(), total);
+                seed.discard(&mut lease);
+                assert_eq!(budget.used(), raw_bytes);
+                assert_eq!(value["taskId"], id);
+            } else {
+                let err = result.err().unwrap();
+                assert_eq!(err.kind, "memory_limit_exceeded");
+                assert!(err.outcome_unknown);
+                assert_eq!(err.data.as_ref().unwrap()["taskId"], id);
+                assert_eq!(budget.used(), id.len());
+            }
+            assert_eq!(budget.used(), 0);
+        }
+    }
+
+    #[test]
+    fn task_snapshot_reuses_request_bytes_for_the_typed_id() {
+        let id = "é".repeat(2048);
+        let raw_bytes = id.len() + 128;
+        for params in [
+            id.len(),
+            2 * id.len() + 5 * routing_header_payload_bound(&id),
+        ] {
+            let mut task = Task::new(id.clone(), TaskStatus::Working, "", "");
+            task.task_id.reserve(256);
+            let budget = ByteBudget::new(raw_bytes + params);
+            let snapshot = TaskSnapshot::from_response(
+                &id,
+                task,
+                serde_json::json!({"taskId":id}),
+                budget.try_acquire(raw_bytes).unwrap(),
+                budget.try_acquire(params).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(snapshot.task_id, id);
+            assert_eq!(
+                snapshot.lease.bytes(),
+                raw_bytes + snapshot.task_id.capacity()
+            );
+            assert_eq!(budget.used(), raw_bytes + id.len());
+            let (value, lease) = snapshot.into_response();
+            assert_eq!(budget.used(), raw_bytes);
+            assert_eq!(value["taskId"], id);
+            drop((value, lease));
+            assert_eq!(budget.used(), 0);
+        }
+    }
+
+    #[test]
+    fn completed_call_keeps_only_the_response_or_the_missing_result_id() {
+        let id = "大".repeat(2048);
+        let raw_bytes = id.len() + 128;
+        let budget = ByteBudget::new(raw_bytes + id.len());
+        let completed = |value| {
+            TaskSnapshot::from_response(
+                &id,
+                Task::new(id.clone(), TaskStatus::Completed, "", ""),
+                value,
+                budget.try_acquire(raw_bytes).unwrap(),
+                budget.try_acquire(id.len()).unwrap(),
+            )
+            .unwrap()
+            .into_call_result()
+        };
+        let (value, lease) = completed(serde_json::json!({"taskId":id, "result":42})).unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(budget.used(), raw_bytes);
+        drop((value, lease));
+        let error = completed(serde_json::json!({"taskId":id})).unwrap_err();
+        assert_eq!(error.kind, "mcp_protocol");
+        assert!(error.outcome_unknown);
+        assert!(error.message.len() < 1200);
+        assert_eq!(error.data.as_ref().unwrap()["taskId"], id);
+        assert_eq!(budget.used(), id.len());
+        drop(error);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn task_wait_reuses_only_the_id_bytes_and_preserves_recovery_on_exhaustion() {
+        let seed = || TaskSeed {
+            task_id: "t".repeat(4096),
+            status: TaskStatusKind::Working,
+            poll_interval_ms: None,
+            ttl_ms: None,
+        };
+        let bytes = 3 * 4096;
+        for response_bytes in [4096 + 256, bytes + 1024] {
+            let budget = ByteBudget::new(bytes.max(response_bytes));
+            let response = budget.try_acquire(response_bytes).unwrap();
+            let (seed, id, lease) = seed().retain_for_poll(response).unwrap();
+            assert_eq!(id, seed.task_id);
+            assert_eq!(budget.used(), bytes);
+            drop((seed, id, lease));
+            assert_eq!(budget.used(), 0);
+        }
+
+        let budget = ByteBudget::new(bytes - 1);
+        let response = budget.try_acquire(4096 + 256).unwrap();
+        let failed = seed().retain_for_poll(response).unwrap_err();
+        assert_eq!(failed.kind, "memory_limit_exceeded");
+        assert!(failed.outcome_unknown);
+        assert_eq!(failed.data.as_ref().unwrap()["taskId"], seed().task_id);
+        assert_eq!(budget.used(), 4096);
+        drop(failed);
+        assert_eq!(budget.used(), 0);
     }
 
     fn caps_with_tasks() -> ServerCapabilities {
@@ -607,6 +850,20 @@ mod tests {
         ok.protocol_version = ProtocolVersion::V_2026_07_28;
         let ok: ServerPeerInfo = ok.into();
         assert!(check_tasks_capability(Some(&ok)).is_ok());
+    }
+
+    #[test]
+    fn mismatched_response_retains_only_the_requested_id_charge() {
+        let id = "é".repeat(2048);
+        let http_bytes = 2 * id.len() + 5 * routing_header_payload_bound(&id);
+        for bytes in [id.len(), http_bytes] {
+            let budget = ByteBudget::new(bytes);
+            let err = task_id_mismatch(&id, budget.try_acquire(bytes).unwrap());
+            assert_eq!(err.data.as_ref().unwrap()["taskId"], id);
+            assert_eq!(budget.used(), id.len());
+            drop(err);
+            assert_eq!(budget.used(), 0);
+        }
     }
 
     #[tokio::test]
@@ -644,6 +901,47 @@ mod tests {
         assert_eq!(err.code, 4);
         assert!(err.outcome_unknown);
         assert_eq!(err.data.unwrap()["taskId"], "t-ttl0");
+    }
+
+    #[tokio::test]
+    async fn large_task_diagnostics_bound_previews_and_move_full_fields() {
+        let id = "大".repeat(4096);
+        let text = "x".repeat(8192);
+        let status = TaskStatusKind::Working;
+        for error in [
+            make_timeout_failure(&id, true, status),
+            make_cancelled_failure(&id, true, status),
+        ] {
+            assert!(error.message.len() < 1200);
+            assert_eq!(error.data.unwrap()["taskId"], id);
+        }
+        for (status, key) in [
+            (TaskStatusKind::Failed, "error"),
+            (TaskStatusKind::InputRequired, "inputRequests"),
+        ] {
+            let mut payload = serde_json::json!({key: {"message":text}});
+            let address = payload[key]["message"].as_str().unwrap().as_ptr();
+            let error = poll_task_to_completion(
+                None,
+                id.clone(),
+                true,
+                TaskPollBudgets {
+                    step_idle: Duration::from_secs(1),
+                    hard_deadline: None,
+                },
+                CancellationToken::new(),
+                |_| std::future::ready(Ok(snapshot(&id, status, payload.take()))),
+                |_| async { panic!("unexpected cancellation") },
+            )
+            .await
+            .unwrap_err();
+            assert!(error.message.len() < 2200);
+            let data = error.data.unwrap();
+            assert_eq!(data["taskId"], id);
+            let full = error.rpc_error.as_deref().unwrap_or(&data[key]);
+            assert_eq!(full["message"], text);
+            assert_eq!(full["message"].as_str().unwrap().as_ptr(), address);
+        }
     }
 
     #[tokio::test]

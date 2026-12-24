@@ -2254,6 +2254,8 @@ for line in sys.stdin:
                 .and_then(Value::as_str),
             Some("unneg-task-42")
         );
+        assert_eq!(err.lease.as_ref().unwrap().bytes(), "unneg-task-42".len());
+        drop(err);
 
         let _ = conn.close().await;
         drop(conn);

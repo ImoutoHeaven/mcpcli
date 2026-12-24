@@ -63,20 +63,17 @@ impl App {
             hard_deadline: deadlines.call_hard,
         };
         let poll_cancel = cancel.clone();
-        let poll_task_id = task_id.clone();
-        let cancel_task_id = task_id.clone();
+        let id = task_id.as_str();
 
         poll_task_to_completion(
             seed,
-            task_id,
+            task_id.clone(),
             owns_task,
             poll_budgets,
             cancel,
             |step_budget| {
                 let server_state = server_state.clone();
                 let poll_cancel = poll_cancel.clone();
-                let poll_task_id = poll_task_id.clone();
-                let server = server.to_owned();
                 async move {
                     let step_deadline = Instant::now() + step_budget;
                     let mut state = tokio::select! {
@@ -105,7 +102,7 @@ impl App {
                         return Err(McpOpError::new(
                             6,
                             "session_lost",
-                            format!("server {server:?} was reset while polling task {poll_task_id:?}"),
+                            format!("server {server:?} was reset while polling task {:?}", crate::mcp::tasks::task_preview(id)),
                         ));
                     }
                     if state.lost
@@ -118,7 +115,7 @@ impl App {
                         return Err(McpOpError::new(
                             6,
                             "session_lost",
-                            format!("server {server:?} disconnected while polling task {poll_task_id:?}"),
+                            format!("server {server:?} disconnected while polling task {:?}", crate::mcp::tasks::task_preview(id)),
                         ));
                     }
                     let remaining = step_deadline.saturating_duration_since(Instant::now());
@@ -126,7 +123,7 @@ impl App {
                         return Err(McpOpError::new(5, "timeout", "MCP tasks/get timed out"));
                     }
                     let conn = state.connection.as_ref().expect("checked Some");
-                    let res = conn.get_task(&poll_task_id, remaining).await;
+                    let res = conn.get_task(id, remaining).await;
                     if conn.is_closed() {
                         state.mark_lost();
                     }
@@ -135,7 +132,6 @@ impl App {
             },
             |cancel_budget| {
                 let server_state = server_state.clone();
-                let cancel_task_id = cancel_task_id.clone();
                 async move {
                     let cancel_deadline = Instant::now() + cancel_budget;
                     let Ok(mut state) = timeout_at(cancel_deadline, server_state.lock()).await
@@ -158,7 +154,7 @@ impl App {
                     {
                         let cancel_dispatched = AtomicBool::new(false);
                         let _ = conn
-                            .cancel_task(&cancel_task_id, remaining, &cancel_dispatched)
+                            .cancel_task(id, remaining, &cancel_dispatched)
                             .await;
                         if conn.is_closed() {
                             state.mark_lost();

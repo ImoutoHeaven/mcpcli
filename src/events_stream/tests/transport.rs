@@ -588,3 +588,48 @@ async fn cancelled_open_closes_the_ready_channel_without_pulling_a_frame() {
     assert_eq!(err.downcast_ref::<Failure>().unwrap().code, 130);
     assert!(closed.is_cancelled());
 }
+
+#[tokio::test(start_paused = true)]
+async fn late_active_cannot_override_the_handshake_deadline() {
+    let timings = fast_timings();
+    let mut transport = MockTransport {
+        streams: VecDeque::from([
+            VecDeque::from([
+                notification("heartbeat", json!({"cursor":"before"})),
+                MockStep::DelayThen(
+                    timings.handshake_timeout,
+                    RawStreamEvent::Notification {
+                        method: "notifications/events/active".into(),
+                        params: Some(json!({"cursor": "late"})),
+                    },
+                ),
+                notification("event", json!({"eventId": "late"})),
+            ]),
+            VecDeque::from([
+                notification("active", json!({"cursor":"before"})),
+                notification("event", json!({"eventId": "fresh"})),
+            ]),
+        ]),
+        ..Default::default()
+    };
+    let mut config = base_config(None);
+    config.mode = StreamMode::Push;
+    config.once = true;
+    config.deadline = None;
+    let mut out = Vec::new();
+    run_stream(
+        &mut transport,
+        &config,
+        timings,
+        CancellationToken::new(),
+        Some(&mut out),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out, b"{\"eventId\":\"fresh\"}\n");
+    assert_eq!(
+        transport.stream_cursors,
+        [(None, None), (Some("before".into()), None)]
+    );
+    assert_eq!(transport.budget.used(), 0);
+}

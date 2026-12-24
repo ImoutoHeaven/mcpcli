@@ -14,7 +14,7 @@ use super::output::{
 use anyhow::{Context, Result};
 use mcpcli::{
     auth,
-    budget::{ByteBudget, Leased},
+    budget::{ByteBudget, ByteLease, Leased},
     config::{self, LoadedConfig, OAuthGrantType, ServerConfig},
     daemon,
     discovery::safe_text,
@@ -139,9 +139,8 @@ async fn remote_inner(
             let process_budget = ByteBudget::global();
             let media_store = MediaStore::default();
 
-            let exec_result: Result<(Value, mcpcli::budget::ByteLease, Option<InflightBatch>)> =
-                async {
-                    match &*operation {
+            let exec_result: Result<(Value, ByteLease, Option<InflightBatch>)> = async {
+                match &*operation {
                     Operation::Server { .. } => connection
                         .server_info()
                         .map(|value| {
@@ -218,58 +217,49 @@ async fn remote_inner(
                                 };
                                 Ok((value, lease, inflight))
                             }
-                            Ok(CallOutcome::Task { seed, value, lease }) => {
+                            Ok(CallOutcome::Task {
+                                seed,
+                                value,
+                                mut lease,
+                            }) => {
                                 if *detach {
+                                    seed.discard(&mut lease);
                                     Ok((value, lease, None))
                                 } else {
-                                    let task_id = seed.task_id.clone();
                                     drop(value);
-                                    drop(lease);
+                                    let (seed, task_id, mut wait_lease) = seed
+                                        .retain_for_poll(lease)
+                                        .map_err(|e| daemon::mcp_op_error(e, Some(server)))?;
                                     let poll_budgets = TaskPollBudgets {
                                         step_idle: budget,
                                         hard_deadline: hard.map(|h| started + h),
                                     };
                                     let conn_ref = &connection;
-                                    let poll_id = task_id.clone();
-                                    let cancel_id = task_id.clone();
-                                    let mut snapshot = Box::pin(poll_task_to_completion(
+                                    let id = task_id.as_str();
+                                    let snapshot = Box::pin(poll_task_to_completion(
                                         Some(seed),
                                         task_id.clone(),
                                         true,
                                         poll_budgets,
                                         cancel_token.clone(),
-                                        |step_budget| conn_ref.get_task(&poll_id, step_budget),
-                                        |cancel_budget| {
-                                            let cancel_id = cancel_id.clone();
-                                            async move {
-                                                let d = AtomicBool::new(false);
-                                                let _ = conn_ref
-                                                    .cancel_task(&cancel_id, cancel_budget, &d)
-                                                    .await;
-                                            }
+                                        |step_budget| conn_ref.get_task(id, step_budget),
+                                        |cancel_budget| async move {
+                                            let d = AtomicBool::new(false);
+                                            let _ =
+                                                conn_ref.cancel_task(id, cancel_budget, &d).await;
                                         },
                                     ))
                                     .await
-                                    .map_err(|e| {
-                                        anyhow::Error::from(daemon::mcp_op_error(e, Some(server)))
+                                    .map_err(|error| {
+                                        daemon::mcp_op_error(error, Some(server))
+                                            .retain_task_id(wait_lease.take())
                                     })?;
-                                    let Some(mut result_val) = snapshot
-                                        .value
-                                        .as_object_mut()
-                                        .and_then(|o| o.remove("result"))
-                                    else {
-                                        let mut fail = Failure::new(
-                                            4,
-                                            "mcp_protocol",
-                                            format!(
-                                                "completed task {task_id:?} response missing 'result'"
-                                            ),
-                                        )
-                                        .uncertain(true);
-                                        fail.data = Some(json!({"taskId": task_id}));
-                                        return Err(fail.into());
-                                    };
-                                    let mut lease = snapshot.lease;
+                                    drop(task_id);
+                                    drop(wait_lease);
+                                    let (mut result_val, mut lease) =
+                                        snapshot
+                                            .into_call_result()
+                                            .map_err(|e| daemon::mcp_op_error(e, Some(server)))?;
                                     let inflight = if *inline_media {
                                         None
                                     } else {
@@ -325,25 +315,11 @@ async fn remote_inner(
                         inline_media,
                         ..
                     } => {
-                        if !*wait {
-                            let mut snapshot = connection
+                        let snapshot = if !*wait {
+                            connection
                                 .get_task(task_id, remaining)
                                 .await
-                                .map_err(|e| daemon::mcp_op_error(e, Some(server)))?;
-                            let inflight =
-                                if snapshot.status == TaskStatusKind::Completed && !*inline_media {
-                                    media_store
-                                        .extract_task_result_media(
-                                            &mut snapshot.value,
-                                            &mut snapshot.lease,
-                                            process_budget,
-                                        )
-                                        .await
-                                        .map_err(anyhow::Error::from)?
-                                } else {
-                                    None
-                                };
-                            Ok((snapshot.value, snapshot.lease, inflight))
+                                .map_err(|e| daemon::mcp_op_error(e, Some(server)))?
                         } else {
                             connection
                                 .check_tasks_support()
@@ -353,7 +329,7 @@ async fn remote_inner(
                                 hard_deadline: hard.map(|h| started + h),
                             };
                             let conn_ref = &connection;
-                            let mut snapshot = Box::pin(poll_task_to_completion(
+                            Box::pin(poll_task_to_completion(
                                 None,
                                 task_id.clone(),
                                 false,
@@ -363,21 +339,19 @@ async fn remote_inner(
                                 |_| async {},
                             ))
                             .await
-                            .map_err(|e| daemon::mcp_op_error(e, Some(server)))?;
-                            let inflight = if !*inline_media {
-                                media_store
-                                    .extract_task_result_media(
-                                        &mut snapshot.value,
-                                        &mut snapshot.lease,
-                                        process_budget,
-                                    )
-                                    .await
-                                    .map_err(anyhow::Error::from)?
-                            } else {
-                                None
-                            };
-                            Ok((snapshot.value, snapshot.lease, inflight))
-                        }
+                            .map_err(|e| daemon::mcp_op_error(e, Some(server)))?
+                        };
+                        let completed = snapshot.status == TaskStatusKind::Completed;
+                        let (mut value, mut lease) = snapshot.into_response();
+                        let inflight = if completed && !*inline_media {
+                            media_store
+                                .extract_task_result_media(&mut value, &mut lease, process_budget)
+                                .await
+                                .map_err(anyhow::Error::from)?
+                        } else {
+                            None
+                        };
+                        Ok((value, lease, inflight))
                     }
                     Operation::TasksUpdate {
                         task_id,
@@ -430,9 +404,9 @@ async fn remote_inner(
                             })
                     }
                     _ => unreachable!(),
-                    }
                 }
-                .await;
+            }
+            .await;
             match exec_result {
                 Ok((value, lease, inflight)) => {
                     uncertain.store(false, Ordering::Release);

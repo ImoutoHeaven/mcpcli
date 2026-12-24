@@ -815,23 +815,29 @@ impl App {
                         };
                         Ok((value, lease, inflight))
                     }
-                    CallOutcome::Task { seed, value, lease } => {
+                    CallOutcome::Task {
+                        seed,
+                        value,
+                        mut lease,
+                    } => {
                         if *detach {
+                            seed.discard(&mut lease);
                             return Ok((value, lease, None));
                         }
-                        let task_id = seed.task_id.clone();
                         drop(value);
-                        drop(lease);
+                        let (seed, task_id, mut wait_lease) = seed
+                            .retain_for_poll(lease)
+                            .map_err(|e| mcp_op_error(e, Some(server)))?;
                         drop(_work);
                         drop(state);
-                        let mut snapshot = self
+                        let snapshot = self
                             .poll_task_in_daemon(
                                 entry.state.clone(),
                                 DaemonTaskPoll {
                                     server,
                                     initial_conn_id,
                                     seed: Some(seed),
-                                    task_id: task_id.clone(),
+                                    task_id,
                                     owns_task,
                                     deadlines,
                                     cancel,
@@ -840,22 +846,12 @@ impl App {
                                 },
                                 conn_permit,
                             )
-                            .await?;
-                        let Some(mut result_val) = snapshot
-                            .value
-                            .as_object_mut()
-                            .and_then(|o| o.remove("result"))
-                        else {
-                            let mut fail = Failure::new(
-                                4,
-                                "mcp_protocol",
-                                format!("completed task {task_id:?} response missing 'result'"),
-                            )
-                            .uncertain(true);
-                            fail.data = Some(json!({"taskId": task_id}));
-                            return Err(fail);
-                        };
-                        let mut lease = snapshot.lease;
+                            .await
+                            .map_err(|failure| failure.retain_task_id(wait_lease.take()))?;
+                        drop(wait_lease);
+                        let (mut result_val, mut lease) = snapshot
+                            .into_call_result()
+                            .map_err(|e| mcp_op_error(e, Some(server)))?;
                         let inflight = if *inline_media {
                             None
                         } else {
@@ -921,26 +917,12 @@ impl App {
                 inline_media,
                 ..
             } => {
-                if !*wait {
+                let snapshot = if !*wait {
                     let result = connection.get_task(task_id, budget).await;
                     if connection.is_closed() {
                         state.mark_lost();
                     }
-                    let mut snapshot = result.map_err(|e| mcp_op_error(e, Some(server)))?;
-                    let inflight = if snapshot.status == TaskStatusKind::Completed && !*inline_media
-                    {
-                        self.options
-                            .media
-                            .extract_task_result_media(
-                                &mut snapshot.value,
-                                &mut snapshot.lease,
-                                &self.options.budget,
-                            )
-                            .await?
-                    } else {
-                        None
-                    };
-                    Ok((snapshot.value, snapshot.lease, inflight))
+                    result.map_err(|e| mcp_op_error(e, Some(server)))?
                 } else {
                     connection
                         .check_tasks_support()
@@ -948,37 +930,34 @@ impl App {
                     drop(_work);
                     drop(state);
                     let cancel = call_cancel.expect("task wait cancellation token registered");
-                    let mut snapshot = self
-                        .poll_task_in_daemon(
-                            entry.state.clone(),
-                            DaemonTaskPoll {
-                                server,
-                                initial_conn_id,
-                                seed: None,
-                                task_id: task_id.clone(),
-                                owns_task,
-                                deadlines,
-                                cancel,
-                                polling_started,
-                                grace_notify,
-                            },
-                            conn_permit,
-                        )
-                        .await?;
-                    let inflight = if !*inline_media {
-                        self.options
-                            .media
-                            .extract_task_result_media(
-                                &mut snapshot.value,
-                                &mut snapshot.lease,
-                                &self.options.budget,
-                            )
-                            .await?
-                    } else {
-                        None
-                    };
-                    Ok((snapshot.value, snapshot.lease, inflight))
-                }
+                    self.poll_task_in_daemon(
+                        entry.state.clone(),
+                        DaemonTaskPoll {
+                            server,
+                            initial_conn_id,
+                            seed: None,
+                            task_id: task_id.clone(),
+                            owns_task,
+                            deadlines,
+                            cancel,
+                            polling_started,
+                            grace_notify,
+                        },
+                        conn_permit,
+                    )
+                    .await?
+                };
+                let completed = snapshot.status == TaskStatusKind::Completed;
+                let (mut value, mut lease) = snapshot.into_response();
+                let inflight = if completed && !*inline_media {
+                    self.options
+                        .media
+                        .extract_task_result_media(&mut value, &mut lease, &self.options.budget)
+                        .await?
+                } else {
+                    None
+                };
+                Ok((value, lease, inflight))
             }
             Operation::TasksUpdate {
                 task_id,

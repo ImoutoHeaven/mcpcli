@@ -48,8 +48,8 @@ use super::{
     types::{
         CallBudgets, CallOptions, CallOutcome, CancelOnDropGuard, CleanupState, FailureKind,
         MAX_CONNECT, McpFailure, McpLimits, McpOpError, OAUTH_CLIENT_CREDENTIALS_EXTENSION_ID,
-        PREFERRED_PROTOCOL_VERSIONS, TaskSeed, TransportTermination, check_tasks_capability,
-        failure, failure_with_outcome, record_cleanup_failure,
+        PREFERRED_PROTOCOL_VERSIONS, TransportTermination, check_tasks_capability, failure,
+        failure_with_outcome, record_cleanup_failure,
     },
 };
 use crate::{
@@ -1057,7 +1057,12 @@ impl McpConnection {
                 true,
             )),
             CallToolResponse::Task(create_res) => {
+                let (_, value, mut lease) =
+                    observed_result(self.ingress.take(), Some("tools/call"), true)?;
                 if !self.supports_tasks() {
+                    drop(value);
+                    let id = create_res.task.task_id;
+                    lease.shrink_to(id.capacity());
                     let mut fail = McpOpError::new(
                         4,
                         "mcp_protocol",
@@ -1065,18 +1070,14 @@ impl McpConnection {
                     )
                     .uncertain(true);
                     let mut data = Map::new();
-                    data.insert(
-                        "taskId".into(),
-                        Value::String(create_res.task.task_id.clone()),
-                    );
+                    data.insert("taskId".into(), Value::String(id));
+                    fail.lease = Some(Arc::new(lease));
                     fail.data = Some(Box::new(Value::Object(data)));
                     return Err(fail.into());
                 }
-                let seed = TaskSeed::from_create_task_result(&create_res);
-                drop(create_res);
-                let (_, value, lease) =
-                    observed_result(self.ingress.take(), Some("tools/call"), true)?;
-                Ok(CallOutcome::Task { seed, value, lease })
+                Ok(CallOutcome::from_create_task_result(
+                    create_res, value, lease,
+                )?)
             }
             _ => Err(failure_with_outcome(
                 FailureKind::Protocol,

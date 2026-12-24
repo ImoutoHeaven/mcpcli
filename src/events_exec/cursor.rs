@@ -82,6 +82,16 @@ impl CursorStore {
         }
     }
 
+    pub(crate) fn validate_write(cursor: &str) -> io::Result<()> {
+        if cursor.len() > MAX_CURSOR_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cursor exceeds 64 KiB limit",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn write(&self, cursor: &str) -> io::Result<()> {
         self.write_with_sync(cursor, platform::sync_directory)
     }
@@ -91,12 +101,7 @@ impl CursorStore {
         cursor: &str,
         sync_parent: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<()> {
-        if cursor.len() > MAX_CURSOR_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cursor exceeds 64 KiB limit",
-            ));
-        }
+        Self::validate_write(cursor)?;
         let (parent, tmp_path) = unique_temp_path(&self.path)?;
         if parent != Path::new(".") {
             std::fs::create_dir_all(&parent)?;
