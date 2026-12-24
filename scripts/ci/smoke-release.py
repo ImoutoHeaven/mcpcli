@@ -14,8 +14,11 @@ import tempfile
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
-from cli_e2e import (Fixture, offline_skills, global_agents, state_and_discovery,
-                     json_inputs_and_outputs, session_and_restart, http_optional_session_delete)
+from cli_config import global_agents, offline_skills, state_and_discovery
+from cli_daemon import session_and_restart
+from cli_fixture import Fixture
+from cli_http import http_optional_session_delete
+from cli_output import json_inputs_and_outputs
 from platform_support import test_temp_base
 from windows_pe import MACHINES, check_windows_image
 

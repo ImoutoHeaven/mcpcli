@@ -1,10 +1,9 @@
 """Lossless protocol output matrix using local synthetic servers only."""
+from cli_fixture import Fixture, error_value, wait_for
 from fixtures import raw_semantics as raw
 
 
 def raw_semantic_disclosure(f):
-    from cli_e2e import Fixture, error_value, wait_for
-
     for modern in [False, True]:
         for transport in ["stdio", "stdio_crlf", "http", "post_sse", "get_sse"]:
             if modern and transport == "get_sse":

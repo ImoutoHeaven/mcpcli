@@ -27,20 +27,20 @@ set -- --exact --test-threads 1 \
     --skip daemon::dispatch::tests::execute_evicts_expired_tool_cache_on_server_state_access \
     --skip daemon::grep::tests::grep_one_server_hard_deadline_caps_failing_stdio_stderr_wait \
     --skip daemon::state::tests::mark_lost_clears_tool_cache_and_releases_byte_lease \
-    --skip daemon::tests::closed_events_release_stream_capacity_while_the_server_is_busy \
-    --skip daemon::tests::daemon_stream_eof_and_preclosed_requests_preserve_stderr \
-    --skip daemon::tests::daemon_tools_and_call_refresh_and_resources_end_to_end \
-    --skip daemon::tests::daemon_tools_grep_concurrency_margin_cancellation_and_connected_only \
-    --skip daemon::tests::dual_clock_ready_cancel_sentinel_prevents_dispatch \
-    --skip daemon::tests::dual_clock_ready_eof_prevents_dispatch \
-    --skip daemon::tests::dual_clock_ready_results_survive_cancel_sentinel \
-    --skip daemon::tests::reload_inflight_call_times_out_and_force_cancels \
-    --skip daemon::tests::reload_preserves_unchanged_and_metadata_only_replaces_modified_and_fails_closed \
-    --skip events_stream::tests::confirmed_callback_success_survives_bounded_eof_cleanup \
-    --skip events_stream::tests::direct_preclosed_requests_keep_diagnostics_and_error_ownership \
-    --skip events_stream::tests::direct_stream_requests_preserve_stderr_on_server_exit \
-    --skip events_stream::tests::event_payload_lease_survives_callback_wait_for_push_and_poll \
-    --skip events_stream::tests::total_deadline_cancels_both_callback_modes_without_committing_cursor \
+    --skip daemon::tests::events::closed_events_release_stream_capacity_while_the_server_is_busy \
+    --skip daemon::tests::events::daemon_stream_eof_and_preclosed_requests_preserve_stderr \
+    --skip daemon::tests::tools::daemon_tools_and_call_refresh_and_resources_end_to_end \
+    --skip daemon::tests::tools::daemon_tools_grep_concurrency_margin_cancellation_and_connected_only \
+    --skip daemon::tests::tasks::dual_clock_ready_cancel_sentinel_prevents_dispatch \
+    --skip daemon::tests::tasks::dual_clock_ready_eof_prevents_dispatch \
+    --skip daemon::tests::tasks::dual_clock_ready_results_survive_cancel_sentinel \
+    --skip daemon::tests::reload::reload_inflight_call_times_out_and_force_cancels \
+    --skip daemon::tests::reload::reload_preserves_unchanged_and_metadata_only_replaces_modified_and_fails_closed \
+    --skip events_stream::tests::delivery::confirmed_callback_success_survives_bounded_eof_cleanup \
+    --skip events_stream::tests::transport::direct_preclosed_requests_keep_diagnostics_and_error_ownership \
+    --skip events_stream::tests::transport::direct_stream_requests_preserve_stderr_on_server_exit \
+    --skip events_stream::tests::delivery::event_payload_lease_survives_callback_wait_for_push_and_poll \
+    --skip events_stream::tests::delivery::total_deadline_cancels_both_callback_modes_without_committing_cursor \
     --skip mcp::tests::stderr_capture_tests::call_with_options_leased_gates_schema_mismatch_and_unnegotiated_task \
     --skip mcp::tests::stderr_capture_tests::stderr_capture_budget_fallback_keeps_child_stdio_working \
     --skip mcp::tests::stderr_capture_tests::stderr_capture_fast_exit_large_output_and_abort_lease_release \
