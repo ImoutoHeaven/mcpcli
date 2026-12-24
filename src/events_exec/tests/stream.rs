@@ -301,3 +301,45 @@ fi
     assert_eq!(std::fs::read_to_string(trace).unwrap(), "1\nclosed\n2\n");
     assert_eq!(exec.worker_pid(), None);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn late_positive_ack_retires_the_stream_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut argv = sh(r#"
+IFS= read -r event || exit 1
+: > "$1/received"
+while [ ! -f "$1/reply" ]; do sleep 0.01; done
+printf '{"ok":true}\n'
+: > "$1/replied"
+"#);
+    argv.extend([
+        "callback".to_owned(),
+        dir.path().to_str().unwrap().to_owned(),
+    ]);
+    let mut exec = CallbackExecutor::new(argv, ExecMode::Stream, DEFAULT_EXEC_TIMEOUT).unwrap();
+    let wait_for = |file| {
+        let path = dir.path().join(file);
+        async move {
+            while !path.exists() {
+                tokio::task::yield_now().await;
+            }
+        }
+    };
+    {
+        let mut delivery = std::pin::pin!(exec.deliver("1"));
+        tokio::select! {
+            result = &mut delivery => panic!("unexpected early result: {result:?}"),
+            _ = wait_for("received") => {}
+        }
+        // Park the exchange until both its ACK and timer are ready.
+        std::fs::write(dir.path().join("reply"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), wait_for("replied"))
+            .await
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(DEFAULT_EXEC_TIMEOUT).await;
+        assert!(matches!(delivery.await, Err(ExecError::Timeout { .. })));
+    }
+    assert_eq!(exec.worker_pid(), None);
+}

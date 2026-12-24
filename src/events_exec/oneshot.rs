@@ -1,7 +1,7 @@
-use super::process::{BoundedStderr, ProcessTree, is_broken_pipe};
+use super::process::{Attempt, BoundedStderr, ProcessTree, is_broken_pipe};
 use super::types::{ExecError, ExecMode};
 use std::time::Duration;
-use tokio::{io::AsyncWriteExt, time::timeout};
+use tokio::io::AsyncWriteExt;
 
 pub(super) async fn deliver(
     argv: &[String],
@@ -25,43 +25,41 @@ pub(super) async fn deliver(
         std::borrow::Cow::Owned(owned)
     };
 
-    let run = timeout(exec_timeout, async {
-        let write_res = async {
+    let attempt = Attempt::new(exec_timeout);
+    let write = attempt
+        .wait(async {
             stdin.write_all(&payload).await?;
             // On Windows the final write runs in the background until flushed.
             stdin.flush().await?;
             stdin.shutdown().await
-        }
+        })
         .await;
-        drop(stdin);
+    drop(stdin);
 
-        let write_res = match write_res {
-            Err(error) if !is_broken_pipe(&error) => return Err(error),
-            result => result,
-        };
-        let status = tree.wait_exit(write_res.is_err()).await?;
-        // A nonzero exit explains an early close, but exit 0 cannot confirm a failed write.
-        if status.success() {
-            write_res?;
-        }
-        Ok(status)
-    })
-    .await;
-    if !matches!(run, Ok(Ok(_))) {
+    let run = match write {
+        None => Ok(None),
+        Some(Err(error)) if !is_broken_pipe(&error) => Err(error),
+        Some(result) => match tree.wait_exit(result.is_err(), &attempt).await {
+            // A nonzero exit explains an early close, but exit 0 cannot confirm a failed write.
+            Ok(Some(status)) if status.success() => result.map(|()| Some(status)),
+            other => other,
+        },
+    };
+    if !matches!(run, Ok(Some(_))) {
         tree.kill_tree(shutdown_grace).await;
     }
     stderr.drain().await;
     match run {
-        Ok(Ok(status)) if status.success() => Ok(()),
-        Ok(Ok(status)) => Err(ExecError::NonZeroExit {
+        Ok(Some(status)) if status.success() => Ok(()),
+        Ok(Some(status)) => Err(ExecError::NonZeroExit {
             code: status.code(),
             stderr: stderr.snapshot(),
         }),
-        Ok(Err(source)) => Err(ExecError::Io {
+        Err(source) => Err(ExecError::Io {
             source,
             stderr: stderr.snapshot(),
         }),
-        Err(_) => Err(ExecError::Timeout {
+        Ok(None) => Err(ExecError::Timeout {
             timeout: exec_timeout,
             stderr: stderr.snapshot(),
         }),

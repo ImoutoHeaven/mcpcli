@@ -1,8 +1,64 @@
 use super::*;
-use crate::events_exec::process::ProcessTree;
+use crate::events_exec::process::{Attempt, ProcessTree};
 #[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
+
+#[tokio::test(start_paused = true)]
+async fn callback_attempt_shares_one_deadline_and_rejects_ready_results_on_expiry() {
+    use futures_util::FutureExt;
+
+    for finish in [9, 10, 11] {
+        let attempt = Attempt::new(Duration::from_millis(10));
+        tokio::time::advance(Duration::from_millis(6)).await;
+        let result = attempt
+            .wait(async {
+                // Complete in one poll, even when the timer is due.
+                let _ = tokio::time::advance(Duration::from_millis(finish - 6)).now_or_never();
+                true
+            })
+            .await;
+        assert_eq!(result, (finish < 10).then_some(true));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn late_success_keeps_the_leader_pinned_until_helpers_stop() {
+    use futures_util::FutureExt;
+
+    let mut tree = ProcessTree::spawn(&sh("read -r line; sleep 10 & exit 0"), ExecMode::Oneshot)
+        .await
+        .unwrap();
+    let mut group = tree.group();
+    let stdin = tree.take_stdin().unwrap();
+    let mut stderr = tree.take_stderr().unwrap();
+    let attempt = Attempt::new(DEFAULT_EXEC_TIMEOUT);
+    {
+        let mut exit = std::pin::pin!(tree.wait_exit(false, &attempt));
+        assert!(exit.as_mut().now_or_never().is_none());
+        drop(stdin);
+        assert!(
+            timeout(
+                Duration::from_secs(3),
+                crate::platform::wait_child_success_unreaped(&mut group)
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        );
+        tokio::time::pause();
+        tokio::time::advance(DEFAULT_EXEC_TIMEOUT).await;
+        assert!(exit.await.unwrap().is_none());
+        tokio::time::resume();
+    }
+    assert_eq!(tree.group(), group);
+    tree.kill_tree(Duration::ZERO).await;
+    timeout(Duration::from_secs(2), stderr.read_to_end(&mut Vec::new()))
+        .await
+        .expect("helper still holds the callback stderr pipe")
+        .unwrap();
+}
 
 #[cfg(unix)]
 #[tokio::test]
@@ -16,7 +72,8 @@ async fn failed_oneshot_stops_helpers_without_losing_exit_status() {
             .await
             .unwrap();
         let mut stderr = tree.take_stderr().unwrap();
-        let status = timeout(Duration::from_secs(3), tree.wait_exit(false))
+        let status = tree
+            .wait_exit(false, &Attempt::new(Duration::from_secs(3)))
             .await
             .unwrap()
             .unwrap();
@@ -42,13 +99,22 @@ async fn successful_or_already_reaped_oneshot_leaves_helpers_running() {
         if already_reaped {
             tree.child().wait().await.unwrap();
             assert_eq!(
-                tree.wait_exit(false).await.unwrap_err().raw_os_error(),
+                tree.wait_exit(false, &Attempt::new(DEFAULT_EXEC_TIMEOUT))
+                    .await
+                    .unwrap_err()
+                    .raw_os_error(),
                 Some(libc::ECHILD)
             );
             assert!(tree.group().is_none());
             tree.kill_tree(Duration::ZERO).await;
         } else {
-            assert!(tree.wait_exit(false).await.unwrap().success());
+            assert!(
+                tree.wait_exit(false, &Attempt::new(DEFAULT_EXEC_TIMEOUT))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .success()
+            );
         }
         stdin.write_all(b"done\n").await.unwrap();
         drop(stdin);
@@ -270,9 +336,10 @@ mod callback_tree_tests {
         for mode in [ExecMode::Oneshot, ExecMode::Stream] {
             let (mut tree, worker) = start_callback(mode).await;
             assert!(
-                timeout(Duration::from_millis(50), tree.wait_exit(false))
+                tree.wait_exit(false, &Attempt::new(Duration::from_millis(50)))
                     .await
-                    .is_err()
+                    .unwrap()
+                    .is_none()
             );
             tree.kill_tree(Duration::ZERO).await;
             worker.assert_stopped().await;

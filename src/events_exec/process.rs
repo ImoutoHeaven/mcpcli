@@ -14,11 +14,37 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
     task::JoinHandle,
-    time::timeout,
+    time::{Instant, timeout},
 };
 
 pub const MAX_STDERR_BYTES: usize = 64 * 1024;
 const STDERR_DRAIN_WAIT: Duration = Duration::from_millis(200);
+
+pub(super) struct Attempt {
+    start: Instant,
+    limit: Duration,
+}
+
+impl Attempt {
+    pub(super) fn new(limit: Duration) -> Self {
+        Self {
+            start: Instant::now(),
+            limit,
+        }
+    }
+
+    pub(super) async fn wait<T>(&self, operation: impl Future<Output = T>) -> Option<T> {
+        let remaining = self.limit.saturating_sub(self.start.elapsed());
+        if remaining.is_zero() {
+            return None;
+        }
+        // Tokio polls the operation first when it and the timer are both ready.
+        timeout(remaining, operation)
+            .await
+            .ok()
+            .filter(|_| self.start.elapsed() < self.limit)
+    }
+}
 
 pub(super) fn is_broken_pipe(err: &io::Error) -> bool {
     #[cfg(windows)]
@@ -159,25 +185,42 @@ impl ProcessTree {
     pub(super) async fn wait_exit(
         &mut self,
         write_failed: bool,
-    ) -> io::Result<std::process::ExitStatus> {
+        attempt: &Attempt,
+    ) -> io::Result<Option<std::process::ExitStatus>> {
         #[cfg(unix)]
-        if !platform::wait_child_success_unreaped(&mut self.group).await? || write_failed {
-            // Stop helpers before a retry, while the leader still pins the PGID.
-            self.signal_group(libc::SIGKILL);
+        {
+            // Decide timeout while the unreaped leader still pins its helpers' PGID.
+            let Some(success) = attempt
+                .wait(platform::wait_child_success_unreaped(&mut self.group))
+                .await
+                .transpose()?
+            else {
+                return Ok(None);
+            };
+            if !success || write_failed {
+                self.signal_group(libc::SIGKILL);
+            }
         }
-        #[cfg(windows)]
-        let _ = write_failed;
         let child = self
             .child
             .as_mut()
             .ok_or_else(|| io::Error::other("callback child already reaped"))?;
-        let status = child.wait().await?;
         #[cfg(unix)]
-        {
+        let status = {
+            let status = child.wait().await?;
             self.group = None;
-        }
+            status
+        };
+        #[cfg(windows)]
+        let status = {
+            let _ = write_failed;
+            let Some(status) = attempt.wait(child.wait()).await.transpose()? else {
+                return Ok(None);
+            };
+            status
+        };
         self.child = None;
-        Ok(status)
+        Ok(Some(status))
     }
 
     #[cfg(unix)]

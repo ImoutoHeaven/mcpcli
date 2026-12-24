@@ -1,11 +1,10 @@
-use super::process::{BoundedStderr, ProcessTree, is_broken_pipe};
+use super::process::{Attempt, BoundedStderr, ProcessTree, is_broken_pipe};
 use super::types::{ExecError, ExecMode};
 use serde::Deserialize;
 use std::{io, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout},
-    time::timeout,
 };
 
 const MAX_ACK_LINE_BYTES: usize = 64 * 1024;
@@ -140,7 +139,7 @@ pub(super) async fn deliver(
     let worker = slot.as_mut().expect("worker spawned");
     worker.exchange_pending = true;
     let (stdin, stdout) = (&mut worker.stdin, &mut worker.stdout);
-    let exchange = timeout(exec_timeout, async {
+    let exchange = async {
         let write_fut = async {
             let stdin = stdin
                 .as_mut()
@@ -172,10 +171,10 @@ pub(super) async fn deliver(
                 (write_res, read_res)
             }
         }
-    })
-    .await;
+    };
+    let exchange = Attempt::new(exec_timeout).wait(exchange).await;
 
-    if matches!(&exchange, Ok((Some(Ok(())), StreamReply::Ack(ack))) if ack.ok) {
+    if matches!(&exchange, Some((Some(Ok(())), StreamReply::Ack(ack))) if ack.ok) {
         worker.exchange_pending = false;
         return Ok(());
     }
@@ -186,7 +185,7 @@ pub(super) async fn deliver(
         .expect("worker present")
         .shutdown(shutdown_grace)
         .await;
-    let Ok((write_res, read_res)) = exchange else {
+    let Some((write_res, read_res)) = exchange else {
         return Err(ExecError::Timeout {
             timeout: exec_timeout,
             stderr,

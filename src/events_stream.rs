@@ -21,7 +21,7 @@ use anyhow::Result;
 use checkpoint::{Cursor, initial_cursor, persist_cursor};
 use common::{
     check_running, error_preview, format_stream_warning, jittered_duration, next_backoff,
-    remaining_budget, sleep_interruptible, wait_for_command,
+    operation_deadline, remaining_budget, sleep_interruptible, wait_for_command,
 };
 use delivery::Sink;
 use serde_json::{Map, Value};
@@ -30,10 +30,7 @@ use source::{
     request_params_lease, select_auto_mode,
 };
 use std::time::Duration;
-use tokio::{
-    io::AsyncWrite,
-    time::{Instant, timeout},
-};
+use tokio::io::AsyncWrite;
 use tokio_util::sync::CancellationToken;
 
 /// Run the `events stream` loop until `--once` completes, `--timeout` expires,
@@ -229,7 +226,6 @@ async fn run_push_loop<T: EventTransport>(
 
     loop {
         check_running(deadline, cancel)?;
-        let open_budget = remaining_budget(timings.handshake_timeout, deadline)?;
         let params_lease = request_params_lease(config, current_cursor)?;
         let params = StreamEventsParams {
             name: config.event.clone(),
@@ -240,16 +236,21 @@ async fn run_push_loop<T: EventTransport>(
         };
         let params = Leased::new(params, params_lease);
 
-        // Keep ownership if cancellation wins the post-open deadline check.
+        // Direct open waits for the first frame and spends part of the active handshake.
+        let open_budget = remaining_budget(timings.handshake_timeout, deadline)?;
+        let handshake_deadline = operation_deadline(open_budget, deadline);
         let mut opened = None;
-        let open_res = wait_with_budget(open_budget, deadline, cancel, async {
+        let open_res = wait_for_command(handshake_deadline, cancel, async {
             opened = Some(transport.open_stream(params, open_budget).await?);
             Ok(())
         })
-        .await;
-        let Some(mut channel) = opened else {
+        .await
+        .flatten();
+        if let Err(err) = open_res {
+            if let Some(channel) = opened {
+                channel.close().await;
+            }
             check_running(deadline, cancel)?;
-            let err = open_res.expect_err("successful open provides a channel");
             if is_fatal_error(&err) {
                 return Err(err);
             }
@@ -264,35 +265,24 @@ async fn run_push_loop<T: EventTransport>(
             sleep_interruptible(jittered_duration(backoff), deadline, cancel).await?;
             backoff = next_backoff(backoff, timings.max_backoff);
             continue;
-        };
+        }
+        let mut channel = opened.expect("successful open provides a channel");
         let outcome = async {
-            open_res?;
             check_running(deadline, cancel)?;
             let mut active_received = false;
             let mut heartbeat_ms = config.heartbeat_ms.unwrap_or(DEFAULT_HEARTBEAT_MS);
-            let handshake_deadline = Instant::now() + timings.handshake_timeout;
             let reconnect_reason: String;
 
             loop {
-                let idle_wait = if active_received {
-                    Duration::from_millis(heartbeat_ms.saturating_mul(3).max(1))
+                let frame_deadline = if active_received {
+                    let idle = Duration::from_millis(heartbeat_ms.saturating_mul(3).max(1));
+                    operation_deadline(idle, deadline)
                 } else {
-                    handshake_deadline.saturating_duration_since(Instant::now())
+                    handshake_deadline
                 };
-
-                let step_wait = remaining_budget(idle_wait, deadline)?;
-                // Tokio polls an immediately ready item before its timeout. A backlog
-                // of pre-active frames must not extend the absolute handshake deadline.
-                let frame_res = if step_wait.is_zero() {
-                    None
-                } else {
-                    wait_for_command(deadline, cancel, timeout(step_wait, channel.next_item()))
-                        .await?
-                        .ok()
-                        .filter(|_| active_received || Instant::now() < handshake_deadline)
-                };
-                let item = match frame_res {
-                    None => {
+                let item = match wait_for_command(frame_deadline, cancel, channel.next_item()).await
+                {
+                    Err(_) => {
                         check_running(deadline, cancel)?;
                         reconnect_reason = if active_received {
                             format!(
@@ -307,18 +297,18 @@ async fn run_push_loop<T: EventTransport>(
                         };
                         break;
                     }
-                    Some(Err(err)) => {
+                    Ok(Err(err)) => {
                         if is_fatal_error(&err) {
                             return Err(err);
                         }
                         reconnect_reason = format!("stream read error: {}", error_preview(err));
                         break;
                     }
-                    Some(Ok(None)) => {
+                    Ok(Ok(None)) => {
                         reconnect_reason = "event stream closed by server".to_owned();
                         break;
                     }
-                    Some(Ok(Some(item))) => item,
+                    Ok(Ok(Some(item))) => item,
                 };
                 let (item, lease) = item.into_parts();
                 let notification = match item {

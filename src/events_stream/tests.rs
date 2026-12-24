@@ -12,11 +12,12 @@ use crate::{
 };
 use serde_json::json;
 use std::collections::VecDeque;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep, timeout};
 
 enum MockStep {
     Yield(RawStreamEvent),
     CancelOnOpen(CancellationToken),
+    AdvanceOnOpen(Duration),
     ExpectClose(CancellationToken),
     DelayThen(Duration, RawStreamEvent),
 }
@@ -35,7 +36,11 @@ impl EventStreamChannel for MockChannel {
                     sleep(d).await;
                     ev
                 }
-                Some(MockStep::CancelOnOpen(_) | MockStep::ExpectClose(_)) => {
+                Some(
+                    MockStep::CancelOnOpen(_)
+                    | MockStep::AdvanceOnOpen(_)
+                    | MockStep::ExpectClose(_),
+                ) => {
                     panic!("unexpected read")
                 }
                 None => return Ok(None),
@@ -136,6 +141,12 @@ impl EventTransport for MockTransport {
         }
         let budget = self.budget.clone();
         Box::pin(async move {
+            if let Some(MockStep::AdvanceOnOpen(delay)) = steps.front() {
+                use futures_util::FutureExt;
+                // Make the channel and the timeout ready in the same poll.
+                let _ = tokio::time::advance(*delay).now_or_never();
+                steps.pop_front();
+            }
             Ok(Box::new(MockChannel { steps, budget }) as Box<dyn EventStreamChannel>)
         })
     }

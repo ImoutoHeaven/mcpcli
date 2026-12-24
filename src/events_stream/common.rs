@@ -12,7 +12,7 @@ use std::{
     hash::{BuildHasher, Hasher},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 
 pub const ACTIVE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -138,6 +138,13 @@ pub(super) fn remaining_budget(default: Duration, deadline: Option<Instant>) -> 
     }
 }
 
+pub(super) fn operation_deadline(maximum: Duration, deadline: Option<Instant>) -> Option<Instant> {
+    match Instant::now().checked_add(maximum) {
+        Some(limit) => Some(deadline.map_or(limit, |end| end.min(limit))),
+        None => deadline,
+    }
+}
+
 /// Keep each complete operation inside the foreground command's original deadline.
 pub async fn wait_with_budget<T>(
     maximum: Duration,
@@ -145,9 +152,7 @@ pub async fn wait_with_budget<T>(
     cancel: &CancellationToken,
     future: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    wait_for_command(deadline, cancel, timeout(maximum, future))
-        .await?
-        .map_err(|_| Failure::new(5, "timeout", "event stream timeout exceeded"))?
+    wait_for_command(operation_deadline(maximum, deadline), cancel, future).await?
 }
 
 pub(super) fn error_preview(error: impl fmt::Display) -> String {
