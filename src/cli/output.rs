@@ -355,8 +355,21 @@ pub(crate) fn project_tools(
     budget: &std::sync::Arc<ByteBudget>,
 ) -> Result<Leased<Value>> {
     let _ = listed_tools(&value)?;
+    let lowercase = |text: &str| -> Result<Leased<String>> {
+        // Reserve for UTF-8 expansion and allocation growth before copying.
+        let scratch = budget
+            .try_acquire(text.len().saturating_mul(4))
+            .ok_or_else(|| {
+                Failure::new(
+                    1,
+                    "memory_limit_exceeded",
+                    "Tool filtering exceeds the active memory limit",
+                )
+            })?;
+        Ok(Leased::new(text.to_lowercase(), scratch))
+    };
+    let needle = filter.map(lowercase).transpose()?;
     let mut projection_lease = budget.empty_lease();
-    let needle = filter.map(str::to_lowercase);
     let mut selected = Vec::new();
     let Value::Array(pages) = value["pages"].take() else {
         unreachable!("validated pages")
@@ -369,47 +382,37 @@ pub(crate) fn project_tools(
             let mut matched = needle.is_none();
             if let Some(needle) = &needle {
                 for field in ["name", "description"] {
-                    if let Some(text) = tool.get(field).and_then(Value::as_str) {
-                        // Cover UTF-8 lowercasing and its allocation growth before copying.
-                        let _scratch = budget
-                            .try_acquire(text.len().saturating_mul(4))
-                            .ok_or_else(|| {
-                                Failure::new(
-                                    1,
-                                    "memory_limit_exceeded",
-                                    "Tool filtering exceeds the active memory limit",
-                                )
-                            })?;
-                        if text.to_lowercase().contains(needle) {
-                            matched = true;
-                            break;
-                        }
+                    if let Some(text) = tool.get(field).and_then(Value::as_str)
+                        && lowercase(text)?.contains(needle.as_str())
+                    {
+                        matched = true;
+                        break;
                     }
                 }
             }
             if matched {
-                let tool = if summary {
-                    let mut description_lease =
-                        budget.try_acquire(2 * 4 * 257).ok_or_else(|| {
-                            Failure::new(
-                                1,
-                                "memory_limit_exceeded",
-                                "Tool summary exceeds the active memory limit",
-                            )
-                        })?;
-                    let tool = discovery::summarize_tool(tool);
-                    let bytes = match tool.get("description") {
-                        Some(Value::String(description)) => description.capacity(),
-                        _ => 0,
-                    };
-                    description_lease.shrink_to(bytes);
-                    projection_lease.merge(description_lease);
-                    tool
-                } else {
-                    tool
-                };
                 selected.push(tool);
             }
+        }
+    }
+    drop(needle);
+
+    if summary {
+        for tool in &mut selected {
+            let mut description_lease = budget.try_acquire(2 * 4 * 257).ok_or_else(|| {
+                Failure::new(
+                    1,
+                    "memory_limit_exceeded",
+                    "Tool summary exceeds the active memory limit",
+                )
+            })?;
+            *tool = discovery::summarize_tool(tool.take());
+            let bytes = match tool.get("description") {
+                Some(Value::String(description)) => description.capacity(),
+                _ => 0,
+            };
+            description_lease.shrink_to(bytes);
+            projection_lease.merge(description_lease);
         }
     }
     let mut output = Map::new();

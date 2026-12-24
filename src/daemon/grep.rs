@@ -1,14 +1,14 @@
 //! Cross-server tool grep matching, projection, exit-code rules, and daemon concurrency.
 use super::error::mcp_error_for_server;
 use super::state::{App, ExecuteDeadlines, Registry};
-use crate::budget::{ByteBudget, ByteLease};
+use crate::budget::{ByteBudget, ByteLease, Leased};
 use crate::discovery::truncate_single_line;
 use crate::ipc::Failure;
 use crate::mcp::{MAX_CONNECT, McpConnection};
 use crate::media::InflightBatch;
 use futures_util::stream::{self, StreamExt};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, BinaryHeap};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
@@ -138,6 +138,64 @@ impl GrepServerOutcome {
     }
 }
 
+const CANDIDATES_FULL: &str = "grep candidate list exceeds the active memory limit";
+const MATCHES_FULL: &str = "grep matches exceed the active memory limit";
+const RESPONSE_FULL: &str = "grep response exceeds the active memory limit";
+
+fn reserve(lease: &mut ByteLease, bytes: usize, message: &'static str) -> Result<(), Failure> {
+    if lease.try_grow(bytes) {
+        Ok(())
+    } else {
+        Err(Failure::new(1, "memory_limit_exceeded", message))
+    }
+}
+
+fn slots<T>(count: usize, lease: &mut ByteLease, message: &'static str) -> Result<Vec<T>, Failure> {
+    let size = std::mem::size_of::<T>();
+    reserve(lease, count.saturating_mul(size), message)?;
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| Failure::new(1, "memory_limit_exceeded", message))?;
+    reserve(lease, (values.capacity() - count) * size, message)?;
+    Ok(values)
+}
+
+// The largest key is the worst retained match. Append the original position to
+// each key so equal names retain their order without a separate stable sort.
+fn keep_best<T: Ord>(
+    heap: &mut BinaryHeap<T>,
+    lease: &mut ByteLease,
+    limit: usize,
+    key: T,
+) -> Result<(), Failure> {
+    if heap.len() == limit {
+        if let Some(mut worst) = heap.peek_mut()
+            && key < *worst
+        {
+            *worst = key;
+        }
+        return Ok(());
+    }
+    if heap.len() == heap.capacity() {
+        // Keep the old allocation charged while growing. If doubling won't fit,
+        // try just the one additional slot.
+        let size = std::mem::size_of::<T>();
+        let old = heap.capacity();
+        let mut next = old.saturating_mul(2).max(1).min(limit);
+        if !lease.try_grow(next.saturating_mul(size)) {
+            next = old + 1;
+            reserve(lease, next.saturating_mul(size), CANDIDATES_FULL)?;
+        }
+        heap.try_reserve_exact(next - old)
+            .map_err(|_| Failure::new(1, "memory_limit_exceeded", CANDIDATES_FULL))?;
+        lease.shrink_by(old * size);
+        reserve(lease, (heap.capacity() - next) * size, CANDIDATES_FULL)?;
+    }
+    heap.push(key);
+    Ok(())
+}
+
 fn truncate_description(raw: &str) -> String {
     // The response is charged by serialized length, so discard spare normalization capacity.
     truncate_single_line(raw, MAX_GREP_DESCRIPTION_CHARS)
@@ -153,13 +211,14 @@ pub fn collect_matches_bounded(
     limit: usize,
     budget: &Arc<ByteBudget>,
 ) -> std::result::Result<(Vec<GrepMatch>, usize, ByteLease), Failure> {
-    let mut candidates: Vec<(&str, &str, bool, &Value)> = Vec::new();
     let mut candidates_lease = budget.empty_lease();
-    for page in pages {
+    let mut candidates = BinaryHeap::new();
+    let mut matched_count = 0;
+    for (page_index, page) in pages.iter().enumerate() {
         let Some(tools) = page.get("tools").and_then(Value::as_array) else {
             continue;
         };
-        for tool in tools {
+        for (tool_index, tool) in tools.iter().enumerate() {
             let Some(name) = tool.get("name").and_then(Value::as_str) else {
                 continue;
             };
@@ -205,25 +264,24 @@ pub fn collect_matches_bounded(
             let Some(name_matched) = matched else {
                 continue;
             };
-            if !candidates_lease.try_grow(std::mem::size_of::<(&str, &str, bool, &Value)>()) {
-                return Err(Failure::new(
-                    1,
-                    "memory_limit_exceeded",
-                    "grep candidate list exceeds the active memory limit",
-                ));
-            }
-            candidates.push((name, raw_desc, name_matched, tool));
+            matched_count += 1;
+            keep_best(
+                &mut candidates,
+                &mut candidates_lease,
+                limit,
+                (!name_matched, name, page_index, tool_index),
+            )?;
         }
     }
 
-    let matched_count = candidates.len();
-    candidates.sort_by(|a, b| (!a.2).cmp(&(!b.2)).then_with(|| a.0.cmp(b.0)));
-    candidates.truncate(limit);
-
     let mut matches_lease = budget.empty_lease();
-    let mut matches = Vec::with_capacity(candidates.len());
-    for (name, raw_desc, name_matched, tool) in candidates {
-        let description = truncate_description(raw_desc);
+    let mut matches = slots(candidates.len(), &mut matches_lease, MATCHES_FULL)?;
+    for (description_match, name, page, index) in candidates.into_sorted_vec() {
+        let tool = &pages[page]["tools"][index];
+        let raw_desc = tool
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let raw_annotations = tool.get("annotations").filter(|v| !v.is_null());
         let ann_bytes = match raw_annotations {
             Some(v) => crate::json::serialized_len(v).map_err(|e| {
@@ -231,24 +289,29 @@ pub fn collect_matches_bounded(
             })?,
             None => 2,
         };
+        // A scalar can expand to one escape, with at most four UTF-8 bytes per
+        // output scalar. Allow both the growing string and its compact replacement.
+        let scratch = raw_desc
+            .len()
+            .saturating_mul(char::MAX.escape_default().len())
+            .min(MAX_GREP_DESCRIPTION_CHARS * 4)
+            * 3;
         let entry_bytes = server
             .len()
             .saturating_add(name.len())
-            .saturating_add(description.capacity())
-            .saturating_add(ann_bytes)
-            .saturating_add(std::mem::size_of::<GrepMatch>());
-        if !matches_lease.try_grow(entry_bytes) {
-            return Err(Failure::new(
-                1,
-                "memory_limit_exceeded",
-                "grep matches exceed the active memory limit",
-            ));
-        }
+            .saturating_add(ann_bytes);
+        reserve(
+            &mut matches_lease,
+            entry_bytes.saturating_add(scratch),
+            MATCHES_FULL,
+        )?;
+        let description = truncate_description(raw_desc);
+        matches_lease.shrink_by(scratch - description.capacity());
         let annotations = raw_annotations.cloned().unwrap_or_else(|| json!({}));
         matches.push(GrepMatch {
             server: server.to_owned(),
             name: name.to_owned(),
-            name_matched,
+            name_matched: !description_match,
             description,
             annotations,
         });
@@ -283,69 +346,87 @@ pub fn build_grep_response(
     mut outcomes: Vec<GrepServerOutcome>,
     budget: &Arc<ByteBudget>,
 ) -> std::result::Result<(Value, ByteLease), Failure> {
-    outcomes.sort_by(|a, b| a.server.cmp(&b.server));
+    // Sort indices to preserve server order without copying entire outcomes.
+    let mut workspace = budget.empty_lease();
+    let mut order = slots(outcomes.len(), &mut workspace, RESPONSE_FULL)?;
+    order.extend(0..outcomes.len());
+    order.sort_unstable_by(|&a, &b| outcomes[a].server.cmp(&outcomes[b].server).then(a.cmp(&b)));
 
-    let mut all_matches = Vec::new();
     let mut total_matches = 0usize;
     let mut held_lease = budget.empty_lease();
-    let mut searched_servers = Vec::new();
-    let mut skipped_servers = Vec::new();
-    let mut errors = Vec::new();
+    let skipped = outcomes.iter().filter(|o| o.skipped).count();
+    let failed = outcomes
+        .iter()
+        .filter(|o| !o.skipped && o.error.is_some())
+        .count();
+    let mut searched_servers = slots(outcomes.len() - skipped, &mut held_lease, RESPONSE_FULL)?;
+    let mut skipped_servers = slots(skipped, &mut held_lease, RESPONSE_FULL)?;
+    let mut errors = slots(failed, &mut held_lease, RESPONSE_FULL)?;
+    let mut best = BinaryHeap::new();
 
-    for outcome in outcomes {
-        if let Some(lease) = outcome.lease {
-            held_lease.merge(lease);
-        }
+    for (position, &index) in order.iter().enumerate() {
+        let outcome = &mut outcomes[index];
+        let server = std::mem::take(&mut outcome.server);
         if outcome.skipped {
-            skipped_servers.push(Value::String(outcome.server));
+            skipped_servers.push(Value::String(server));
             continue;
         }
-        searched_servers.push(Value::String(outcome.server.clone()));
-        if let Some(err) = outcome.error {
+        if let Some(err) = outcome.error.take() {
             if err.kind == "memory_limit_exceeded" {
                 return Err(err);
             }
+            reserve(&mut held_lease, server.len(), RESPONSE_FULL)?;
+            searched_servers.push(Value::String(server.clone()));
             let detail = Map::from_iter([
                 ("code".into(), Value::from(err.code)),
                 ("kind".into(), Value::String(err.kind)),
                 ("message".into(), Value::String(err.message)),
             ]);
             errors.push(Value::Object(Map::from_iter([
-                ("server".into(), Value::String(outcome.server)),
+                ("server".into(), Value::String(server)),
                 ("error".into(), Value::Object(detail)),
             ])));
-        } else {
-            total_matches = total_matches.saturating_add(outcome.matched_count);
-            all_matches.extend(outcome.matches);
+            continue;
+        }
+        searched_servers.push(Value::String(server));
+        total_matches = total_matches.saturating_add(outcome.matched_count);
+        for (row, item) in outcome.matches.iter_mut().enumerate() {
+            let key = (
+                std::mem::take(&mut item.server),
+                !item.name_matched,
+                std::mem::take(&mut item.name),
+                position,
+                row,
+            );
+            keep_best(&mut best, &mut workspace, limit, key)?;
         }
     }
 
-    all_matches.sort_by(|a, b| {
-        a.server
-            .cmp(&b.server)
-            .then_with(|| b.name_matched.cmp(&a.name_matched))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-
+    // Keep source leases until the selected payloads have moved to their
+    // separately reserved result slots. No annotation or description is copied.
+    let mut matches = slots(best.len(), &mut held_lease, RESPONSE_FULL)?;
+    for (server, _, name, position, row) in best.into_sorted_vec() {
+        let item = &mut outcomes[order[position]].matches[row];
+        matches.push(Value::Object(Map::from_iter([
+            ("server".into(), Value::String(server)),
+            ("name".into(), Value::String(name)),
+            (
+                "description".into(),
+                Value::String(std::mem::take(&mut item.description)),
+            ),
+            ("annotations".into(), item.annotations.take()),
+        ])));
+    }
+    drop(order);
+    drop(workspace);
+    for outcome in outcomes {
+        if let Some(lease) = outcome.lease {
+            held_lease.merge(lease);
+        }
+    }
     let truncated = total_matches > limit;
-    all_matches.truncate(limit);
-
-    // The match leases cover one copy of each annotation tree. Move those trees
-    // into the response instead of serializing them again through json!.
-    let matches = all_matches
-        .into_iter()
-        .map(|m| {
-            Value::Object(Map::from_iter([
-                ("server".into(), Value::String(m.server)),
-                ("name".into(), Value::String(m.name)),
-                ("description".into(), Value::String(m.description)),
-                ("annotations".into(), m.annotations),
-            ]))
-        })
-        .collect();
-
-    let value = Value::Object(Map::from_iter([
-        ("pattern".into(), Value::from(pattern)),
+    let mut value = Value::Object(Map::from_iter([
+        ("pattern".into(), Value::String(String::new())),
         ("matches".into(), Value::Array(matches)),
         ("totalMatches".into(), Value::from(total_matches)),
         ("truncated".into(), Value::Bool(truncated)),
@@ -354,19 +435,17 @@ pub fn build_grep_response(
         ("errors".into(), Value::Array(errors)),
     ]));
 
+    // Reuse the charge for discarded matches before copying the pattern.
+    // The empty string above already accounts for the two JSON quotes.
+    let size_error = |e| Failure::new(1, "internal", format!("cannot size grep response: {e}"));
+    let quoted = crate::json::serialized_len(&pattern).map_err(size_error)?;
     let bytes = crate::json::serialized_len(&value)
-        .map_err(|e| Failure::new(1, "internal", format!("cannot size grep response: {e}")))?;
-    if bytes > held_lease.bytes() {
-        if !held_lease.try_grow(bytes - held_lease.bytes()) {
-            return Err(Failure::new(
-                1,
-                "memory_limit_exceeded",
-                "grep response exceeds the active memory limit",
-            ));
-        }
-    } else {
-        held_lease.shrink_to(bytes);
-    }
+        .map_err(size_error)?
+        .saturating_add(quoted - 2);
+    let additional = bytes.saturating_sub(held_lease.bytes());
+    reserve(&mut held_lease, additional, RESPONSE_FULL)?;
+    value["pattern"] = Value::from(pattern);
+    held_lease.shrink_to(bytes);
     Ok((value, held_lease))
 }
 
@@ -435,11 +514,11 @@ impl App {
             unique.into_iter().collect()
         };
 
-        let mut _needle_lease = self.options.budget.empty_lease();
+        let mut needle_lease = self.options.budget.empty_lease();
         let lowered_needle = if params.case_sensitive {
             None
         } else {
-            if !_needle_lease.try_grow(params.pattern.len().saturating_mul(4)) {
+            if !needle_lease.try_grow(params.pattern.len().saturating_mul(4)) {
                 return Err(Failure::new(
                     1,
                     "memory_limit_exceeded",
@@ -450,13 +529,14 @@ impl App {
         };
 
         let grep_deadline = grep_subtask_deadline(params.deadlines.pre_dispatch);
-        let needle_ref = lowered_needle.as_deref();
+        let needle = Leased::new(lowered_needle, needle_lease);
+        let needle_ref = needle.as_deref();
         let outcomes: Vec<GrepServerOutcome> = stream::iter(targets)
             .map(|server| self.grep_one_server(reg, server, &params, needle_ref, grep_deadline))
             .buffer_unordered(MAX_GREP_CONCURRENCY)
             .collect()
             .await;
-        drop(_needle_lease);
+        drop(needle);
 
         let (value, lease) =
             build_grep_response(params.pattern, params.limit, outcomes, &self.options.budget)?;
@@ -679,6 +759,160 @@ mod tests {
     use std::sync::RwLock;
     use tokio::sync::{Mutex, Semaphore};
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn grep_heap_charges_overlapping_slots_before_growth() {
+        let size = std::mem::size_of::<usize>();
+        let budget = ByteBudget::new(5 * size);
+        let mut lease = budget.empty_lease();
+        let mut heap = BinaryHeap::new();
+        for key in [3usize, 2] {
+            keep_best(&mut heap, &mut lease, 4, key).unwrap();
+            assert_eq!(lease.bytes(), heap.capacity() * size);
+        }
+        // Four slots cannot hold the old two plus a replacement of three.
+        let held = budget.try_acquire(size).unwrap();
+        let err = keep_best(&mut heap, &mut lease, 4, 1).unwrap_err();
+        assert_eq!(err.kind, "memory_limit_exceeded");
+        assert_eq!(heap.len(), 2);
+        assert_eq!(budget.used(), 3 * size);
+        drop(held);
+        // Five slots permit exact growth when doubling cannot fit.
+        keep_best(&mut heap, &mut lease, 4, 1).unwrap();
+        assert_eq!(lease.bytes(), 3 * size);
+        assert_eq!(heap.into_sorted_vec(), [1, 2, 3]);
+        drop(lease);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn grep_bounds_candidates_by_limit_and_counts_every_match() {
+        let tools: Vec<_> = (0..129)
+            .rev()
+            .map(|i| json!({"name":format!("read_{i:03}")}))
+            .collect();
+        let pages = [json!({"tools":tools})];
+        let budget = ByteBudget::new(4096);
+        let (items, total, lease) =
+            collect_matches_bounded("s", &pages, "read", None, 1, &budget).unwrap();
+        assert_eq!(total, 129);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "read_000");
+        assert_eq!(budget.used(), lease.bytes());
+        drop((items, lease));
+        assert_eq!(budget.used(), 0);
+        let zero = ByteBudget::new(0);
+        let (items, total, lease) =
+            collect_matches_bounded("s", &pages, "read", None, 0, &zero).unwrap();
+        assert_eq!(total, 129);
+        assert!(items.is_empty());
+        assert_eq!(lease.bytes(), 0);
+        let err =
+            collect_matches_bounded("s", &pages, "read", None, usize::MAX, &budget).unwrap_err();
+        assert_eq!(err.kind, "memory_limit_exceeded");
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn grep_preserves_equal_keys_across_pages_and_unsorted_outcomes() {
+        let pages = [
+            json!({"tools":[{"name":"z","description":"read"},{"name":"read_b","annotations":{"title":"first"}}]}),
+            json!({"tools":[{"name":"read_b","annotations":{"title":"second"}},{"name":"read_a"},{"name":"a","description":"read"}]}),
+        ];
+        let budget = ByteBudget::new(32 << 10);
+        for limit in [2, usize::MAX] {
+            let (items, total, lease) =
+                collect_matches_bounded("s", &pages, "read", None, limit, &budget).unwrap();
+            assert_eq!(total, 5);
+            assert_eq!(items.len(), limit.min(5));
+            assert_eq!(items[0].name, "read_a");
+            assert_eq!(items[1].annotations["title"], "first");
+            if limit == usize::MAX {
+                assert_eq!(items[2].annotations["title"], "second");
+                assert_eq!(items[3].name, "a");
+                assert_eq!(items[4].name, "z");
+            }
+            drop((items, lease));
+            assert_eq!(budget.used(), 0);
+        }
+
+        let outcomes = || {
+            let rows = |server, page: &Value| {
+                let (mut items, total, lease) = collect_matches_bounded(
+                    server,
+                    std::slice::from_ref(page),
+                    "read",
+                    None,
+                    usize::MAX,
+                    &budget,
+                )
+                .unwrap();
+                items.reverse();
+                GrepServerOutcome::matched_leased(server.to_owned(), items, total, lease)
+            };
+            vec![
+                rows("z", &pages[1]),
+                rows("s", &pages[0]),
+                rows("s", &pages[1]),
+            ]
+        };
+        for limit in [0, 2, usize::MAX] {
+            let (result, lease) = build_grep_response("read", limit, outcomes(), &budget).unwrap();
+            let items = result["matches"].as_array().unwrap();
+            assert_eq!(items.len(), limit.min(8));
+            assert_eq!(result["totalMatches"], 8);
+            assert_eq!(result["truncated"], limit < 8);
+            assert_eq!(result["searchedServers"], json!(["s", "s", "z"]));
+            if limit > 0 {
+                assert_eq!(items[0]["name"], "read_a");
+                assert_eq!(items[1]["annotations"]["title"], "first");
+            }
+            if limit == usize::MAX {
+                assert_eq!(items[2]["annotations"]["title"], "second");
+                assert_eq!(items[5]["server"], "z");
+            }
+            drop((result, lease));
+            assert_eq!(budget.used(), 0);
+        }
+        let rows = outcomes();
+        let full = budget.try_acquire(budget.limit() - budget.used()).unwrap();
+        let err = build_grep_response("read", 1, rows, &budget).unwrap_err();
+        assert_eq!(err.kind, "memory_limit_exceeded");
+        assert_eq!(budget.used(), full.bytes());
+        drop(full);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn grep_response_reuses_dropped_rows_for_the_escaped_pattern() {
+        for pattern in ["r".repeat(128), format!("{}\\\"", "r".repeat(126))] {
+            let pages = [json!({"tools":[{"name":pattern}]})];
+            // Two source rows, server order, result array slots and one ranked key.
+            let peak = 2 * (size_of::<GrepMatch>() + 1 + pattern.len() + 2)
+                + 2 * size_of::<usize>()
+                + 3 * size_of::<Value>()
+                + size_of::<(String, bool, String, usize, usize)>();
+            let budget = ByteBudget::new(peak);
+            let mut outcomes = Vec::new();
+            for server in ["b", "a"] {
+                let (items, total, lease) =
+                    collect_matches_bounded(server, &pages, &pattern, None, 1, &budget).unwrap();
+                outcomes.push(GrepServerOutcome::matched_leased(
+                    server.into(),
+                    items,
+                    total,
+                    lease,
+                ));
+            }
+            let (value, lease) = build_grep_response(&pattern, 1, outcomes, &budget).unwrap();
+            assert_eq!(value["pattern"], pattern);
+            assert_eq!(value["matches"][0]["server"], "a");
+            assert_eq!(lease.bytes(), crate::json::serialized_len(&value).unwrap());
+            assert_eq!(budget.used(), lease.bytes());
+            drop((value, lease));
+            assert_eq!(budget.used(), 0);
+        }
+    }
 
     #[test]
     fn grep_response_releases_unused_description_capacity() {

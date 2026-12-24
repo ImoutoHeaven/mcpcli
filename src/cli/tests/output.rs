@@ -393,6 +393,25 @@ fn write_tools_text_renders_flattened_tools_array() {
 }
 
 #[test]
+fn tool_filter_reserves_the_needle_and_one_field_together() {
+    let filter = "A".repeat(64);
+    let pages = || json!({"pages":[{"tools":[{"name":"x"}]}]});
+    let peak = 4 * (filter.len() + 1);
+    for limit in [4, peak - 1] {
+        let budget = ByteBudget::new(limit);
+        let error = project_tools(pages(), Some(&filter), false, &budget).unwrap_err();
+        let failure = error.downcast_ref::<Failure>().unwrap();
+        assert_eq!(failure.code, 1);
+        assert_eq!(failure.kind, "memory_limit_exceeded");
+        assert_eq!(budget.used(), 0);
+    }
+    let budget = ByteBudget::new(peak);
+    let output = project_tools(pages(), Some(&filter), false, &budget).unwrap();
+    assert_eq!(output["tools"], json!([]));
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
 fn tools_projection_moves_payloads_and_retains_new_description_lease() {
     for summary in [false, true] {
         let value = json!({"pages":[{"tools":[{

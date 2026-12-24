@@ -324,13 +324,14 @@ pub(super) async fn run_grep(
         }
         Some(args.pattern.to_lowercase())
     };
-    let needle_ref = lowered_needle.as_deref();
+    let needle = Leased::new(lowered_needle, needle_lease);
     let pattern = args.pattern;
     let limit = args.limit;
     let refresh = args.refresh;
     let grep_deadline = grep_subtask_deadline(deadline);
 
     let oneshot_fut = async {
+        let needle_ref = needle.as_deref();
         let outcomes_fut = stream::iter(targets)
             .map(|server| async move {
                 let remaining = grep_deadline.saturating_duration_since(Instant::now());
@@ -425,7 +426,7 @@ pub(super) async fn run_grep(
         } else {
             outcomes_fut.await
         };
-        drop(needle_lease);
+        drop(needle);
 
         let (outcomes, close_handles): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
         let close_all = futures_util::future::join_all(
