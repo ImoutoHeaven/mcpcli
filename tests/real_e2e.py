@@ -371,22 +371,33 @@ class Acceptance:
                 "cross-CLI file edit/read failed")
         self.passed("real fastexec write/edit/read and complete tool schema")
 
+        # The pinned server accepts eof only on poll. Newer servers close start stdin by default.
+        start_eof = "start" in schema["inputSchema"]["properties"]["eof"]["description"]
         started = self.call("fastexec", "exec", {
+            **({"eof": False} if start_eof else {}),
             "action": "start", "command":
                 "printf 'ready\\n'; IFS= read -r value; printf 'received:%s\\n' \"$value\"",
             "waitMs": 20, "maxBytes": 4096,
         })
-        structured = started["result"].get("structuredContent")
-        require(isinstance(structured, dict) and structured.get("taskId"),
-                "structuredContent/taskId was not preserved")
-        task_id = structured["taskId"]
-        require(structured["state"] != "exited", "background task exited before second CLI call")
+        status = re.search(r"^\[running\] (\S+\.\S+) · .*", text_content(started), re.MULTILINE)
+        require(status is not None, "background task has no running reader handle")
+        task_id = status.group(1)
+        if start_eof:
+            require("stdin: open" in status.group(), "background task stdin is closed")
+        check_structured = not start_eof or "structuredContent" in started["result"]
+        if check_structured:
+            structured = started["result"]["structuredContent"]
+            require(structured["taskId"] == task_id and structured["state"] != "exited",
+                    "structuredContent does not match the running task")
         polled = self.call("fastexec", "exec", {
             "action": "poll", "taskId": task_id, "input": "cross-cli\n",
             "eof": True, "waitMs": 5000, "maxBytes": 4096,
         })
         require("received:cross-cli" in text_content(polled), "background task state was lost")
-        require(polled["result"]["structuredContent"]["exitCode"] == 0, "background command failed")
+        require(f"[exited 0] {task_id} · " in text_content(polled), "background command failed")
+        if check_structured:
+            require(polled["result"]["structuredContent"]["exitCode"] == 0,
+                    "structuredContent lost the exit code")
         self.passed("real fastexec background stdin/poll across CLI processes")
 
         missing = self.call("fastexec", "read",

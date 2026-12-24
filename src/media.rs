@@ -523,31 +523,6 @@ fn media_memory_failure(budget: &ByteBudget, uncertain: bool) -> Failure {
     .uncertain(uncertain)
 }
 
-fn is_media_resource(res: &serde_json::Map<String, Value>) -> bool {
-    match res.get("blob") {
-        None => false,
-        Some(Value::Null) if res.get("text").is_some_and(Value::is_string) => false,
-        Some(_) => true,
-    }
-}
-
-fn is_tool_media_block(block: &Value) -> bool {
-    match block["type"].as_str() {
-        Some("image" | "audio") => block.get("data").is_some(),
-        Some("resource") => block
-            .get("resource")
-            .and_then(Value::as_object)
-            .is_some_and(is_media_resource),
-        _ => false,
-    }
-}
-
-fn content_has_media(root: &serde_json::Map<String, Value>) -> bool {
-    root.get("content")
-        .and_then(Value::as_array)
-        .is_some_and(|items| items.iter().any(is_tool_media_block))
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SavedMediaRecord<'a> {
@@ -573,92 +548,51 @@ impl SavedMediaRecord<'_> {
     }
 }
 
-fn next_tool_media(block: &mut Value) -> Option<(&'static str, &str, Value)> {
-    let block_obj = block.as_object_mut()?;
-    match block_obj.get("type").and_then(Value::as_str) {
-        Some("image") => {
-            let raw = block_obj.remove("data")?;
-            let mime = block_obj
-                .get("mimeType")
-                .and_then(Value::as_str)
-                .unwrap_or("application/octet-stream");
-            Some(("image", mime, raw))
-        }
-        Some("audio") => {
-            let raw = block_obj.remove("data")?;
-            let mime = block_obj
-                .get("mimeType")
-                .and_then(Value::as_str)
-                .unwrap_or("application/octet-stream");
-            Some(("audio", mime, raw))
-        }
-        Some("resource") => {
-            let res_obj = block_obj
-                .get_mut("resource")
-                .and_then(Value::as_object_mut)?;
-            if !is_media_resource(res_obj) {
-                return None;
-            }
-            let raw = res_obj.remove("blob")?;
-            let mime = res_obj
-                .get("mimeType")
-                .and_then(Value::as_str)
-                .unwrap_or("application/octet-stream");
-            Some(("resource", mime, raw))
-        }
-        _ => None,
-    }
-}
-
-fn next_resource_content_media(item: &mut Value) -> Option<(&'static str, &str, Value)> {
-    let obj = item.as_object_mut()?;
-    if !obj.get("blob").is_some_and(Value::is_string) {
-        return None;
-    }
-    let raw = obj.remove("blob")?;
-    let mime = obj
-        .get("mimeType")
-        .and_then(Value::as_str)
-        .unwrap_or("application/octet-stream");
-    Some(("resource", mime, raw))
-}
-
-fn is_resource_blob_item(item: &Value) -> bool {
-    item.as_object()
-        .and_then(|obj| obj.get("blob"))
-        .is_some_and(Value::is_string)
-}
-
 #[derive(Clone, Copy)]
 enum MediaSource {
-    Tool { uncertain: bool },
+    Tool,
+    Task,
     ResourceContents,
 }
 
 impl MediaSource {
-    fn uncertain(self) -> bool {
-        matches!(self, Self::Tool { uncertain: true })
-    }
-
-    fn is_media(self, item: &Value) -> bool {
-        match self {
-            Self::Tool { .. } => is_tool_media_block(item),
-            Self::ResourceContents => is_resource_blob_item(item),
-        }
+    fn media_kind(self, item: &Value) -> Option<&'static str> {
+        let (kind, payload) = match self {
+            Self::ResourceContents => ("resource", item.get("blob")?),
+            Self::Tool | Self::Task => match item["type"].as_str()? {
+                "image" => ("image", item.get("data")?),
+                "audio" => ("audio", item.get("data")?),
+                "resource" => {
+                    let resource = &item["resource"];
+                    let blob = resource.get("blob")?;
+                    if blob.is_null() && resource["text"].is_string() {
+                        return None;
+                    }
+                    ("resource", blob)
+                }
+                _ => return None,
+            },
+        };
+        // A task may return a generic report with non-string data or blob fields.
+        // Tool calls still diagnose malformed media during extraction.
+        (matches!(self, Self::Tool) || payload.is_string()).then_some(kind)
     }
 
     fn next_media(self, item: &mut Value) -> Option<(&'static str, &str, Value)> {
-        match self {
-            Self::Tool { .. } => next_tool_media(item),
-            Self::ResourceContents => next_resource_content_media(item),
-        }
+        let kind = self.media_kind(item)?;
+        let (object, key) = match (self, kind) {
+            (Self::ResourceContents, _) => (item, "blob"),
+            (_, "resource") => (item.get_mut("resource")?, "blob"),
+            _ => (item, "data"),
+        };
+        let object = object.as_object_mut()?;
+        let raw = object.remove(key)?;
+        let mime = object
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .unwrap_or("application/octet-stream");
+        Some((kind, mime, raw))
     }
-}
-
-fn resource_contents_has_blob(root: &serde_json::Map<String, Value>) -> bool {
-    root.get("contents")
-        .and_then(Value::as_array)
-        .is_some_and(|items| items.iter().any(is_resource_blob_item))
 }
 
 fn wrap_saved_media(result: &mut Value, saved_media: Vec<Value>) {
@@ -812,19 +746,28 @@ impl MediaStore {
 
     async fn extract_content_media(
         &self,
-        content: &mut [Value],
+        content: Option<&mut Value>,
         result_lease: &mut ByteLease,
         records_lease: &mut ByteLease,
         budget: &Arc<ByteBudget>,
         source: MediaSource,
-    ) -> std::result::Result<(Vec<Value>, InflightBatch), Failure> {
-        let uncertain = source.uncertain();
+    ) -> std::result::Result<(Vec<Value>, Option<InflightBatch>), Failure> {
+        let Some(content) = content.and_then(Value::as_array_mut) else {
+            return Ok((Vec::new(), None));
+        };
+        let uncertain = matches!(source, MediaSource::Tool);
         let suffix = if uncertain {
             "; side effects may have occurred, the call was not retried"
         } else {
             ""
         };
-        let media_count = content.iter().filter(|item| source.is_media(item)).count();
+        let media_count = content
+            .iter()
+            .filter(|item| source.media_kind(item).is_some())
+            .count();
+        if media_count == 0 {
+            return Ok((Vec::new(), None));
+        }
         if media_count > MAX_BATCH_MEDIA_FILES {
             return Err(Failure::new(
                 4,
@@ -1046,7 +989,7 @@ impl MediaStore {
                 let _ = remove_ignoring_benign(lock_path);
             }
         }
-        outcome
+        outcome.map(|(entries, batch)| (entries, Some(batch)))
     }
 
     pub async fn extract_and_save(
@@ -1058,32 +1001,18 @@ impl MediaStore {
         let mut records_lease = budget
             .try_acquire(WRAPPER_KEY_BYTES)
             .ok_or_else(|| media_memory_failure(budget, true))?;
-        let Some(root) = result.as_object_mut() else {
-            wrap_saved_media(result, Vec::new());
-            result_lease.merge(records_lease);
-            return Ok(None);
-        };
-        if !content_has_media(root) {
-            wrap_saved_media(result, Vec::new());
-            result_lease.merge(records_lease);
-            return Ok(None);
-        }
-        let content = root
-            .get_mut("content")
-            .and_then(Value::as_array_mut)
-            .expect("verified content array");
         let (saved_entries, inflight) = self
             .extract_content_media(
-                content,
+                result.get_mut("content"),
                 result_lease,
                 &mut records_lease,
                 budget,
-                MediaSource::Tool { uncertain: true },
+                MediaSource::Tool,
             )
             .await?;
         wrap_saved_media(result, saved_entries);
         result_lease.merge(records_lease);
-        Ok(Some(inflight))
+        Ok(inflight)
     }
 
     /// Extract binary `blob` entries from a `resources/read` result's `contents`
@@ -1098,23 +1027,9 @@ impl MediaStore {
         let mut records_lease = budget
             .try_acquire(WRAPPER_KEY_BYTES)
             .ok_or_else(|| media_memory_failure(budget, false))?;
-        let Some(root) = result.as_object_mut() else {
-            wrap_saved_media(result, Vec::new());
-            result_lease.merge(records_lease);
-            return Ok(None);
-        };
-        if !resource_contents_has_blob(root) {
-            wrap_saved_media(result, Vec::new());
-            result_lease.merge(records_lease);
-            return Ok(None);
-        }
-        let contents = root
-            .get_mut("contents")
-            .and_then(Value::as_array_mut)
-            .expect("verified contents array");
         let (saved_entries, inflight) = self
             .extract_content_media(
-                contents,
+                result.get_mut("contents"),
                 result_lease,
                 &mut records_lease,
                 budget,
@@ -1123,7 +1038,7 @@ impl MediaStore {
             .await?;
         wrap_saved_media(result, saved_entries);
         result_lease.merge(records_lease);
-        Ok(Some(inflight))
+        Ok(inflight)
     }
 
     /// Extract binary media from a flattened `GetTaskResult`'s `result.content`
@@ -1140,33 +1055,19 @@ impl MediaStore {
         let Some(root) = task_result.as_object_mut() else {
             return Ok(None);
         };
-        let has_media = root
-            .get("result")
-            .and_then(Value::as_object)
-            .is_some_and(content_has_media);
-        if !has_media {
-            root.insert("savedMedia".into(), Value::Array(Vec::new()));
-            result_lease.merge(records_lease);
-            return Ok(None);
-        }
-        let content = root
-            .get_mut("result")
-            .and_then(Value::as_object_mut)
-            .and_then(|res| res.get_mut("content"))
-            .and_then(Value::as_array_mut)
-            .expect("verified task result content array");
         let (saved_entries, inflight) = self
             .extract_content_media(
-                content,
+                root.get_mut("result")
+                    .and_then(|result| result.get_mut("content")),
                 result_lease,
                 &mut records_lease,
                 budget,
-                MediaSource::Tool { uncertain: false },
+                MediaSource::Task,
             )
             .await?;
         root.insert("savedMedia".into(), Value::Array(saved_entries));
         result_lease.merge(records_lease);
-        Ok(Some(inflight))
+        Ok(inflight)
     }
 
     /// Persist already-decoded binary resource bytes (for `skills read`) into
@@ -2201,6 +2102,60 @@ mod tests {
             .unwrap();
         assert_eq!(err.kind, "mcp_protocol");
         assert!(!err.outcome_unknown);
+    }
+
+    #[tokio::test]
+    async fn generic_task_fields_survive_media_extraction_and_keep_original_indexes() {
+        let (_base, media_dir) = test_media_dir();
+        let store = MediaStore::with_options(
+            media_dir.clone(),
+            4096,
+            60_000,
+            Duration::from_secs(1),
+            Arc::new(|| Ok(1_000)),
+        );
+        let budget = ByteBudget::new(64 << 10);
+        let fields = json!([
+            {"type": "audio", "mimeType": "audio/wav", "data": null},
+            {"type": "image", "data": 123},
+            {"type": "resource", "resource": {"uri": "file:///report", "blob": null}},
+            {"type": "resource", "resource": {"blob": {"label": "part"}}}
+        ]);
+        let mut task = json!({
+            "taskId": "report", "status": "completed",
+            "result": {"format": "report", "content": fields}
+        });
+        let mut lease = budget.try_acquire(4096).unwrap();
+        assert!(
+            store
+                .extract_task_result_media(&mut task, &mut lease, &budget)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(task["savedMedia"], json!([]));
+        assert_eq!(task["result"]["content"], fields);
+        assert!(!media_dir.exists());
+
+        let blocks = task["result"]["content"].as_array_mut().unwrap();
+        blocks.push(json!({"type": "audio", "mimeType": "audio/wav", "data": "AQID"}));
+        let batch = store
+            .extract_task_result_media(&mut task, &mut lease, &budget)
+            .await
+            .unwrap()
+            .unwrap();
+        batch.complete().await.unwrap();
+        assert_eq!(task["result"]["format"], "report");
+        let blocks = task["result"]["content"].as_array().unwrap();
+        assert_eq!(&blocks[..4], fields.as_array().unwrap());
+        assert!(blocks[4].get("data").is_none());
+        let saved = task["savedMedia"].as_array().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0]["contentIndex"], 4);
+        assert_eq!(
+            std::fs::read(saved[0]["savedPath"].as_str().unwrap()).unwrap(),
+            [1, 2, 3]
+        );
     }
 
     #[tokio::test]

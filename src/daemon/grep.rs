@@ -139,7 +139,10 @@ impl GrepServerOutcome {
 }
 
 fn truncate_description(raw: &str) -> String {
+    // The response is charged by serialized length, so discard spare normalization capacity.
     truncate_single_line(raw, MAX_GREP_DESCRIPTION_CHARS)
+        .into_boxed_str()
+        .into_string()
 }
 
 pub fn collect_matches_bounded(
@@ -676,6 +679,27 @@ mod tests {
     use std::sync::RwLock;
     use tokio::sync::{Mutex, Semaphore};
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn grep_response_releases_unused_description_capacity() {
+        let budget = ByteBudget::new(8192);
+        let pages = [json!({"tools": [{"name":"read", "description":format!("Open{:252}", "")}]})];
+        let (items, count, lease) =
+            collect_matches_bounded("s", &pages, "read", None, 1, &budget).unwrap();
+        let outcome = GrepServerOutcome::matched_leased("s".into(), items, count, lease);
+        let (response, lease) = build_grep_response("read", 1, vec![outcome], &budget).unwrap();
+        let Value::String(desc) = &response["matches"][0]["description"] else {
+            panic!("expected a description")
+        };
+        assert_eq!(desc, "Open");
+        assert_eq!(desc.capacity(), desc.len());
+        assert_eq!(
+            lease.bytes(),
+            crate::json::serialized_len(&response).unwrap()
+        );
+        drop((response, lease));
+        assert_eq!(budget.used(), 0);
+    }
 
     #[test]
     fn grep_response_moves_selected_annotations_without_copying() {

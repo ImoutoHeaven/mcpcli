@@ -395,6 +395,13 @@ async fn get_skill_once(
         let (_, raw, lease) = observed_result(conn.ingress.take(), Some("skills/get"), false)
             .map_err(|e| Failure::from_error(e, false))?;
         drop(raw);
+        if res.skill.uri != uri {
+            return Err(Failure::new(
+                4,
+                "mcp_protocol",
+                "MCP skills/get returned a different skill URI",
+            ));
+        }
         validate_static_manifest(&res.skill)?;
         Ok(Leased::new(res.skill, lease))
     };
@@ -1666,6 +1673,31 @@ mod tests {
         assert_eq!(budget.used(), 0);
     }
 
+    // Long published URIs are resolved by listing after the short-name probe misses.
+    async fn list_demo(server: &mut tokio::io::BufReader<tokio::io::DuplexStream>, skill: &Skill) {
+        let get = request(server).await;
+        assert_eq!(get["method"], "skills/get");
+        assert_eq!(get["params"]["uri"], "skill://demo/SKILL.md");
+        reply(
+            server,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": get["id"],
+                "error": {"code": -32602, "message": "use published URI"}
+            }),
+        )
+        .await;
+        let list = request(server).await;
+        assert_eq!(list["method"], "skills/list");
+        reply(
+            server,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": list["id"],
+                "result": {"skills": [skill]}
+            }),
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn malformed_remote_skill_uri_maps_to_exit_4_instead_of_arguments() {
         let budget = crate::budget::ByteBudget::new(1 << 20);
@@ -1692,32 +1724,10 @@ mod tests {
                 SkillResources::Dynamic,
             );
             let mut show_fut = Box::pin(skills_show(&conn, "srv", "demo", Duration::from_secs(5)));
-            let get_req = tokio::select! {
+            tokio::select! {
                 res = &mut show_fut => panic!("early finish: {res:?}"),
-                req = request(&mut server) => req,
-            };
-            assert_eq!(get_req["method"], "skills/get");
-            reply(
-                &mut server,
-                serde_json::json!({
-                    "jsonrpc": "2.0", "id": get_req["id"],
-                    "error": {"code": -32602, "message": "use published URI"}
-                }),
-            )
-            .await;
-            let list_req = tokio::select! {
-                res = &mut show_fut => panic!("early finish: {res:?}"),
-                req = request(&mut server) => req,
-            };
-            assert_eq!(list_req["method"], "skills/list");
-            reply(
-                &mut server,
-                serde_json::json!({
-                    "jsonrpc": "2.0", "id": list_req["id"],
-                    "result": {"skills": [remote_skill]}
-                }),
-            )
-            .await;
+                () = list_demo(&mut server, &remote_skill) => {}
+            }
             let err = show_fut.await.unwrap_err();
             assert_eq!(err.code, 4);
             assert_eq!(err.kind, "skill_integrity");
@@ -1744,14 +1754,20 @@ mod tests {
             &media,
             Duration::from_secs(5),
         ));
-        let get_req = tokio::select! {
+        tokio::select! {
+            _ = &mut read_fut => panic!("early finish"),
+            () = list_demo(&mut server, &near_skill) => {}
+        }
+        let refresh = tokio::select! {
             _ = &mut read_fut => panic!("early finish"),
             req = request(&mut server) => req,
         };
+        assert_eq!(refresh["method"], "skills/get");
+        assert_eq!(refresh["params"]["uri"], near_limit_uri);
         reply(
             &mut server,
             serde_json::json!({
-                "jsonrpc": "2.0", "id": get_req["id"],
+                "jsonrpc": "2.0", "id": refresh["id"],
                 "result": {"skill": near_skill}
             }),
         )
@@ -1764,11 +1780,6 @@ mod tests {
 
         // Near-limit remote skill.uri (< 8 KiB) + valid local rel_dir exceeding 8 KiB
         // after concatenation must reject locally before calling resources/directory/read.
-        let near_skill = Skill::new(
-            near_limit_uri,
-            SkillFrontmatter::new("demo", "desc"),
-            SkillResources::Dynamic,
-        );
         let mut files_fut = Box::pin(skills_files(
             &conn,
             "srv",
@@ -1776,19 +1787,10 @@ mod tests {
             Some("references/extra-long-guide-dir"),
             Duration::from_secs(5),
         ));
-        let get_req = tokio::select! {
+        tokio::select! {
             _ = &mut files_fut => panic!("early finish"),
-            req = request(&mut server) => req,
-        };
-        assert_eq!(get_req["method"], "skills/get");
-        reply(
-            &mut server,
-            serde_json::json!({
-                "jsonrpc": "2.0", "id": get_req["id"],
-                "result": {"skill": near_skill}
-            }),
-        )
-        .await;
+            () = list_demo(&mut server, &near_skill) => {}
+        }
         let Err(err) = files_fut.await else {
             panic!("expected error for oversized skill directory URI");
         };

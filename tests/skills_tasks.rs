@@ -99,6 +99,7 @@ struct MockState {
     last_call_args: Mutex<Option<Value>>,
     poll_and_update_params: Mutex<Vec<Value>>,
     stale_list_digest: AtomicBool,
+    mismatched_skill: bool,
 }
 
 impl Default for MockState {
@@ -120,6 +121,7 @@ impl Default for MockState {
             last_call_args: Mutex::new(None),
             poll_and_update_params: Mutex::new(Vec::new()),
             stale_list_digest: AtomicBool::new(false),
+            mismatched_skill: false,
         }
     }
 }
@@ -658,6 +660,27 @@ async fn start_mock_mcp_server(state: Arc<MockState>) -> (String, tokio::task::J
                             "result": {"resultType": "complete", "events": []}
                         })
                     }
+                    "tasks/update" | "tasks/cancel" if params["taskId"] == "t-not-ack" => {
+                        let calls = if method == "tasks/update" {
+                            &state.tasks_update_calls
+                        } else {
+                            &state.tasks_cancel_calls
+                        };
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        // A task creation result is valid for tools/call only.
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "resultType": "task",
+                                "taskId": "t-not-ack",
+                                "status": "working",
+                                "createdAt": "2026-01-01T00:00:00Z",
+                                "lastUpdatedAt": "2026-01-01T00:00:01Z",
+                                "ttlMs": 60000
+                            }
+                        })
+                    }
                     "tasks/update" => {
                         state.poll_and_update_params.lock().unwrap().push(params);
                         state.tasks_update_calls.fetch_add(1, Ordering::SeqCst);
@@ -705,13 +728,16 @@ async fn start_mock_mcp_server(state: Arc<MockState>) -> (String, tokio::task::J
                     "skills/get" => {
                         state.skills_get_calls.fetch_add(1, Ordering::SeqCst);
                         let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
-                        match uri {
-                            "skill://team/demo/SKILL.md" => json!({
+                        match (uri, state.mismatched_skill) {
+                            ("skill://team/demo/SKILL.md", _)
+                            | ("skill://other/demo/SKILL.md", true)
+                            | ("skill://other/SKILL.md", true)
+                            | ("skill://team/heal/SKILL.md", true) => json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "result": { "skill": demo_skill_json() }
                             }),
-                            "skill://team/heal/SKILL.md" => json!({
+                            ("skill://team/heal/SKILL.md", false) => json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "result": { "skill": heal_skill_json(false) }
@@ -1057,6 +1083,42 @@ async fn skills_remote_full_pipeline_list_show_files_dir_read_media_and_self_hea
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skills_get_checks_the_uri_on_direct_short_and_refreshed_lookups() {
+    let state = Arc::new(MockState {
+        stale_list_digest: AtomicBool::new(true),
+        mismatched_skill: true,
+        ..Default::default()
+    });
+    let (url, server) = start_mock_mcp_server(state.clone()).await;
+    let (_tmp, cfg, run_dir) = make_temp_env("skill-id");
+    write_http_config(&cfg, &url);
+
+    for oneshot in [true, false] {
+        for (selector, gets, reads) in [
+            ("skill://other/demo/SKILL.md", 1, 0),
+            ("other", 1, 0),
+            // Resolve "heal" via the list and read its stale content before refreshing.
+            ("heal", 2, 1),
+        ] {
+            let mut args = vec!["--json", "--timeout", "10"];
+            if oneshot {
+                args.push("--oneshot");
+            }
+            args.extend(["skills", "show", "--server", "srv", selector]);
+            let out = run_cli(&cfg, &run_dir, "skill-id", &args);
+            assert_eq!(out.status.code(), Some(4), "{args:?} {out:?}");
+            assert!(out.stdout.is_empty());
+            let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(err["error"]["kind"], "mcp_protocol", "{err}");
+            assert_eq!(state.skills_get_calls.swap(0, Ordering::SeqCst), gets);
+            assert_eq!(state.resources_read_calls.swap(0, Ordering::SeqCst), reads);
+        }
+    }
+    stop_daemon(&cfg, &run_dir, "skill-id");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn skills_read_over_32mib_frame_fails_fast_with_exit_4() {
     let state = Arc::new(MockState::default());
     *state.oversize_resource_uri.lock().unwrap() = Some("skill://team/demo/refs/guide.md".into());
@@ -1369,6 +1431,37 @@ async fn tasks_call_transparent_poll_detach_update_cancel_custom_result_and_medi
 
     stop_daemon(&cfg, &run_dir, "tk");
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tasks_reject_creation_results_as_acknowledgements_without_replay() {
+    let state = Arc::new(MockState::default());
+    let (url, server) = start_mock_mcp_server(state.clone()).await;
+    let (_tmp, cfg, run_dir) = make_temp_env("task-ack");
+    write_http_config(&cfg, &url);
+
+    for oneshot in [true, false] {
+        for method in ["update", "cancel"] {
+            let mut args = vec!["--json", "--timeout", "10"];
+            if oneshot {
+                args.push("--oneshot");
+            }
+            args.extend(["tasks", method, "srv", "t-not-ack"]);
+            if method == "update" {
+                args.extend(["--args", r#"{"confirm":true}"#]);
+            }
+            let out = run_cli(&cfg, &run_dir, "task-ack", &args);
+            assert_eq!(out.status.code(), Some(4), "{args:?} {out:?}");
+            assert!(out.stdout.is_empty());
+            let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(err["error"]["kind"], "mcp_protocol", "{err}");
+            assert_eq!(err["error"]["outcome_unknown"], true, "{err}");
+        }
+    }
+    stop_daemon(&cfg, &run_dir, "task-ack");
+    server.abort();
+    assert_eq!(state.tasks_update_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(state.tasks_cancel_calls.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

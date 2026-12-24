@@ -657,6 +657,8 @@ mod http_tests {
 
     #[tokio::test]
     async fn event_http_headers_keep_their_lease_during_send() {
+        use rmcp::model::GetExtensions;
+
         let schema = serde_json::from_value(serde_json::json!({
             "type": "object",
             "properties": {
@@ -668,11 +670,12 @@ mod http_tests {
             HashMap::from([("task.exited".into(), schema)]),
             ByteBudget::new(0).empty_lease(),
         ))));
+        let params = serde_json::json!({"name": "task.exited", "arguments": {"repo": " leading"}});
         let message: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "events/poll",
-            "params": {"name": "task.exited", "arguments": {"repo": " leading"}}
+            "params": params
         }))
         .unwrap();
         let mut http = BoundedHttp {
@@ -686,8 +689,16 @@ mod http_tests {
             budget: ByteBudget::new(16 * 1024),
         };
         let encoded = encode_mcp_message(&message, 4096, &http.budget, &http.termination).unwrap();
-        let body_charge = encoded.capacity();
-        drop(encoded);
+        let expected_headers = event_request_headers(
+            "events/poll",
+            Some(&params),
+            &http.event_schemas,
+            &http.budget,
+        )
+        .unwrap();
+        let send_charge = http.budget.used();
+        assert!(send_charge > encoded.capacity());
+        drop((encoded, expected_headers));
 
         for completion in ["accepted", "closed", "cancelled"] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -696,10 +707,10 @@ mod http_tests {
             let (finish, wait) = tokio::sync::oneshot::channel();
             let server = tokio::spawn(async move {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let (headers, _) = read_framed_http(&mut socket, &mut Vec::new())
+                let frame = read_framed_http(&mut socket, &mut Vec::new())
                     .await
                     .unwrap();
-                received.send(headers).unwrap();
+                received.send(frame).unwrap();
                 if wait.await.unwrap_or(false) {
                     socket
                         .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
@@ -708,7 +719,13 @@ mod http_tests {
                 }
             });
             let sender = http.clone();
-            let request = message.clone();
+            let mut request = message.clone();
+            let ClientJsonRpcMessage::Request(req) = &mut request else {
+                unreachable!();
+            };
+            let probe = Arc::new(());
+            let original = Arc::downgrade(&probe);
+            req.request.extensions_mut().insert(probe);
             let sent = tokio::spawn(async move {
                 sender
                     .post(
@@ -721,15 +738,21 @@ mod http_tests {
                     )
                     .await
             });
-            let headers = timeout(Duration::from_secs(5), observed)
+            let (headers, body) = timeout(Duration::from_secs(5), observed)
                 .await
                 .unwrap()
                 .unwrap();
             assert!(headers.contains("mcp-name: task.exited"));
             assert!(headers.contains("mcp-param-repo: =?base64?IGxlYWRpbmc=?="));
+            assert_eq!(body, serde_json::to_vec(&message).unwrap());
             assert!(
-                http.budget.used() > body_charge,
-                "event headers must remain charged while POST waits for its response"
+                original.upgrade().is_none(),
+                "POST retained the parsed request"
+            );
+            assert_eq!(
+                http.budget.used(),
+                send_charge,
+                "POST must retain the encoded body and headers"
             );
             if completion == "cancelled" {
                 sent.abort();

@@ -1,5 +1,5 @@
 use super::args::{Cli, Command, EventsCommand, load, usage};
-use super::input::arguments;
+use super::input::{arguments, copy_event_cursor};
 use super::output::Output;
 use super::remote::remote;
 use anyhow::Result;
@@ -68,7 +68,8 @@ pub(super) async fn run_events(
             }
             cli.validate_request_timeout()?;
             let timeout_secs = cli.timeout_secs_for(server_config);
-            let (input_lease, parsed_args) = if args.is_some() || args_file.is_some() || *stdin {
+            let (mut input_lease, parsed_args) = if args.is_some() || args_file.is_some() || *stdin
+            {
                 let leased = arguments(
                     args,
                     args_file,
@@ -90,7 +91,7 @@ pub(super) async fn run_events(
                         server: server.clone(),
                         event: event.clone(),
                         arguments: parsed_args,
-                        cursor: cursor.clone(),
+                        cursor: copy_event_cursor(cursor.as_deref(), &mut input_lease)?,
                         max_age_ms: *max_age_ms,
                         max_events: *max_events,
                     },
@@ -156,7 +157,7 @@ pub(crate) async fn run_events_stream(
             format!("server {server:?} is disabled"),
         ));
     }
-    let (parsed_args, input_lease) = if args.is_some() || args_file.is_some() || *stdin {
+    let (parsed_args, mut input_lease) = if args.is_some() || args_file.is_some() || *stdin {
         let leased = events_stream::wait_with_budget(
             Duration::from_secs(30),
             deadline,
@@ -181,7 +182,7 @@ pub(crate) async fn run_events_stream(
             event: event.clone(),
             arguments: parsed_args,
             mode: (*mode).into(),
-            initial_cursor: cursor.clone(),
+            initial_cursor: copy_event_cursor(cursor.as_deref(), &mut input_lease)?,
             cursor_file: cursor_file.as_ref().map(CursorStore::new),
             max_age_ms: *max_age_ms,
             heartbeat_ms: *heartbeat_ms,

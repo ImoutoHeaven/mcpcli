@@ -655,3 +655,75 @@ async fn kv_cli_json_escaping_expansion_exceeding_argument_limit_is_rejected() {
     assert_eq!(err.kind, "arguments");
     assert_eq!(budget.used(), 0);
 }
+
+#[test]
+fn event_cursor_and_argument_sources_keep_separate_charges() {
+    for action in ["poll", "stream"] {
+        for with_args in [false, true] {
+            let mut argv = vec![
+                "mcpcli", "events", action, "srv", "notice", "--cursor", " token ",
+            ];
+            if with_args {
+                argv.extend(["--args", "{}"]);
+            }
+            let mut cli = Cli::try_parse_from(argv).unwrap();
+            let Command::Events {
+                command:
+                    EventsCommand::Poll {
+                        cursor: Some(cursor),
+                        args,
+                        ..
+                    }
+                    | EventsCommand::Stream {
+                        cursor: Some(cursor),
+                        args,
+                        ..
+                    },
+            } = &mut cli.command
+            else {
+                unreachable!()
+            };
+            cursor.reserve(512);
+            let bytes = cursor.capacity() + args.as_ref().map_or(0, String::capacity);
+            let budget = ByteBudget::new(bytes);
+            let held = retain_cli_input(cli, &budget).unwrap();
+            assert_eq!(budget.used(), bytes);
+            let (cli, lease) = held.into_parts();
+            drop(lease);
+            assert_eq!(budget.used(), 0);
+            let smaller = ByteBudget::new(bytes - 1);
+            let err = retain_cli_input(cli, &smaller).err().unwrap();
+            assert_eq!(err.kind, "memory_limit_exceeded");
+            assert_eq!(smaller.used(), 0);
+        }
+    }
+}
+
+#[test]
+fn event_cursor_copy_reserves_its_bytes_before_dispatch() {
+    use super::super::input::copy_event_cursor;
+    let token = " opaque 游标 ";
+    for limit in [token.len() - 1, token.len()] {
+        let budget = ByteBudget::new(limit);
+        let mut lease = budget.empty_lease();
+        assert_eq!(copy_event_cursor(None, &mut lease).unwrap(), None);
+        assert_eq!(
+            copy_event_cursor(Some(""), &mut lease).unwrap().as_deref(),
+            Some("")
+        );
+        let copy = copy_event_cursor(Some(token), &mut lease);
+        if limit < token.len() {
+            assert_eq!(
+                copy.unwrap_err().downcast_ref::<Failure>().unwrap().kind,
+                "memory_limit_exceeded"
+            );
+            assert_eq!(budget.used(), 0);
+        } else {
+            let held = mcpcli::budget::Leased::new(copy.unwrap(), lease);
+            assert_eq!(held.as_deref(), Some(token));
+            assert_eq!(budget.used(), token.len());
+            drop(held);
+        }
+        assert_eq!(budget.used(), 0);
+    }
+}

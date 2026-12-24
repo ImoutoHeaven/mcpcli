@@ -26,17 +26,6 @@ use crate::budget::{ByteBudget, ByteLease, Leased, format_bytes};
 
 pub(super) const MAX_ERROR_BYTES: usize = 64 * 1024;
 
-pub(super) struct OutgoingHttpBody {
-    bytes: Leased<Vec<u8>>,
-    _message: ClientJsonRpcMessage,
-}
-
-impl AsRef<[u8]> for OutgoingHttpBody {
-    fn as_ref(&self) -> &[u8] {
-        self.bytes.as_ref()
-    }
-}
-
 pub(super) fn has_media_type(content_type: &str, expected: &str) -> bool {
     let essence = content_type
         .split_once(';')
@@ -230,10 +219,8 @@ impl BoundedHttp {
             &self.termination,
         )
         .map_err(HttpError::Io)?;
-        let body = bytes::Bytes::from_owner(OutgoingHttpBody {
-            bytes: body,
-            _message: message,
-        });
+        drop(message);
+        let body = bytes::Bytes::from_owner(body);
         let (mut dynamic_token, attempted_refresh) = match (&self.auth_manager, &auth) {
             (Some(mgr), None) => mgr.prepare_token(&self.client).await,
             _ => (None, false),

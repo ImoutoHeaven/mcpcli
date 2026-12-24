@@ -479,6 +479,16 @@ pub(super) async fn parse_kv_cli_arguments_with_stdin(
     Ok(Leased::new(map, value_lease))
 }
 
+pub(super) fn copy_event_cursor(
+    cursor: Option<&str>,
+    lease: &mut ByteLease,
+) -> Result<Option<String>> {
+    if !lease.try_grow(cursor.map_or(0, str::len)) {
+        return Err(argument_memory_failure());
+    }
+    Ok(cursor.map(str::to_owned))
+}
+
 pub(crate) fn retain_cli_input(
     cli: Cli,
     budget: &std::sync::Arc<ByteBudget>,
@@ -528,12 +538,21 @@ pub(crate) fn retain_cli_input(
         }
         _ => 0,
     };
-    let lease = budget.try_acquire(bytes).ok_or_else(|| {
-        Failure::new(
-            1,
-            "memory_limit_exceeded",
-            "Tool arguments exceed the active memory limit",
-        )
-    })?;
+    // Cursor storage is independent of the JSON argument size limit.
+    let cursor_bytes = match &cli.command {
+        Command::Events {
+            command: EventsCommand::Poll { cursor, .. } | EventsCommand::Stream { cursor, .. },
+        } => cursor.as_ref().map_or(0, String::capacity),
+        _ => 0,
+    };
+    let lease = budget
+        .try_acquire(bytes.saturating_add(cursor_bytes))
+        .ok_or_else(|| {
+            Failure::new(
+                1,
+                "memory_limit_exceeded",
+                "Tool arguments exceed the active memory limit",
+            )
+        })?;
     Ok(Leased::new(cli, lease))
 }

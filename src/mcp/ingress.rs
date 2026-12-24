@@ -402,28 +402,23 @@ impl Ingress {
                         ack.meta = None;
                     }
                     ("tasks/update" | "tasks/cancel", ServerResult::EmptyResult(_)) => {}
-                    ("tasks/update" | "tasks/cancel", ServerResult::CustomResult(custom)) => {
-                        let valid_ack =
-                            custom
-                                .0
-                                .as_object()
-                                .is_some_and(|obj| match obj.get("resultType") {
-                                    None => true,
-                                    Some(Value::String(s)) => s == "complete",
-                                    Some(_) => false,
-                                });
-                        if valid_ack {
-                            response.result = ServerResult::task_ack(());
-                        } else {
-                            message = ServerJsonRpcMessage::error(
-                                ErrorData::new(
-                                    ErrorCode::INVALID_REQUEST,
-                                    "Invalid task acknowledgement response",
-                                    None,
-                                ),
-                                Some(response.id.clone()),
-                            );
-                        }
+                    ("tasks/update" | "tasks/cancel", ServerResult::CustomResult(custom))
+                        if custom.0.as_object().is_some_and(|obj| {
+                            obj.get("resultType").is_none_or(|kind| kind == "complete")
+                        }) =>
+                    {
+                        response.result = ServerResult::task_ack(());
+                    }
+                    // The SDK accepts an empty stub as an acknowledgement.
+                    ("tasks/update" | "tasks/cancel", _) => {
+                        message = ServerJsonRpcMessage::error(
+                            ErrorData::new(
+                                ErrorCode::INVALID_REQUEST,
+                                "Invalid task acknowledgement response",
+                                None,
+                            ),
+                            Some(response.id.clone()),
+                        );
                     }
                     ("resources/read", ServerResult::ReadResourceResult(res)) => {
                         res.contents = Vec::new();
@@ -1487,7 +1482,7 @@ mod tests {
         drop(msg);
         let _ = ingress.take();
 
-        // tasks/update with non-"complete" resultType becomes INVALID_REQUEST.
+        // Reject both unknown discriminators and a tool result marked "complete".
         let upd_req: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!({
             "jsonrpc": "2.0",
             "id": 4,
@@ -1495,21 +1490,26 @@ mod tests {
             "params": {"taskId": "t-1", "inputResponses": {"k": true}}
         }))
         .unwrap();
-        ingress.track(&upd_req);
-        let bad_ack =
-            br#"{"jsonrpc":"2.0","id":4,"result":{"resultType":"other","vendorNote":"no"}}"#;
-        let ObserveOutcome::Captured(msg) = ingress
-            .observe_bytes(bad_ack, 1 << 20, &budget, false)
-            .unwrap()
-        else {
-            panic!("expected captured error");
-        };
-        let ServerJsonRpcMessage::Error(err) = &**msg else {
-            panic!("expected error frame");
-        };
-        assert_eq!(err.error.code, ErrorCode::INVALID_REQUEST);
-        drop(msg);
-        let _ = ingress.take();
+        for bad_ack in [
+            br#"{"jsonrpc":"2.0","id":4,"result":{"resultType":"other","vendorNote":"no"}}"#
+                .as_slice(),
+            br#"{"jsonrpc":"2.0","id":4,"result":{"resultType":"complete","content":[]}}"#,
+        ] {
+            ingress.track(&upd_req);
+            let ObserveOutcome::Captured(msg) = ingress
+                .observe_bytes(bad_ack, 1 << 20, &budget, false)
+                .unwrap()
+            else {
+                panic!("expected captured error");
+            };
+            let ServerJsonRpcMessage::Error(err) = &**msg else {
+                panic!("expected error frame");
+            };
+            assert_eq!(err.error.code, ErrorCode::INVALID_REQUEST);
+            drop(msg);
+            assert!(ingress.take().is_none());
+            assert_eq!(budget.used(), 0);
+        }
 
         // tasks/get stubs status_message and payload.result while preserving lossless capture.
         let get_req: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!({
